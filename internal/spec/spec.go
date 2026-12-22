@@ -9,6 +9,7 @@
 package spec
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -119,7 +120,7 @@ type RuntimeSpec struct {
 	Memory string `toml:"memory" json:"memory"`
 	// CPUModel pins the UML skas/tt mode; empty = kernel default.
 	CPUModel string          `toml:"cpu_model" json:"cpu_model"`
-	IO       cgroup.IOLimits `toml:"io" json:"io,omitempty"`
+	IO       cgroup.IOLimits `toml:"io" json:"io"`
 }
 
 // WorkspaceSpec describes the filesystem layout.
@@ -899,6 +900,31 @@ func (s *TaskSpec) Fingerprint() string {
 	h := sha256.New()
 	h.Write(enc)
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// MatchesFingerprint accepts the historical encoding with omitted zero I/O limits.
+func (s *TaskSpec) MatchesFingerprint(fp string) bool {
+	if fp == s.Fingerprint() {
+		return true
+	}
+	if fp == "" || s.Runtime.IO.Active() {
+		return false
+	}
+	runtimeJSON, err := json.Marshal(s.Runtime)
+	if err != nil {
+		return false
+	}
+	enc, err := json.Marshal(s)
+	if err != nil {
+		return false
+	}
+	runtimeField := append([]byte(`"runtime":`), runtimeJSON...)
+	withoutIO := bytes.Replace(runtimeField, []byte(`,"io":{}`), nil, 1)
+	if len(withoutIO) == len(runtimeField) {
+		return false
+	}
+	digest := sha256.Sum256(bytes.Replace(enc, runtimeField, withoutIO, 1))
+	return fp == hex.EncodeToString(digest[:])
 }
 
 // parseMem is a local byte-parser to avoid an import cycle with internal/config

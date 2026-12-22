@@ -389,10 +389,15 @@ paths:
               schema:
                 type: array
                 items: { $ref: "#/components/schemas/Snapshot" }
+        "404":
+          description: Task not found
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NativeError" }
     post:
       tags: [tasks]
       summary: Create a task snapshot
-      description: "Captures state + disk overlay, plus a CRIU memory image when the task is running. Set filesystem_only (body field or ?filesystem_only=1) to capture the disk only: the guest is still frozen for a consistent overlay copy, but no memory image is written and a restore boots a fresh guest over the captured disk."
+      description: "Captures task state and disk contents, and attempts a CRIU memory dump for running tasks. Set filesystem_only in the body or ?filesystem_only=1 to skip memory capture. The Go vhost backend pauses disk I/O for live capture. The vhost disk snapshot includes all backing layers."
       parameters:
         - { $ref: "#/components/parameters/TaskIdPath" }
         - name: filesystem_only
@@ -418,7 +423,16 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Snapshot" }
-        "404": { $ref: "#/components/responses/NotFound" }
+        "404":
+          description: Task not found
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NativeError" }
+        "409":
+          description: Task runtime is changing or its live vhost backend cannot be quiesced
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NativeError" }
 
   /api/tasks/{id}/snapshots/{snapId}:
     get:
@@ -1220,6 +1234,7 @@ paths:
   /api/cluster/jobs/{id}/{action}:
     post:
       summary: Request a filesystem checkpoint or manage cluster placement
+      description: Backup and park require the guest to shut down and its host cgroup to be empty.
       parameters:
         - { $ref: "#/components/parameters/IdPath" }
         - name: action
@@ -2324,6 +2339,13 @@ components:
       required: [message]
       properties:
         message:
+          type: string
+          description: Human-readable error text.
+    NativeError:
+      type: object
+      required: [error]
+      properties:
+        error:
           type: string
           description: Human-readable error text.
 

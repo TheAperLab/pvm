@@ -131,3 +131,25 @@ func TestParseMemoryLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestSetupClearsPreviousIOLimits(t *testing.T) {
+	root := t.TempDir()
+	m := &Manager{CgroupRoot: root}
+	const id = "reused"
+	dir := filepath.Join(root, id)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "io.max")
+	if err := os.WriteFile(path, []byte("8:0 rbps=1024\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Setup(id, os.Getpid(), 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	want := "8:0 rbps=max wbps=max riops=max wiops=max"
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != want {
+		t.Fatalf("io.max = %q, %v; want %q", got, err, want)
+	}
+}

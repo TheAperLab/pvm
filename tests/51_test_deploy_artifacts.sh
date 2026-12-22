@@ -61,7 +61,8 @@ EOF
     go build -o "$stage/process" "$stage/process.go"
     export PVM_TEST_PROCESS="$stage/process"
     export PREFIX="$stage/bin" PVM_INSTALL_ENV_DIR="$stage/etc" PVM_INSTALL_UNIT_DIR="$stage/units"
-    export PVM_TEST_REAL_INSTALL="$(command -v install)"
+    export PVM_TEST_REAL_INSTALL="$(command -v install)" PVM_TEST_REAL_MV="$(command -v mv)"
+    export PVM_TEST_RENAME_FAILURE="$stage/rename-failure" PVM_TEST_COMPENSATION_FAILURE="$stage/compensation-failure"
     export PATH="$stage/tools:$PATH"
     export PVM_TEST_RESTART_FAILURE="$stage/restart-failure"
     export PVM_TEST_UNIT_DIR="$stage" PVM_TEST_RESTART_LOG="$stage/restarts"
@@ -106,6 +107,9 @@ if [[ "$1" == version ]]; then
     echo 'go version go1.23.12 linux/arm64'
     exit 0
 fi
+test "$1" = build
+test -s webui/.output/public/index.html
+test -s internal/network/bpf_bpfel.o
 while [[ "$1" != -o ]]; do shift; done
 out=$2
 for bin in agentpvm umlctl; do
@@ -137,6 +141,9 @@ case "$1" in
         "$PREFIX/agentpvm" 60 </dev/null >/dev/null 2>&1 9>&- &
         echo "$!" > "$pidfile"
         ;;
+    is-active)
+        test -f "$pidfile"
+        ;;
     stop)
         [[ ! -f "$pidfile" ]] || kill "$(cat "$pidfile")" 2>/dev/null || true
         rm -f "$pidfile"
@@ -150,6 +157,24 @@ if [[ -f "$PVM_TEST_PUBLISH_FAILURE" ]]; then
 fi
 exec "$PVM_TEST_REAL_INSTALL" "$@"
 EOF
+    cat >"$stage/tools/mv" <<'EOF'
+#!/usr/bin/env bash
+source=${@: -2:1}
+target=${!#}
+if [[ -f "$PVM_TEST_RENAME_FAILURE" && "$source" == */new && "$target" == "$PREFIX/umlctl" ]]; then
+    LC_ALL=C grep -aqx old-agentpvm "$PREFIX/agentpvm" || exit 18
+    exit 17
+fi
+if [[ -f "$PVM_TEST_COMPENSATION_FAILURE" && "$source" == */previous && "$target" == "$PREFIX/agentpvm" ]]; then
+    exit 19
+fi
+exec "$PVM_TEST_REAL_MV" "$@"
+EOF
+    cat >"$stage/tools/pnpm" <<'EOF'
+#!/usr/bin/env bash
+touch "$PVM_TEST_PUBLISH_FAILURE.pnpm"
+exit 17
+EOF
     cat >"$stage/tools/curl" <<'EOF'
 #!/usr/bin/env bash
 if [[ -f "$PVM_TEST_UNREADY" ]] && LC_ALL=C grep -aqx new-agentpvm "$PREFIX/agentpvm"; then
@@ -160,7 +185,27 @@ if [[ -f "$PVM_TEST_UNREADY.rollback" && "${!#}" == "$PVM_INSTALL_API_HEALTH_URL
 fi
 EOF
     chmod +x "$stage/tools/"*
-    bash deploy/install.sh --upgrade
+    systemctl start agentpvm-api.service
+    systemctl start agentpvm-webui.service
+    mkdir -p "$stage/checkout/"{deploy,webui/.output/public,internal/network}
+    cp deploy/install.sh deploy/pvm.env.example "$stage/checkout/deploy/"
+    if bash "$stage/checkout/deploy/install.sh" --upgrade > "$stage/missing.log" 2>&1; then
+        fail "upgrade accepted missing WebUI assets"
+    fi
+    grep -q 'missing WebUI build' "$stage/missing.log"
+    test ! -e "$PVM_TEST_PUBLISH_FAILURE.pnpm"
+    printf 'generated\n' > "$stage/checkout/webui/.output/public/index.html"
+    if bash "$stage/checkout/deploy/install.sh" --upgrade > "$stage/missing.log" 2>&1; then
+        fail "upgrade accepted missing eBPF assets"
+    fi
+    grep -q 'missing eBPF build' "$stage/missing.log"
+    for name in bpf tapdp; do
+        for arch in bpfel bpfeb; do
+            printf 'generated\n' > "$stage/checkout/internal/network/${name}_${arch}.o"
+            printf 'generated\n' > "$stage/checkout/internal/network/${name}_${arch}.go"
+        done
+    done
+    bash "$stage/checkout/deploy/install.sh" --upgrade
     LC_ALL=C grep -aqx new-agentpvm "$PREFIX/agentpvm"
     grep -qx API_SECRET=keep-test-key "$PVM_INSTALL_ENV_DIR/pvm.env"
     grep -Fxq "  PVM_STATE_ROOT=$stage/state" "$PVM_INSTALL_ENV_DIR/pvm.env"
@@ -168,12 +213,18 @@ EOF
     grep -qx PVM_AUDIT_ROOT=/var/lib/pvm/audit "$PVM_INSTALL_ENV_DIR/pvm.env"
     backups=("$PVM_INSTALL_ENV_DIR"/upgrades/*/)
     state_file="$stage/state/restore-task/state.json"
-    printf '{"status":\n "resuming", "metadata":{"status":"running"}}\n' > "$state_file"
-    if bash deploy/install.sh --rollback "${backups[0]}"; then
-        fail "rollback replaced the current release during a restore"
-    fi
-    LC_ALL=C grep -aqx new-agentpvm "$PREFIX/agentpvm"
-    printf '{\n  "status": "running",\n  "metadata": {"status": "resuming"}\n}\n' > "$state_file"
+    for restore_state in \
+        '{"status":"resuming","metadata":{"status":"running"}}' \
+        '{"status":"ready","overlay_restore":{"staged_path":"/staging/overlay.qcow2"}}' \
+        '{"status":"ready","overlay_restore":{"spec_fp":"installed"}}' \
+        '{"status":"ready","reuse_overlay":true}'; do
+        printf '%s\n' "$restore_state" > "$state_file"
+        if bash deploy/install.sh --rollback "${backups[0]}"; then
+            fail "rollback replaced the current release during a restore: $restore_state"
+        fi
+        LC_ALL=C grep -aqx new-agentpvm "$PREFIX/agentpvm"
+    done
+    printf '{"status":"running","metadata":{"status":"resuming","overlay_restore":{},"reuse_overlay":true}}\n' > "$state_file"
     : > "$PVM_TEST_RESTART_LOG"
     touch "$PVM_TEST_PUBLISH_FAILURE"
     result=0
@@ -183,15 +234,31 @@ EOF
     grep -Fxq 'start agentpvm-webui.service' "$PVM_TEST_RESTART_LOG" || fail "WebUI stayed stopped after publication error"
     LC_ALL=C grep -aqx new-agentpvm "$PREFIX/agentpvm"
     rm -f "$PVM_TEST_PUBLISH_FAILURE"
+    : > "$PVM_TEST_RESTART_LOG"
+    touch "$PVM_TEST_RENAME_FAILURE"
+    result=0
+    bash deploy/install.sh --rollback "${backups[0]}" || result=$?
+    [ "$result" = 17 ] || fail "rollback did not compensate for a partial publication, status $result"
+    LC_ALL=C grep -aqx new-agentpvm "$PREFIX/agentpvm"
+    LC_ALL=C grep -aqx new-umlctl "$PREFIX/umlctl"
+    grep -Fxq 'start agentpvm-api.service' "$PVM_TEST_RESTART_LOG" || fail "API stayed stopped after compensation"
+
+    : > "$PVM_TEST_RESTART_LOG"
+    touch "$PVM_TEST_COMPENSATION_FAILURE"
+    result=0
+    bash deploy/install.sh --rollback "${backups[0]}" || result=$?
+    [ "$result" = 17 ] || fail "rollback lost its publication error after failed compensation"
+    test ! -s "$PVM_TEST_RESTART_LOG" || fail "services started with a partially restored release"
+    rm -f "$PVM_TEST_RENAME_FAILURE" "$PVM_TEST_COMPENSATION_FAILURE"
     bash deploy/install.sh --rollback "${backups[0]}"
     LC_ALL=C grep -aqx old-agentpvm "$PREFIX/agentpvm"
     touch "$PVM_TEST_RESTART_FAILURE"
-    if bash deploy/install.sh --upgrade; then
+    if bash "$stage/checkout/deploy/install.sh" --upgrade; then
         fail "failed service restart must fail the upgrade"
     fi
     LC_ALL=C grep -aqx old-agentpvm "$PREFIX/agentpvm"
     touch "$PVM_TEST_UNREADY"
-    if bash deploy/install.sh --upgrade; then
+    if bash "$stage/checkout/deploy/install.sh" --upgrade; then
         fail "a running service without a healthy API must fail the upgrade"
     fi
     LC_ALL=C grep -aqx old-agentpvm "$PREFIX/agentpvm"

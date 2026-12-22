@@ -15,6 +15,7 @@ import (
 
 	"uml-container/internal/cgroup"
 	"uml-container/internal/state"
+	"uml-container/internal/volume"
 )
 
 func isNotExist(err error) bool {
@@ -35,6 +36,7 @@ type Manager struct {
 	deepTasks map[string]bool   // taskID -> autopause should deep-pause (criu + kill)
 	nextGen   uint64
 	cg        *cgroup.Manager
+	Volumes   *volume.Manager
 	// quota is the optional pool seam (see quota.go); nil disables it.
 	quota QuotaHooks
 }
@@ -236,6 +238,19 @@ func (m *Manager) pause(taskID string, gen uint64) {
 		} else {
 			return
 		}
+	}
+	unlock, err := lockResume(taskID)
+	if err != nil {
+		m.rearmRetry(taskID, epoch)
+		return
+	}
+	defer unlock()
+	st, err = state.LoadState(taskID)
+	if err != nil || st.Status != state.StatusRunning {
+		return
+	}
+	if !m.epochCurrent(taskID, epoch) {
+		return
 	}
 	// Best-effort freeze: if the cgroup is not present (e.g. tests, or the
 	// task exited between Load and Freeze) still transition. A genuine

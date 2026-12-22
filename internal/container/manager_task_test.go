@@ -2,6 +2,7 @@ package container
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -9,11 +10,86 @@ import (
 	"testing"
 
 	"uml-container/internal/audit"
+	"uml-container/internal/cow"
 	"uml-container/internal/jail"
+	"uml-container/internal/snapshot"
 	"uml-container/internal/spec"
 	"uml-container/internal/state"
 	"uml-container/internal/uml"
 )
+
+func TestStartTaskUsesAndCompactsAuthorizedRestoredOverlay(t *testing.T) {
+	ctx := context.Background()
+	oldRoot := state.Root()
+	t.Cleanup(func() { state.SetRoot(oldRoot) })
+	mgr, launcher := newTestManager(t)
+	launcher.pid = 1 << 30
+	t.Setenv("PVM_VHOST_BACKEND", "")
+	base := testBaseImage(t)
+	s := minimalSpec(base)
+	s.Kernel.UseVhostBlk = true
+	s.Workspace.CompactOnExit = true
+	id := s.Runtime.Name
+	if err := mgr.StartTask(ctx, id, s); err != nil {
+		t.Fatal(err)
+	}
+	overlay := filepath.Join(state.Root(), id, "rootfs.qcow2")
+	disk, err := cow.OpenWritable(overlay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("restored guest data")
+	_, err = disk.WriteAt(payload, 0)
+	if err := errors.Join(err, disk.Close()); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := snapshot.CreateEventSnapshotWithOptions(id, "disk", "", nil, snapshot.SnapshotOptions{FilesystemOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := snapshot.Rollback(id, snap.ID); err != nil {
+		t.Fatal(err)
+	}
+	different := *s
+	different.Workspace.BaseImage = filepath.Join(filepath.Dir(base), "different.img")
+	if err := os.WriteFile(different.Workspace.BaseImage, make([]byte, 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	launcher.kernel = ""
+	if err := mgr.StartTask(ctx, id, &different); !errors.Is(err, snapshot.ErrSpecMismatch) || launcher.kernel != "" {
+		t.Fatalf("launch with changed base reached %q, error %v", launcher.kernel, err)
+	}
+	if err := mgr.StartTask(ctx, id, s); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := cow.OpenReadOnly(overlay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	got := make([]byte, len(payload))
+	if _, err := restored.ReadAt(got, 0); err != nil || string(got) != string(payload) {
+		t.Fatalf("rebooted overlay contains %q, error %v", got, err)
+	}
+	l, err := audit.Open(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	records, err := l.ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	compactions := 0
+	for _, record := range records {
+		if record.Action == "overlay_compact" && record.Decision == audit.DecisionAllow {
+			compactions++
+		}
+	}
+	if compactions != 2 {
+		t.Fatalf("successful overlay compactions = %d, want 2", compactions)
+	}
+}
 
 // trackingLauncher records the kernel/args it was started with and never blocks.
 type trackingLauncher struct {
@@ -25,7 +101,7 @@ type trackingLauncher struct {
 func (t *trackingLauncher) Start(ctx context.Context, kernel string, args []string, logFile io.Writer) (int, *uml.Process, error) {
 	t.kernel = kernel
 	t.args = args
-	return 999, &uml.Process{}, nil
+	return t.pid, &uml.Process{}, nil
 }
 func (t *trackingLauncher) Wait(*uml.Process) error { return nil }
 

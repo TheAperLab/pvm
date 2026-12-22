@@ -50,6 +50,26 @@ func (m *Manager) DeepPause(taskID string) error {
 	if st.Status != state.StatusRunning {
 		return fmt.Errorf("lifecycle: deep pause requires Running, task is %s", st.Status)
 	}
+	if len(st.VolumeBindings) > 0 {
+		if st.VolumesSurviveDetach == nil && m.Volumes != nil {
+			survives := true
+			for _, binding := range st.VolumeBindings {
+				survives = survives && m.Volumes.PreservesHostPathOnDetach(binding.Driver)
+			}
+			if survives {
+				if err := state.VerifyVolumeBindings(st.VolumeBindings); err != nil {
+					return fmt.Errorf("lifecycle: deep pause %s: verify legacy volume attachments: %w", taskID, err)
+				}
+				st.VolumesSurviveDetach = &survives
+				if err := state.SaveState(taskID, st); err != nil {
+					return err
+				}
+			}
+		}
+		if st.VolumesSurviveDetach == nil || !*st.VolumesSurviveDetach {
+			return fmt.Errorf("lifecycle: deep pause %s: external volume attachments cannot be retained after guest exit", taskID)
+		}
+	}
 	if st.PID <= 0 {
 		return fmt.Errorf("lifecycle: deep pause %s: no live PID recorded", taskID)
 	}
@@ -345,19 +365,11 @@ func (m *Manager) finishDeepResume(st *state.ContainerState) error {
 
 // The lock also covers a second controller or a startup scan during restore.
 func lockResume(taskID string) (func(), error) {
-	dir, err := state.ContainerDir(taskID)
+	unlock, err := state.LockLifecycle(taskID)
 	if err != nil {
-		return nil, err
-	}
-	f, err := os.OpenFile(filepath.Join(dir, ".resume.lock"), os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		f.Close()
 		return nil, fmt.Errorf("lifecycle: resume %s busy: %w", taskID, err)
 	}
-	return func() { _ = f.Close() }, nil
+	return unlock, nil
 }
 
 // IsDeepPaused reports whether the task's persisted state is a deep pause

@@ -20,7 +20,6 @@ import (
 	"io"
 	"os"
 
-	"strings"
 	"sync"
 	"time"
 )
@@ -32,6 +31,12 @@ var ErrNoSession = errors.New("console: no session attached")
 // ErrNoStdin is returned when the session exists but the guest console has
 // no writable stdin channel.
 var ErrNoStdin = errors.New("console: session has no stdin writer")
+
+// ErrOutputLost reports that command output was evicted before it could be read.
+var ErrOutputLost = errors.New("console: command output lost (ring buffer overrun)")
+
+// ErrStdinDesynchronized requires a fresh console input attachment.
+var ErrStdinDesynchronized = errors.New("console: an exec script was partially written; reattach console stdin")
 
 // Result carries one console exec outcome.
 type Result struct {
@@ -66,8 +71,9 @@ type Session struct {
 	// (monotonic), so ring wrap-around cannot alias positions.
 	total int64
 
-	stdinMu sync.Mutex
-	stdin   io.WriteCloser
+	stdinMu  sync.Mutex
+	stdin    *sessionStdin
+	stdinSem chan struct{}
 
 	// execSem serializes Exec calls on one session: concurrent Execs would
 	// interleave two marker scripts in the same stdin stream and attribute
@@ -88,7 +94,8 @@ func newSession(id string, ringSize int) *Session {
 	}
 	s := &Session{
 		id: id, ring: make([]byte, ringSize), maxLen: ringSize,
-		execSem: make(chan struct{}, 1),
+		execSem:  make(chan struct{}, 1),
+		stdinSem: make(chan struct{}, 1),
 	}
 	s.cond = sync.NewCond(&s.mu)
 	return s
@@ -152,15 +159,72 @@ func (s *Session) oldestLocked() int64 { return s.total - int64(s.size) }
 // SetStdin attaches the guest console stdin writer (the exec.Cmd pipe).
 func (s *Session) SetStdin(w io.WriteCloser) {
 	s.stdinMu.Lock()
-	s.stdin = w
+	s.stdin = nil
+	if w != nil {
+		s.stdin = &sessionStdin{session: s, writer: w}
+	}
 	s.stdinMu.Unlock()
 }
 
-// Stdin returns the current stdin writer (nil when absent).
+// Stdin returns a serialized writer to the current stdin pipe (nil when absent).
 func (s *Session) Stdin() io.WriteCloser {
+	w := s.stdinWriter()
+	if w == nil {
+		return nil
+	}
+	return w
+}
+
+func (s *Session) stdinWriter() *sessionStdin {
 	s.stdinMu.Lock()
 	defer s.stdinMu.Unlock()
 	return s.stdin
+}
+
+type sessionStdin struct {
+	session        *Session
+	writer         io.WriteCloser
+	desynchronized bool // guarded by the session's stdinSem
+}
+
+func (w *sessionStdin) Write(p []byte) (int, error) {
+	return w.write(context.Background(), p, time.Time{})
+}
+
+func (w *sessionStdin) Close() error { return w.writer.Close() }
+
+func (w *sessionStdin) write(ctx context.Context, p []byte, deadline time.Time) (int, error) {
+	select {
+	case w.session.stdinSem <- struct{}{}:
+		defer func() { <-w.session.stdinSem }()
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if w.desynchronized {
+		return 0, ErrStdinDesynchronized
+	}
+	if !deadline.IsZero() {
+		if pipe, ok := w.writer.(interface{ SetWriteDeadline(time.Time) error }); ok {
+			if err := pipe.SetWriteDeadline(deadline); err != nil {
+				return 0, fmt.Errorf("set write deadline: %w", err)
+			}
+			defer pipe.SetWriteDeadline(time.Time{})
+		}
+	}
+	n, err := w.writer.Write(p)
+	if !deadline.IsZero() && n < len(p) {
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+		if n > 0 {
+			w.desynchronized = true
+			err = errors.Join(err, ErrStdinDesynchronized)
+		}
+	}
+	return n, err
 }
 
 // Close marks the session dead and wakes all waiters.
@@ -375,8 +439,8 @@ func findMarkerEnd(collected []byte, token string) (int, int, int) {
 // A nonzero guest exit code is returned in Result, not as an error.
 //
 // Calls on one session are serialized. Nonpositive timeout defaults to 30
-// seconds and bounds the marker wait after stdin is written, excluding time
-// waiting for another Exec or writing stdin. Cancellation or timeout does
+// seconds and bounds both the marker wait and writes to the guest stdin pipe.
+// Time spent waiting for another Exec is bounded by the context. Cancellation or timeout does
 // not stop the guest command. Missing stdin returns ErrNoStdin; token and
 // stdin write failures propagate. Cancellation while waiting for another Exec
 // or checked before a tail wait returns ctx.Err(); tail-wait errors, including
@@ -403,7 +467,7 @@ func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, e
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	w := s.Stdin()
+	w := s.stdinWriter()
 	if w == nil {
 		return nil, ErrNoStdin
 	}
@@ -422,15 +486,20 @@ func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, e
 	// Newlines before/after keep markers on their own lines even when the
 	// console echo interleaves with a pending prompt.
 	script := fmt.Sprintf("\necho %q\n%s\necho \"__PVM_E_%s__:$?\"\n", begin, cmd, token)
-	if _, err := w.Write([]byte(script)); err != nil {
+	writeCtx, cancel := context.WithTimeout(ctx, timeout)
+	deadline, _ := writeCtx.Deadline()
+	_, err = w.write(writeCtx, []byte(script), deadline)
+	cancel()
+	if err != nil {
 		return nil, fmt.Errorf("console: stdin write: %w", err)
 	}
 
 	var collected []byte
 	begun, emitted := false, false
+	gapBeforeBegin := false
 	endPrefix := []byte("__PVM_E_" + token + "__:")
 	off := int64(startOff)
-	deadline := time.Now().Add(timeout)
+	deadline = time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		// No fixed pre-sleep: waitTailSince blocks (bounded, ctx-aware)
 		// until new bytes land or the deadline passes. The old shape slept
@@ -441,31 +510,40 @@ func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, e
 			return nil, ctx.Err()
 		default:
 		}
-		// Track the ABSOLUTE end offset: after a ring wrap the chunk may
-		// start later than requested, and deriving the next offset from
-		// the caller-side length would re-read already-returned bytes.
 		chunk, next, err := s.waitTailSince(ctx, int(off), time.Until(deadline))
 		if err != nil {
 			break
 		}
+		if next-int64(len(chunk)) > off {
+			if begun || bytes.Contains(collected, begin) {
+				return nil, ErrOutputLost
+			}
+			collected = nil
+			gapBeforeBegin = true
+		}
 		off = next
 		collected = append(collected, chunk...)
-		if emit != nil {
-			if !begun {
-				start := bytes.Index(collected, begin)
-				if start < 0 {
-					collected = append([]byte(nil), tailN(collected, len(begin)-1)...)
-					continue
+		if !begun {
+			start := bytes.Index(collected, begin)
+			if start < 0 {
+				if gapBeforeBegin {
+					if end, _, _ := findMarkerEnd(collected, token); end >= 0 {
+						return nil, ErrOutputLost
+					}
 				}
-				lf := bytes.IndexByte(collected[start:], '\n')
-				if lf < 0 {
-					collected = collected[start:]
-					continue
-				}
-				begun = true
-				collected = collected[start+lf+1:]
+				collected = append([]byte(nil), tailN(collected, len(endPrefix)+4)...)
+				continue
 			}
-			end, _, exit := findMarkerEnd(collected, token)
+			lf := bytes.IndexByte(collected[start:], '\n')
+			if lf < 0 {
+				collected = collected[start:]
+				continue
+			}
+			begun = true
+			collected = collected[start+lf+1:]
+		}
+		end, _, exit := findMarkerEnd(collected, token)
+		if emit != nil {
 			n := end
 			if n < 0 {
 				n = consoleOutputLength(collected, endPrefix)
@@ -486,9 +564,9 @@ func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, e
 			collected = append([]byte(nil), collected[n:]...)
 			continue
 		}
-		if ms, me, exit := findMarkerEnd(collected, token); ms >= 0 {
-			out := extractBetween(collected, begin, collected[ms:me])
-			return &Result{Stdout: out, ExitCode: exit, Duration: time.Since(started)}, nil
+		if end >= 0 {
+			out := bytes.TrimLeft(collected[:end], "\r\n")
+			return &Result{Stdout: string(out), ExitCode: exit, Duration: time.Since(started)}, nil
 		}
 	}
 	return nil, fmt.Errorf("console: exec timed out after %s (no END marker; guest may not be at a shell prompt); collected tail: %q", timeout, tailN(collected, 300))
@@ -517,28 +595,6 @@ func tailN(buf []byte, n int) []byte {
 		return buf
 	}
 	return buf[len(buf)-n:]
-}
-
-// extractBetween trims everything up to the end of the BEGIN marker line and
-// everything from the END marker line, returning the captured output.
-func extractBetween(buf []byte, begin, end []byte) string {
-	s := string(buf)
-	bi := strings.Index(s, string(begin))
-	if bi >= 0 {
-		if nl := strings.IndexByte(s[bi:], '\n'); nl >= 0 {
-			s = s[bi+nl+1:]
-		} else {
-			s = ""
-		}
-	}
-	ei := strings.Index(s, string(end))
-	if ei >= 0 {
-		s = s[:ei]
-	}
-	// Drop the echoed command line when the console echoes input: the first
-	// line after BEGIN is usually the echo of the command itself only when
-	// it exactly matches; keep output verbatim otherwise.
-	return strings.TrimLeft(s, "\r\n")
 }
 
 func randomToken() (string, error) {

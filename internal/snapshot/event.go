@@ -18,6 +18,7 @@ import (
 	"uml-container/internal/fsjson"
 	"uml-container/internal/image"
 	"uml-container/internal/state"
+	"uml-container/internal/vhost"
 
 	"golang.org/x/sys/unix"
 )
@@ -47,16 +48,33 @@ var eventSnapshotMu = make(snapshotLock, 1)
 // WithSnapshotFiles keeps a snapshot and its storage dependencies available
 // while a consumer reads or materializes its data.
 func WithSnapshotFiles(ctx context.Context, read func() error) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case eventSnapshotMu <- struct{}{}:
-	}
-	defer eventSnapshotMu.Unlock()
-	if err := ctx.Err(); err != nil {
+	unlock, err := lockSnapshotFiles(ctx)
+	if err != nil {
 		return err
 	}
+	defer unlock()
 	return read()
+}
+
+func lockSnapshotFiles(ctx context.Context) (func(), error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case eventSnapshotMu <- struct{}{}:
+	}
+	if err := ctx.Err(); err != nil {
+		eventSnapshotMu.Unlock()
+		return nil, err
+	}
+	unlock, err := lockCloneFiles(ctx)
+	if err != nil {
+		eventSnapshotMu.Unlock()
+		return nil, err
+	}
+	return func() {
+		unlock()
+		eventSnapshotMu.Unlock()
+	}, nil
 }
 
 // pidMatchesStart reports whether pid still names the process started at
@@ -193,11 +211,43 @@ func snapshotsDir(containerID string) (string, error) {
 // SnapshotOptions selects what an event snapshot captures.
 type SnapshotOptions struct {
 	// FilesystemOnly skips the CRIU memory dump and captures only the
-	// persisted state and the disk overlay. The guest is still frozen for
-	// the overlay copy so the captured disk describes one instant; restoring
-	// the snapshot boots a fresh guest over that disk.
+	// persisted state and disk. The vhost backend pauses disk I/O for the
+	// capture, and restoring the snapshot boots a fresh guest over that disk.
 	FilesystemOnly bool
 	TTL            time.Duration
+	Tenant         string // empty for unrestricted operators and internal callers
+}
+
+// ErrTaskNotFound also hides resources outside an authenticated tenant.
+var ErrTaskNotFound = errors.New("snapshot: task or snapshot not found")
+
+func checkTaskTenant(st *state.ContainerState, tenant string) error {
+	if tenant != "" && (st == nil || st.Tenant != tenant) {
+		return ErrTaskNotFound
+	}
+	return nil
+}
+
+func checkCurrentTaskTenant(taskID, tenant string) error {
+	if tenant == "" {
+		return nil
+	}
+	st, _ := state.LoadState(taskID)
+	return checkTaskTenant(st, tenant)
+}
+
+func checkSnapshotTenant(dir, tenant string) error {
+	if tenant == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	var owner struct {
+		Tenant string `json:"tenant"`
+	}
+	if err != nil || json.Unmarshal(raw, &owner) != nil || owner.Tenant != tenant {
+		return ErrTaskNotFound
+	}
+	return nil
 }
 
 // CreateEventSnapshot creates an event-level snapshot for a task/container.
@@ -213,16 +263,15 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 	if !validContainerID.MatchString(taskID) {
 		return nil, fmt.Errorf("snapshot: invalid task id %q", taskID)
 	}
+	if err := checkCurrentTaskTenant(taskID, opts.Tenant); err != nil {
+		return nil, err
+	}
 	if eventID == "" {
 		eventID = "manual"
 	}
 	if opts.TTL < 0 || (opts.TTL > 0 && auditHash != "") {
 		return nil, fmt.Errorf("snapshot: TTL must be nonnegative and is only supported for snapshots without an audit reference")
 	}
-
-	eventSnapshotMu.Lock()
-	defer eventSnapshotMu.Unlock()
-
 	dir, err := state.ContainerDir(taskID)
 	if err != nil {
 		return nil, err
@@ -230,10 +279,35 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 	if _, err := os.Stat(dir); err != nil {
 		return nil, fmt.Errorf("snapshot: container dir not found for %s: %w", taskID, err)
 	}
+	releaseRuntime, err := state.ClaimRuntime(taskID)
+	runtimeBusy := errors.Is(err, syscall.EWOULDBLOCK)
+	if err != nil && !runtimeBusy {
+		return nil, err
+	}
+	if !runtimeBusy {
+		defer releaseRuntime()
+	}
+
+	unlock, err := lockSnapshotFiles(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	st, err := state.LoadState(taskID)
+	if authErr := checkTaskTenant(st, opts.Tenant); authErr != nil {
+		return nil, authErr
+	}
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: load state for %s: %w", taskID, err)
+	}
+	if st.Status == state.StatusResuming {
+		return nil, fmt.Errorf("%w: task is restoring", ErrSnapshotInUse)
+	}
+	if !runtimeBusy && !state.PIDIdentityOK(st) {
+		if err := completeOverlayRestore(st); err != nil {
+			return nil, fmt.Errorf("snapshot: finish pending overlay restore: %w", err)
+		}
 	}
 
 	snapDir, err := snapshotsDir(taskID)
@@ -244,6 +318,57 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 		return nil, fmt.Errorf("snapshot: create snapshot dir: %w", err)
 	}
 
+	overlaySrc, activeVhost, err := taskOverlay(dir, st)
+	if err != nil {
+		if errors.Is(err, errLegacyRelativeOverlay) {
+			return nil, fmt.Errorf("%w: %w", ErrSnapshotInUse, err)
+		}
+		return nil, err
+	}
+	vhostLive := activeVhost && state.PIDIdentityOK(st)
+	if activeVhost && runtimeBusy && !vhostLive {
+		return nil, fmt.Errorf("%w: task runtime is starting or cleaning up", ErrSnapshotInUse)
+	}
+	if opts.Tenant != "" && runtimeBusy && !state.PIDIdentityOK(st) {
+		return nil, fmt.Errorf("%w: task runtime is starting or cleaning up", ErrSnapshotInUse)
+	}
+	var releaseIO func()
+	if vhostLive {
+		if !st.VhostDiskGate || st.Metadata[state.MetaPIDStart] == "" ||
+			(st.Status != state.StatusRunning && st.Status != state.StatusSuspended) {
+			return nil, fmt.Errorf("%w: live vhost backend cannot capture safely; stop the task first", ErrSnapshotInUse)
+		}
+		unlockLifecycle, err := state.LockLifecycle(taskID)
+		if err != nil {
+			return nil, fmt.Errorf("%w: lock task lifecycle: %v", ErrSnapshotInUse, err)
+		}
+		defer unlockLifecycle()
+		current, err := state.LoadState(taskID)
+		if authErr := checkTaskTenant(current, opts.Tenant); authErr != nil {
+			return nil, authErr
+		}
+		if err != nil || current.PID != st.PID || current.Status != st.Status ||
+			current.ActiveOverlay != st.ActiveOverlay || !state.PIDIdentityOK(st) {
+			return nil, fmt.Errorf("%w: vhost runtime changed before snapshot", ErrSnapshotInUse)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		// Every disk request goes through the backend gate. Its lock is
+		// released by the kernel if the snapshot process exits, and acquiring
+		// it leaves any existing incident or lifecycle freeze in place.
+		releaseIO, err = vhost.QuiesceDisk(ctx, taskID)
+		cancel()
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return nil, fmt.Errorf("%w: quiesce vhost disk: %w", ErrSnapshotInUse, err)
+			}
+			return nil, fmt.Errorf("snapshot: quiesce vhost disk: %w", err)
+		}
+		defer func() {
+			if releaseIO != nil {
+				releaseIO()
+			}
+		}()
+	}
 	now := time.Now().UTC()
 	snapID := fmt.Sprintf("snap-%s-%d", taskID, now.UnixNano())
 	targetDir := filepath.Join(snapDir, snapID)
@@ -262,7 +387,7 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 	// liveGuest is a Running task whose recorded PID still names the
 	// original process — the only case worth freezing.
 	liveGuest := st.PID > 0 && st.Status == state.StatusRunning
-	if liveGuest && !pidMatchesStart(st.PID, st.StartedAt) {
+	if liveGuest && !vhostLive && !pidMatchesStart(st.PID, st.StartedAt) {
 		// The recorded PID now names a DIFFERENT process (PID reuse after a
 		// crash): dumping it would write a stranger's memory into this task's
 		// snapshot, and freezing it would suspend an unrelated process. Skip
@@ -284,7 +409,7 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 	// point-in-time image.
 	frozen := false
 	var freeze *freezeHandle
-	if liveGuest {
+	if liveGuest && !vhostLive {
 		// Pin the validated PID with a pidfd BEFORE signaling: see
 		// freezeHandle. stop() failing (guest just died) leaves frozen=false
 		// and no thaw is attempted, as before.
@@ -319,6 +444,8 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 			err = fsjson.Write(headPath, memoryHead{})
 		}
 		if err == nil {
+			// Let CRIU enforce its task collection timeout and clean up its
+			// tracees before releasing the vhost disk gate.
 			err = runMemoryDump(st.PID, MemoryImagesDir(targetDir), prevRel, true, trackMemory, false)
 		}
 		if err == nil {
@@ -339,18 +466,26 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 	}
 
 	// 1. Snapshot state.json
-	stateSrc := filepath.Join(dir, "state.json")
-	if data, err := os.ReadFile(stateSrc); err == nil {
-		if err := os.WriteFile(filepath.Join(targetDir, "state.json"), data, 0644); err != nil {
-			os.RemoveAll(targetDir)
-			return nil, fmt.Errorf("snapshot: save state copy: %w", err)
-		}
+	if err := fsjson.Write(filepath.Join(targetDir, "state.json"), st); err != nil {
+		os.RemoveAll(targetDir)
+		return nil, fmt.Errorf("snapshot: save state copy: %w", err)
 	}
 
 	// 2. Snapshot disk overlay (if qcow2 overlay exists)
-	overlaySrc := filepath.Join(dir, "overlay.qcow2")
 	overlayDst := ""
-	if _, err := os.Stat(overlaySrc); err == nil {
+	if activeVhost {
+		overlayDst = filepath.Join(targetDir, "overlay.qcow2")
+		// Materialize all layers so replacing a task's backing image cannot
+		// change an already-published snapshot or a template exported from it.
+		if err := cow.ConvertToQcow2(context.Background(), overlaySrc, overlayDst, cow.ConvertDefaultOpt); err != nil {
+			_ = os.RemoveAll(targetDir)
+			return nil, fmt.Errorf("snapshot: capture active overlay: %w", err)
+		}
+		if vhostLive && !state.PIDIdentityOK(st) {
+			_ = os.RemoveAll(targetDir)
+			return nil, fmt.Errorf("%w: task exited during vhost disk capture", ErrSnapshotInUse)
+		}
+	} else if _, err := os.Stat(overlaySrc); err == nil {
 		overlayDst = filepath.Join(targetDir, "overlay.qcow2")
 		// Create a new overlay branching from the current overlay (instant copy)
 		if err := cow.CreateOverlay(context.Background(), overlaySrc, overlayDst); err != nil {
@@ -380,11 +515,22 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 		_ = os.RemoveAll(targetDir)
 		return nil, err
 	}
-	// Both captures (memory + overlay) are complete: thaw the guest.
-	// Clear frozen FIRST so the deferred safety net never double-sends.
+	// Release the legacy process stop or vhost I/O gate before publication.
 	if frozen {
 		frozen = false
 		freeze.cont()
+	}
+	if releaseIO != nil {
+		releaseIO()
+		releaseIO = nil
+	}
+	if opts.Tenant != "" && runtimeBusy {
+		current, err := state.LoadState(taskID)
+		if err != nil || checkTaskTenant(current, opts.Tenant) != nil || !state.PIDIdentityOK(st) ||
+			current.PID != st.PID || current.Metadata[state.MetaPIDStart] != st.Metadata[state.MetaPIDStart] {
+			_ = os.RemoveAll(targetDir)
+			return nil, fmt.Errorf("%w: task runtime changed during snapshot", ErrSnapshotInUse)
+		}
 	}
 
 	if metadata == nil {
@@ -407,12 +553,7 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 		snap.ExpiresAt = &expiresAt
 	}
 
-	metaBytes, err := json.MarshalIndent(snap, "", "  ")
-	if err != nil {
-		os.RemoveAll(targetDir)
-		return nil, fmt.Errorf("snapshot: marshal metadata: %w", err)
-	}
-	if err := os.WriteFile(filepath.Join(targetDir, "snapshot.json"), metaBytes, 0644); err != nil {
+	if err := fsjson.Write(filepath.Join(targetDir, "snapshot.json"), snap); err != nil {
 		os.RemoveAll(targetDir)
 		return nil, fmt.Errorf("snapshot: write metadata: %w", err)
 	}
@@ -426,12 +567,20 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 
 // ListEventSnapshots lists all event snapshots recorded for a task.
 func ListEventSnapshots(taskID string) ([]EventSnapshot, error) {
+	return ListEventSnapshotsForTenant(taskID, "")
+}
+
+// ListEventSnapshotsForTenant returns snapshots owned by the given tenant.
+func ListEventSnapshotsForTenant(taskID, tenant string) ([]EventSnapshot, error) {
 	if !validContainerID.MatchString(taskID) {
 		return nil, fmt.Errorf("snapshot: invalid task id %q", taskID)
 	}
 
 	eventSnapshotMu.Lock()
 	defer eventSnapshotMu.Unlock()
+	if err := checkCurrentTaskTenant(taskID, tenant); err != nil {
+		return nil, err
+	}
 
 	snapDir, err := snapshotsDir(taskID)
 	if err != nil {
@@ -450,7 +599,11 @@ func ListEventSnapshots(taskID string) ([]EventSnapshot, error) {
 		if !ent.IsDir() {
 			continue
 		}
-		metaPath := filepath.Join(snapDir, ent.Name(), "snapshot.json")
+		target := filepath.Join(snapDir, ent.Name())
+		if err := checkSnapshotTenant(target, tenant); err != nil {
+			continue
+		}
+		metaPath := filepath.Join(target, "snapshot.json")
 		data, err := os.ReadFile(metaPath)
 		if err != nil {
 			continue
@@ -472,6 +625,11 @@ func ListEventSnapshots(taskID string) ([]EventSnapshot, error) {
 
 // GetEventSnapshot retrieves a specific event snapshot for a task.
 func GetEventSnapshot(taskID, snapshotID string) (*EventSnapshot, error) {
+	return GetEventSnapshotForTenant(taskID, snapshotID, "")
+}
+
+// GetEventSnapshotForTenant retrieves a snapshot within the tenant's tasks.
+func GetEventSnapshotForTenant(taskID, snapshotID, tenant string) (*EventSnapshot, error) {
 	if !validContainerID.MatchString(taskID) {
 		return nil, fmt.Errorf("snapshot: invalid task id %q", taskID)
 	}
@@ -481,12 +639,19 @@ func GetEventSnapshot(taskID, snapshotID string) (*EventSnapshot, error) {
 
 	eventSnapshotMu.Lock()
 	defer eventSnapshotMu.Unlock()
+	if err := checkCurrentTaskTenant(taskID, tenant); err != nil {
+		return nil, err
+	}
 
 	snapDir, err := snapshotsDir(taskID)
 	if err != nil {
 		return nil, err
 	}
-	metaPath := filepath.Join(snapDir, snapshotID, "snapshot.json")
+	target := filepath.Join(snapDir, snapshotID)
+	if err := checkSnapshotTenant(target, tenant); err != nil {
+		return nil, err
+	}
+	metaPath := filepath.Join(target, "snapshot.json")
 	data, err := os.ReadFile(metaPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -503,6 +668,11 @@ func GetEventSnapshot(taskID, snapshotID string) (*EventSnapshot, error) {
 
 // DeleteEventSnapshot removes a specific event snapshot.
 func DeleteEventSnapshot(taskID, snapshotID string) error {
+	return DeleteEventSnapshotForTenant(taskID, snapshotID, "")
+}
+
+// DeleteEventSnapshotForTenant removes a snapshot owned by the tenant.
+func DeleteEventSnapshotForTenant(taskID, snapshotID, tenant string) error {
 	if !validContainerID.MatchString(taskID) {
 		return fmt.Errorf("snapshot: invalid task id %q", taskID)
 	}
@@ -510,8 +680,21 @@ func DeleteEventSnapshot(taskID, snapshotID string) error {
 		return fmt.Errorf("snapshot: invalid snapshot id %q", snapshotID)
 	}
 
-	eventSnapshotMu.Lock()
-	defer eventSnapshotMu.Unlock()
+	unlock, err := lockSnapshotFiles(context.Background())
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := checkCurrentTaskTenant(taskID, tenant); err != nil {
+		return err
+	}
+	dir, err := snapshotsDir(taskID)
+	if err != nil {
+		return err
+	}
+	if err := checkSnapshotTenant(filepath.Join(dir, snapshotID), tenant); err != nil {
+		return err
+	}
 	return deleteEventSnapshot(taskID, snapshotID)
 }
 
@@ -550,8 +733,11 @@ func SweepExpiredEventSnapshots(taskID string, now time.Time) error {
 	if !validContainerID.MatchString(taskID) {
 		return fmt.Errorf("snapshot: invalid task id %q", taskID)
 	}
-	eventSnapshotMu.Lock()
-	defer eventSnapshotMu.Unlock()
+	unlock, err := lockSnapshotFiles(context.Background())
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	root, err := snapshotsDir(taskID)
 	if err != nil {
 		return err

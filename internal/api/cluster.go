@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"uml-container/internal/cgroup"
-	"uml-container/internal/container"
 	"uml-container/internal/fsjson"
 	"uml-container/internal/image"
 	"uml-container/internal/lifecycle"
@@ -253,7 +252,7 @@ func chooseClusterNode(db *clusterState, job clusterJob, now time.Time) string {
 	return best
 }
 
-func registerDiskCluster(api *echo.Group, auto *lifecycle.Manager, templates *template.Store) error {
+func registerDiskCluster(api *echo.Group, auto *lifecycle.Manager, templates *template.Store, runWorker bool) error {
 	root := strings.TrimSpace(os.Getenv("PVM_CLUSTER_ROOT"))
 	if root == "" {
 		return nil
@@ -397,6 +396,9 @@ func registerDiskCluster(api *echo.Group, auto *lifecycle.Manager, templates *te
 		return clusterReply(c, err)
 	})
 
+	if !runWorker {
+		return nil
+	}
 	worker := os.Getenv("PVM_CLUSTER_WORKER_ID")
 	if worker == "" {
 		return nil
@@ -532,7 +534,7 @@ func (d *diskCluster) execute(job clusterJob, auto *lifecycle.Manager) {
 			next.Phase = "failed"
 		}
 	} else {
-		next.Checkpoint, err = d.capture(ctx, job, auto)
+		next.Checkpoint, err = d.capture(ctx, job)
 		if err != nil {
 			next.Checkpoint = job.Checkpoint
 		}
@@ -713,7 +715,7 @@ func finishClusterFreeze(auto *lifecycle.Manager, id, intent string) error {
 	return syncClusterDir(filepath.Dir(intent))
 }
 
-func (d *diskCluster) capture(ctx context.Context, job clusterJob, auto *lifecycle.Manager) (string, error) {
+func (d *diskCluster) capture(ctx context.Context, job clusterJob) (string, error) {
 	release := taskLock(job.Sandbox)
 	defer release()
 	st, err := state.LoadState(job.Sandbox)
@@ -728,80 +730,17 @@ func (d *diskCluster) capture(ctx context.Context, job clusterJob, auto *lifecyc
 	events := filepath.Join(cg.CgroupRoot, job.Sandbox, "cgroup.events")
 	switch st.Status {
 	case state.StatusRunning:
-		if job.Action == "park" {
-			return "", errors.New("shut down the guest before parking")
-		}
-		if !state.PIDIdentityOK(st) {
-			return "", errors.New("sandbox process identity is stale")
-		}
-		if member, err := cg.ContainsPID(st.ID, st.PID); err != nil || !member {
-			return "", errors.New("sandbox process is outside its task cgroup")
-		}
-		localCtx := ctx
-		if !st.Deadline.IsZero() {
-			var cancel context.CancelFunc
-			localCtx, cancel = context.WithDeadline(ctx, st.Deadline)
-			defer cancel()
-		}
-		if localCtx.Err() != nil {
-			applySandboxDeadline(auto, st.ID, time.Now().UTC(), false)
-			return "", localCtx.Err()
-		}
-		if err := container.RunLifecycleHook(localCtx, job.Sandbox,
-			`test -r /proc/self/mountinfo && awk 'index($5, "/mnt/pvm-volumes/") == 1 { found = 1 } END { exit found }' /proc/self/mountinfo`); err != nil {
-			if !st.Deadline.IsZero() && !time.Now().Before(st.Deadline) {
-				applySandboxDeadline(auto, st.ID, time.Now().UTC(), false)
-			}
-			return "", errors.New("guest live mount state could not be verified")
-		}
-		// Create the private local snapshot while frozen, then do the potentially
-		// slow shared-storage transfer with the guest running.
-		tmp, err := os.MkdirTemp(dir, ".cluster-checkpoint-")
-		if err != nil {
-			return "", err
-		}
-		defer os.RemoveAll(tmp)
-		checkpoint := filepath.Join(tmp, "rootfs.img")
-		intent := filepath.Join(dir, clusterFreezeIntent)
-		unlockFreeze, err := lockClusterFreeze(dir)
-		if err != nil {
-			return "", err
-		}
-		defer func() {
-			if unlockFreeze != nil {
-				unlockFreeze()
-			}
-		}()
-		if err := finishClusterFreeze(auto, st.ID, intent); err != nil {
-			return "", err
-		}
-		if err := localCtx.Err(); err != nil {
-			return "", err
-		}
-		if err := fsjson.Write(intent, stampTaskProcess(st)); err != nil {
-			return "", err
-		}
-		freezeCtx, cancel := context.WithTimeout(localCtx, 5*time.Second)
-		err = cg.FreezeAndWait(freezeCtx, job.Sandbox)
-		cancel()
-		if err == nil {
-			err = image.CloneRootfs(localCtx, filepath.Join(dir, "rootfs.img"), checkpoint)
-		}
-		if err := errors.Join(err, finishClusterFreeze(auto, st.ID, intent), localCtx.Err()); err != nil {
-			return "", err
-		}
-		unlockFreeze()
-		unlockFreeze = nil
-		local, err := os.Open(checkpoint)
-		if err != nil {
-			return "", err
-		}
-		defer local.Close()
-		release()
-		// The open descriptor keeps the completed local copy available even
-		// if deadline processing removes the task during the shared publish.
-		return d.publish(ctx, fmt.Sprintf("/proc/self/fd/%d", local.Fd()))
+		// Console results and the live-mount journal are guest-attested.
+		// The host cannot use them to establish that an online checkpoint
+		// has no external volume dependencies.
+		return "", errors.New("shut down the guest before checkpointing: online external volume dependencies cannot be independently verified")
 	case state.StatusExited, state.StatusStopped:
+		if err := cg.VerifyV2(st.ID); err != nil {
+			return "", err
+		}
+		if state.PIDIdentityOK(st) {
+			return "", errors.New("original sandbox process is still running")
+		}
 		raw, err := os.ReadFile(events)
 		if err != nil || !slices.Contains(strings.Split(string(raw), "\n"), "populated 0") {
 			return "", errors.New("original sandbox cgroup is not confirmed empty")

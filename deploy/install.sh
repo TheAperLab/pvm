@@ -158,8 +158,27 @@ write_service_unit() {
   return 1
 }
 
+check_build_assets() {
+  if [[ ! -s "$REPO_ROOT/webui/.output/public/index.html" ]]; then
+    err "missing WebUI build; as a regular user, run: cd webui && pnpm install --frozen-lockfile && pnpm run generate"
+    return 1
+  fi
+  local name arch
+  for name in bpf tapdp; do
+    for arch in bpfel bpfeb; do
+      if [[ ! -s "$REPO_ROOT/internal/network/${name}_${arch}.o" || ! -s "$REPO_ROOT/internal/network/${name}_${arch}.go" ]]; then
+        err "missing eBPF build; as a regular user, run: go generate ./internal/network"
+        return 1
+      fi
+    done
+  done
+}
+
 do_install() {
   need_root
+  if command -v go >/dev/null 2>&1; then
+    check_build_assets
+  fi
   preflight
   load_env_file
   write_env_file
@@ -208,18 +227,6 @@ do_install() {
 
 # Upgrades stage the new binaries before replacing the installed release.
 # The backup includes the two units and the exact environment in use.
-publish_file() {
-  local source=$1 target=$2 mode=$3 tmp status
-  tmp="$(mktemp "$(dirname "$target")/.pvm-upgrade.XXXXXX")" || return
-  if install -m "$mode" "$source" "$tmp" && mv -fT "$tmp" "$target"; then
-    return 0
-  else
-    status=$?
-  fi
-  rm -f -- "$tmp" || true
-  return "$status"
-}
-
 check_unit_paths() {
   local unit=$1 load_state command config
   if ! load_state="$(systemctl show --property=LoadState --value "$unit")"; then
@@ -263,18 +270,22 @@ restart_ready() {
 }
 
 check_rollback_state() {
-  # Read the top-level status from state.SaveState's JSON. Consume quoted
-  # strings as whole tokens so nested metadata cannot impersonate that field.
+  # Consume quoted strings as whole tokens so nested metadata cannot
+  # impersonate the top-level lifecycle or disk restore fields.
   awk '
     { json = json $0 "\n" }
     END {
       while (match(json, /"([^"\\]|\\.)*"|[][{}:,]|[^[:space:]]/)) {
         token = substr(json, RSTART, RLENGTH)
         json = substr(json, RSTART + RLENGTH)
-        if (depth == 1 && (prev == "{" || prev == ",") && token == "\"status\"") {
-          if (!match(json, /^[[:space:]]*:[[:space:]]*"[a-z_]+"/)) exit 2
-          status = substr(json, RSTART, RLENGTH)
-          if (status ~ /"resuming"$/) exit 1
+        if (depth == 1 && (prev == "{" || prev == ",")) {
+          if (token == "\"status\"") {
+            if (!match(json, /^[[:space:]]*:[[:space:]]*"[a-z_]+"/)) exit 2
+            status = substr(json, RSTART, RLENGTH)
+            if (status ~ /"resuming"$/) exit 1
+          }
+          if (token == "\"overlay_restore\"" && json !~ /^[[:space:]]*:[[:space:]]*null[[:space:]]*[,}]/) exit 1
+          if (token == "\"reuse_overlay\"" && json !~ /^[[:space:]]*:[[:space:]]*false[[:space:]]*[,}]/) exit 1
         }
         if (token == "{" || token == "[") depth++
         if (token == "}" || token == "]") depth--
@@ -286,22 +297,75 @@ check_rollback_state() {
 }
 
 publish_release() {
-  local backup=$1 unit
-  publish_file "$backup/agentpvm" "$PREFIX/agentpvm" 0755 || return
-  publish_file "$backup/umlctl" "$PREFIX/umlctl" 0755 || return
-  publish_file "$backup/pvm.env" "$ENV_FILE" 0600 || return
+  local source=$1 unit target stage i failed=0 applied=0 units_reloaded=0
+  local -a names=(agentpvm umlctl pvm.env) modes=(0755 0755 0600)
+  local -a targets=("$PREFIX/agentpvm" "$PREFIX/umlctl" "$ENV_FILE") stages=()
   for unit in agentpvm-api.service agentpvm-webui.service; do
-    if [[ -f "$backup/$unit" ]]; then
-      publish_file "$backup/$unit" "$UNIT_DIR/$unit" 0644 || return
+    if [[ -f "$source/$unit" ]]; then
+      names+=("$unit")
+      modes+=(0644)
+      targets+=("$UNIT_DIR/$unit")
     fi
   done
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl daemon-reload || return
+
+  # Stage all files and recovery copies beside their destinations so
+  # publication and compensation can both use an atomic rename.
+  release_consistent=1
+  for i in "${!targets[@]}"; do
+    target=${targets[i]}
+    if [[ -d "$target" ]]; then
+      err "cannot publish a file over directory $target"
+      failed=1
+      break
+    fi
+    if [[ ! -f "$source/${names[i]}" ]] || { [[ ${names[i]} != pvm.env ]] && [[ ! -s "$source/${names[i]}" ]]; }; then
+      err "missing or invalid release file $source/${names[i]}"
+      failed=1
+      break
+    fi
+    stage="$(mktemp -d "$(dirname "$target")/.pvm-release.XXXXXX")" || { failed=$?; break; }
+    stages+=("$stage")
+    install -m "${modes[i]}" "$source/${names[i]}" "$stage/new" || { failed=$?; break; }
+    if [[ -e "$target" || -L "$target" ]]; then
+      cp -aT -- "$target" "$stage/previous" || { failed=$?; break; }
+    fi
+  done
+  if (( failed == 0 )); then
+    for i in "${!targets[@]}"; do
+      mv -fT -- "${stages[i]}/new" "${targets[i]}" || { failed=$?; break; }
+      applied=$((applied + 1))
+    done
   fi
+  if (( failed == 0 && ${#targets[@]} > 3 )) && command -v systemctl >/dev/null 2>&1; then
+    units_reloaded=1
+    systemctl daemon-reload || failed=$?
+  fi
+  if (( failed != 0 )); then
+    for ((i = applied - 1; i >= 0; i--)); do
+      stage=${stages[i]}
+      target=${targets[i]}
+      if [[ -e "$stage/previous" || -L "$stage/previous" ]]; then
+        mv -fT -- "$stage/previous" "$target" || release_consistent=0
+      else
+        rm -f -- "$target" || release_consistent=0
+      fi
+    done
+    if (( units_reloaded )); then
+      systemctl daemon-reload || release_consistent=0
+    fi
+  fi
+  if (( release_consistent )); then
+    if (( ${#stages[@]} )); then
+      rm -rf -- "${stages[@]}" || warn "could not remove release staging files"
+    fi
+  else
+    err "could not restore all files after publication failed; recovery copies are in ${stages[*]}"
+  fi
+  return "$failed"
 }
 
 restore_release() {
-  local backup=$1 unit pid entry state_root state_file failed=0
+  local backup=$1 unit pid entry state_root state_file failed=0 release_consistent=1
   local -a stopped=() state_roots=("$STATE_ROOT")
   local -A restarted=()
   # A running compatible server owns any in-flight restore. Close the
@@ -346,6 +410,10 @@ restore_release() {
     publish_release "$backup" || failed=$?
   fi
   if (( failed != 0 )); then
+    if (( !release_consistent )); then
+      err "leaving services stopped because release compensation failed"
+      return "$failed"
+    fi
     for unit in "${stopped[@]}"; do
       systemctl start "$unit" || err "failed to restart $unit after rollback error"
     done
@@ -372,6 +440,7 @@ do_upgrade() (
     [[ -f "$path" ]] || { err "missing installed file $path"; exit 1; }
   done
   command -v go >/dev/null 2>&1 || { err "upgrade requires a Go toolchain to build the replacement binaries"; exit 1; }
+  check_build_assets
   if command -v systemctl >/dev/null 2>&1; then
     for unit in agentpvm-api.service agentpvm-webui.service; do
       check_unit_paths "$unit"
@@ -383,7 +452,7 @@ do_upgrade() (
   flock -n 9 || { err "another PVM upgrade or rollback is active"; exit 1; }
   load_env_file
   preflight upgrade
-  local backup stage unit
+  local backup stage unit release_consistent=1
   backup="$(mktemp -d "$ENV_DIR/upgrades/$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")"
   stage="$(mktemp -d)"
   trap 'rm -rf -- "$stage"' EXIT
@@ -416,9 +485,26 @@ do_upgrade() (
   # Preserve the original failure even if the rollback needs operator repair.
   set -E
   trap 'code=$?; trap - ERR; if restore_release "$backup"; then err "upgrade failed; previous release restored"; else err "upgrade failed; backup is at $backup"; fi; exit "$code"' ERR
-  publish_file "$stage/agentpvm" "$PREFIX/agentpvm" 0755
-  publish_file "$stage/umlctl" "$PREFIX/umlctl" 0755
-  publish_file "$stage/pvm.env" "$ENV_FILE" 0600
+  if publish_release "$stage"; then
+    :
+  else
+    code=$?
+    if command -v systemctl >/dev/null 2>&1; then
+      local pid
+      while IFS= read -r unit; do
+        if (( !release_consistent )); then
+          systemctl stop "$unit" || err "could not stop $unit after publication failed"
+        else
+          pid="$(systemctl show --property=MainPID --value "$unit")" || pid=
+          if [[ ! "$pid" =~ ^[1-9][0-9]*$ || ! "/proc/$pid/exe" -ef "$PREFIX/agentpvm" ]]; then
+            restart_ready "$unit" || err "could not restore $unit after publication failed"
+          fi
+        fi
+      done < "$backup/active-units"
+    fi
+    err "upgrade publication failed; backup is at $backup"
+    exit "$code"
+  fi
   if command -v systemctl >/dev/null 2>&1; then
     while IFS= read -r unit; do
       restart_ready "$unit"

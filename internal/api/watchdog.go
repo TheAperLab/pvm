@@ -182,7 +182,7 @@ func sweepDeadlines(autoMgr *lifecycle.Manager) {
 		}
 		if st.E2BSandbox && st.RestartPolicy == "on-failure" && (st.Deadline.IsZero() || now.Before(st.Deadline)) {
 			if st.Status == state.StatusExited || st.Status == state.StatusProvisioning || (st.Status == state.StatusRunning && st.PID > 0 && !state.PIDIdentityOK(st)) {
-				queueSandboxRestart(autoMgr, st.ID, now)
+				queueSandboxRestart(autoMgr, st.ID)
 			}
 		}
 		switch st.Status {
@@ -375,7 +375,7 @@ func tryIdleReclaim(id string, now time.Time, mb int64, after string) {
 	metricMemoryReclaim.Inc("requested")
 }
 
-func queueSandboxRestart(autoMgr *lifecycle.Manager, id string, now time.Time) {
+func queueSandboxRestart(autoMgr *lifecycle.Manager, id string) {
 	if _, exists := pendingRestarts.LoadOrStore(id, true); exists {
 		return
 	}
@@ -387,15 +387,32 @@ func queueSandboxRestart(autoMgr *lifecycle.Manager, id string, now time.Time) {
 	}
 	go func() {
 		defer func() { <-restartSlots; pendingRestarts.Delete(id) }()
-		if err := restartSandbox(autoMgr, id, now); err != nil {
+		if err := restartSandbox(autoMgr, id); err != nil {
 			log.Printf("lifecycle: restart %s: %v", id, err)
 		}
 	}()
 }
 
-func restartSandbox(autoMgr *lifecycle.Manager, id string, now time.Time) error {
+func restartSandbox(autoMgr *lifecycle.Manager, id string) error {
 	release := taskLock(id)
 	defer release()
+	dir, err := state.ContainerDir(id)
+	if err != nil {
+		return err
+	}
+	lock, err := os.OpenFile(filepath.Join(dir, ".restart.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil // Another server owns this restart.
+		}
+		return err
+	}
+
+	now := time.Now().UTC()
 	st, err := state.LoadState(id)
 	if err != nil || !st.E2BSandbox || st.RestartPolicy != "on-failure" || st.RestartAttempts >= st.RestartLimit ||
 		(!st.Deadline.IsZero() && !now.Before(st.Deadline)) || state.PIDIdentityOK(st) || container.RuntimeActive(id) {
@@ -410,10 +427,6 @@ func restartSandbox(autoMgr *lifecycle.Manager, id string, now time.Time) error 
 	}
 	if now.Before(st.RestartAt) {
 		return nil
-	}
-	dir, err := state.ContainerDir(id)
-	if err != nil {
-		return err
 	}
 	st.RestartAttempts++
 	st.RestartAt = time.Time{}
@@ -480,10 +493,25 @@ func expireSandbox(autoMgr *lifecycle.Manager, st *state.ContainerState, runHook
 	}
 	id := st.ID
 	cg := cgroup.NewManager()
-	if err := cg.Freeze(id); err != nil {
-		return err
+	if err := cg.VerifyV2(id); err != nil {
+		return fmt.Errorf("sandbox timeout freezer (check PVM_CGROUP_ROOT): %w", err)
 	}
-	err := st.Transition(state.StatusSuspended, state.ActorController, "sandbox timeout: paused")
+	member, err := cg.ContainsPID(id, st.PID)
+	if err != nil {
+		return fmt.Errorf("check sandbox freezer membership: %w", err)
+	}
+	if !member {
+		return errors.New("sandbox process is outside its freezer cgroup")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err = cg.FreezeAndWait(ctx, id)
+	if err == nil && !state.PIDIdentityOK(st) {
+		err = errors.New("sandbox process changed while waiting for the freezer")
+	}
+	if err == nil {
+		err = st.Transition(state.StatusSuspended, state.ActorController, "sandbox timeout: paused")
+	}
 	if err == nil {
 		err = state.SaveState(id, st)
 	}
@@ -519,7 +547,18 @@ func killTask(st *state.ContainerState, reason string, runHook bool) {
 		}
 	}
 	if runHook {
-		runPreStop(context.Background(), st)
+		ctx, cancel := context.WithTimeout(context.Background(), container.LifecycleHookTimeout)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			runPreStop(ctx, st)
+		}()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			log.Printf("watchdog: pre_stop timed out for %s", taskID)
+		}
+		cancel()
 	}
 	if pid > 0 && pidfd >= 0 {
 		if err := unix.PidfdSendSignal(pidfd, unix.SIGKILL, nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {

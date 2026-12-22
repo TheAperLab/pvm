@@ -10,6 +10,7 @@ go_library(
         "//internal/console",
         "//internal/snapshot",
         "//internal/state",
+        "//internal/volume",
     ],
 )
 
@@ -26,5 +27,6 @@ go_test(
     deps = [
         "//internal/cgroup",
         "//internal/state",
+        "//internal/volume",
     ],
 )

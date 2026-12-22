@@ -1,6 +1,9 @@
 package spec
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -529,5 +532,31 @@ mask_request_host = "internal.local"
 	pm := s.Network.PortMappings[0]
 	if pm.AccessToken != "s3cr3t" || pm.MaskRequestHost != "internal.local" {
 		t.Fatalf("L7 fields not decoded: %+v", pm)
+	}
+}
+
+func TestRuntimeJSONPreservesLegacyFingerprintInput(t *testing.T) {
+	r := RuntimeSpec{Name: "task", CPU: 500, Memory: "256M", CPUModel: "skas"}
+	want := `{"name":"task","cpu":500,"memory":"256M","cpu_model":"skas","io":{}}`
+	out, err := json.Marshal(r)
+	if err != nil || string(out) != want {
+		t.Fatalf("runtime JSON = %s, %v; want %s", out, err, want)
+	}
+	task := &TaskSpec{Runtime: r}
+	before := task.Fingerprint()
+	full, err := json.Marshal(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withoutIO := strings.Replace(string(full), `,"io":{}`, "", 1)
+	sum := sha256.Sum256([]byte(withoutIO))
+	previous := hex.EncodeToString(sum[:])
+	if !task.MatchesFingerprint(previous) || !task.MatchesFingerprint(before) {
+		t.Fatal("unlimited spec did not match both serialized fingerprints")
+	}
+	r.IO.ReadBPS = 4096
+	limited := &TaskSpec{Runtime: r}
+	if limited.MatchesFingerprint(previous) || limited.MatchesFingerprint(before) {
+		t.Fatal("configured I/O limits matched an unthrottled fingerprint")
 	}
 }

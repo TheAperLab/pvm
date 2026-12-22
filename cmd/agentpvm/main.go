@@ -358,6 +358,7 @@ func runCmd(args []string) {
 	// Shared lifecycle manager so StartTask can arm autopause timers from the
 	// spec's lifecycle.idle_timeout.
 	mgr.Autopause = lifecycle.New(cgroup.NewManager())
+	mgr.Autopause.Volumes = volMgr
 	// Register the task's policy gateway with the API's /exec dispatcher.
 	// Without this, /api/exec always returns 403 even though /api/policy/:task
 	// shows the rules (the two used to read from different registries).
@@ -445,7 +446,7 @@ func webuiCmd(args []string) {
 	fs := flag.NewFlagSet("webui", flag.ExitOnError)
 	port := fs.Int("port", 3000, "Port to run WebUI on")
 	fs.Parse(args)
-	if err := api.StartE2BServer(*port); err != nil {
+	if err := api.StartWebUIServer(*port); err != nil {
 		fmt.Fprintf(os.Stderr, "WebUI server failed: %v\n", err)
 		os.Exit(1)
 	}

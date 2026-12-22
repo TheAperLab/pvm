@@ -18,6 +18,7 @@ import (
 
 	"uml-container/internal/config"
 	"uml-container/internal/container"
+	"uml-container/internal/snapshot"
 	"uml-container/internal/state"
 	"uml-container/internal/template"
 
@@ -114,7 +115,17 @@ func registerTemplateExtras(api *echo.Group, tmplStore *template.Store) {
 				return echo.ErrForbidden
 			}
 		}
-		if req.SnapshotID == "" {
+		if tenant != "" {
+			if req.SnapshotID == "" {
+				snaps, err := snapshot.ListEventSnapshotsForTenant(req.Task, tenant)
+				if err != nil || len(snaps) == 0 {
+					return c.JSON(http.StatusNotFound, map[string]string{"error": "task has no snapshots"})
+				}
+				req.SnapshotID = snaps[len(snaps)-1].ID
+			} else if _, err := snapshot.GetEventSnapshotForTenant(req.Task, req.SnapshotID, tenant); err != nil {
+				return c.JSON(http.StatusNotFound, map[string]string{"error": "snapshot not found"})
+			}
+		} else if req.SnapshotID == "" {
 			// Without an explicit snapshot, promote the task's NEWEST one.
 			ids, err := template.SnapshotIDs(req.Task)
 			if err != nil || len(ids) == 0 {
@@ -133,7 +144,7 @@ func registerTemplateExtras(api *echo.Group, tmplStore *template.Store) {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
 		return c.JSON(http.StatusCreated, rec)
-	})
+	}, requireSnapshotScope)
 
 	// GET /api/templates/:id/inspect — record + image size/hash.
 	api.GET("/templates/:id/inspect", func(c echo.Context) error {

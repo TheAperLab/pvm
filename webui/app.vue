@@ -19,6 +19,7 @@
         <NuxtLink to="/volumes" class="nav-link">{{ t('nav.volumes') }}</NuxtLink>
         <NuxtLink to="/templates" class="nav-link">{{ t('nav.templates') }}</NuxtLink>
         <NuxtLink to="/pool" class="nav-link">{{ t('nav.pool') }}</NuxtLink>
+        <NuxtLink to="/cluster" class="nav-link">{{ t('nav.cluster') }}</NuxtLink>
 
         <div class="section-title" style="margin-top: 1rem;">{{ t('nav.governance') }}</div>
         <NuxtLink to="/approvals" class="nav-link">{{ t('nav.approvals') }}</NuxtLink>

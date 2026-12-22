@@ -49,8 +49,22 @@ type ExecResponse struct {
 	ExitCode int    `json:"exitCode"`
 }
 
+func requireSnapshotScope(next echo.HandlerFunc) echo.HandlerFunc {
+	master := requireMaster(next)
+	return func(c echo.Context) error {
+		if contextString(c, "tenant") != "" {
+			return next(c)
+		}
+		return master(c)
+	}
+}
+
 // NewE2BServer configures and returns an Echo instance with all E2B API and WebUI routes.
 func NewE2BServer() (*echo.Echo, error) {
+	return newE2BServer(true)
+}
+
+func newE2BServer(runClusterWorker bool) (*echo.Echo, error) {
 	e := echo.New()
 
 	// Shared lifecycle manager: injected into container.Managers created by
@@ -58,6 +72,11 @@ func NewE2BServer() (*echo.Echo, error) {
 	// pause/resume and activity endpoints below instead of separate instances.
 	cgMgr := cgroup.NewManager()
 	autoMgr := lifecycle.New(cgMgr)
+	// The builtin driver has the same registration in agentpvm run. Legacy
+	// bindings for other drivers have no host-path retention guarantee.
+	autoMgr.Volumes = volume.NewManager("")
+	autoMgr.Volumes.MustRegister(context.Background(),
+		volume.PluginConfig{Name: "builtin", Type: volume.PluginTypeBuiltin}, volume.NewBuiltin("builtin"))
 	// Wire the warm pool's memory accounting onto pause/resume: a paused task
 	// releases its tenant's memory reservation, and resuming re-reserves it.
 	autoMgr.SetQuotaHooks(poolQuotaHooks{})
@@ -108,7 +127,7 @@ func NewE2BServer() (*echo.Echo, error) {
 	// /sandboxes routes so official E2B SDKs can drive PVM.
 	tmplStore := template.NewStore("")
 	registerE2BCompat(e, reg, autoMgr, tmplStore)
-	if err := registerDiskCluster(api, autoMgr, tmplStore); err != nil {
+	if err := registerDiskCluster(api, autoMgr, tmplStore, runClusterWorker); err != nil {
 		return nil, err
 	}
 
@@ -388,7 +407,7 @@ func NewE2BServer() (*echo.Echo, error) {
 		if !idRegex.MatchString(req.NewID) {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid new_id format"})
 		}
-		if err := snapshot.Clone(id, req.NewID); err != nil {
+		if err := snapshot.CloneForTenant(id, req.NewID, contextString(c, "tenant")); err != nil {
 			if strings.Contains(err.Error(), "already exists") {
 				return c.JSON(http.StatusConflict, map[string]string{"error": err.Error()})
 			}
@@ -398,7 +417,7 @@ func NewE2BServer() (*echo.Echo, error) {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
 		return c.JSON(http.StatusOK, map[string]string{"status": "cloned", "id": req.NewID, "source_id": id})
-	})
+	}, requireSnapshotScope)
 
 	// Rollback container
 	api.POST("/containers/:id/rollback", func(c echo.Context) error {
@@ -418,8 +437,8 @@ func NewE2BServer() (*echo.Echo, error) {
 		}
 		release := taskLock(id)
 		defer release()
-		if err := snapshot.RollbackWithForce(id, req.SnapshotID, req.Force); err != nil {
-			if errors.Is(err, snapshot.ErrSpecMismatch) || errors.Is(err, snapshot.ErrSnapshotInUse) {
+		if err := snapshot.RollbackForTenant(id, req.SnapshotID, req.Force, contextString(c, "tenant")); err != nil {
+			if errors.Is(err, snapshot.ErrSpecMismatch) || errors.Is(err, snapshot.ErrSnapshotInUse) || errors.Is(err, snapshot.ErrHasClones) {
 				return c.JSON(http.StatusConflict, map[string]string{"error": err.Error()})
 			}
 			if strings.Contains(err.Error(), "not found") {
@@ -450,7 +469,7 @@ func NewE2BServer() (*echo.Echo, error) {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("rollback succeeded but audit append failed: %v", aerr)})
 		}
 		return c.JSON(http.StatusOK, map[string]string{"status": "rolled_back", "id": id, "snapshot_id": req.SnapshotID})
-	})
+	}, requireSnapshotScope)
 
 	// Pull image
 	api.POST("/images/pull", func(c echo.Context) error {
@@ -692,15 +711,18 @@ func NewE2BServer() (*echo.Echo, error) {
 		release := taskLock(id)
 		defer release()
 		snap, err := snapshot.CreateEventSnapshotWithOptions(id, req.EventID, req.AuditHash, req.Metadata,
-			snapshot.SnapshotOptions{FilesystemOnly: req.FilesystemOnly, TTL: ttl})
+			snapshot.SnapshotOptions{FilesystemOnly: req.FilesystemOnly, TTL: ttl, Tenant: contextString(c, "tenant")})
 		if err != nil {
+			if errors.Is(err, snapshot.ErrSnapshotInUse) {
+				return c.JSON(http.StatusConflict, map[string]string{"error": err.Error()})
+			}
 			if strings.Contains(err.Error(), "not found") {
 				return c.JSON(http.StatusNotFound, map[string]string{"error": err.Error()})
 			}
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
 		return c.JSON(http.StatusOK, snap)
-	})
+	}, requireSnapshotScope)
 
 	// GET /api/tasks/:id/snapshots — list event snapshots for a task
 	api.GET("/tasks/:id/snapshots", func(c echo.Context) error {
@@ -708,12 +730,15 @@ func NewE2BServer() (*echo.Echo, error) {
 		if !idRegex.MatchString(id) {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid task id"})
 		}
-		list, err := snapshot.ListEventSnapshots(id)
+		list, err := snapshot.ListEventSnapshotsForTenant(id, contextString(c, "tenant"))
+		if errors.Is(err, snapshot.ErrTaskNotFound) {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": err.Error()})
+		}
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
 		return c.JSON(http.StatusOK, list)
-	})
+	}, requireSnapshotScope)
 
 	// GET /api/tasks/:id/snapshots/:snapId — get event snapshot detail
 	api.GET("/tasks/:id/snapshots/:snapId", func(c echo.Context) error {
@@ -722,12 +747,12 @@ func NewE2BServer() (*echo.Echo, error) {
 		if !idRegex.MatchString(id) || !idRegex.MatchString(snapId) {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid id format"})
 		}
-		snap, err := snapshot.GetEventSnapshot(id, snapId)
+		snap, err := snapshot.GetEventSnapshotForTenant(id, snapId, contextString(c, "tenant"))
 		if err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": err.Error()})
 		}
 		return c.JSON(http.StatusOK, snap)
-	})
+	}, requireSnapshotScope)
 
 	// DELETE /api/tasks/:id/snapshots/:snapId — delete event snapshot
 	api.DELETE("/tasks/:id/snapshots/:snapId", func(c echo.Context) error {
@@ -736,7 +761,7 @@ func NewE2BServer() (*echo.Echo, error) {
 		if !idRegex.MatchString(id) || !idRegex.MatchString(snapId) {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid id format"})
 		}
-		if err := snapshot.DeleteEventSnapshot(id, snapId); err != nil {
+		if err := snapshot.DeleteEventSnapshotForTenant(id, snapId, contextString(c, "tenant")); err != nil {
 			if errors.Is(err, snapshot.ErrSnapshotInUse) {
 				return c.JSON(http.StatusConflict, map[string]string{"error": err.Error()})
 			}
@@ -746,7 +771,7 @@ func NewE2BServer() (*echo.Echo, error) {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
 		return c.String(http.StatusOK, "Deleted")
-	})
+	}, requireSnapshotScope)
 
 	// POST /api/tasks/:id/clone — instant clone a task
 	api.POST("/tasks/:id/clone", func(c echo.Context) error {
@@ -763,7 +788,7 @@ func NewE2BServer() (*echo.Echo, error) {
 		if !idRegex.MatchString(req.NewID) {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid new_id format"})
 		}
-		if err := snapshot.Clone(id, req.NewID); err != nil {
+		if err := snapshot.CloneForTenant(id, req.NewID, contextString(c, "tenant")); err != nil {
 			if strings.Contains(err.Error(), "already exists") {
 				return c.JSON(http.StatusConflict, map[string]string{"error": err.Error()})
 			}
@@ -783,7 +808,7 @@ func NewE2BServer() (*echo.Echo, error) {
 			})
 		}
 		return c.JSON(http.StatusOK, map[string]string{"status": "cloned", "id": req.NewID, "source_id": id})
-	})
+	}, requireSnapshotScope)
 
 	// POST /api/tasks/:id/rollback — historical rollback
 	api.POST("/tasks/:id/rollback", func(c echo.Context) error {
@@ -803,8 +828,8 @@ func NewE2BServer() (*echo.Echo, error) {
 		}
 		release := taskLock(id)
 		defer release()
-		if err := snapshot.RollbackWithForce(id, req.SnapshotID, req.Force); err != nil {
-			if errors.Is(err, snapshot.ErrSpecMismatch) {
+		if err := snapshot.RollbackForTenant(id, req.SnapshotID, req.Force, contextString(c, "tenant")); err != nil {
+			if errors.Is(err, snapshot.ErrSpecMismatch) || errors.Is(err, snapshot.ErrSnapshotInUse) || errors.Is(err, snapshot.ErrHasClones) {
 				return c.JSON(http.StatusConflict, map[string]string{"error": err.Error()})
 			}
 			if strings.Contains(err.Error(), "not found") {
@@ -838,7 +863,7 @@ func NewE2BServer() (*echo.Echo, error) {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("rollback succeeded but reloading state failed: %v", err)})
 		}
 		return c.JSON(http.StatusOK, map[string]interface{}{"status": "rolled_back", "id": id, "snapshot_id": req.SnapshotID, "state": st})
-	})
+	}, requireSnapshotScope)
 
 	// --- Audit ledger (plan.md §14) ---
 
@@ -1851,6 +1876,15 @@ func NewE2BServer() (*echo.Echo, error) {
 			}
 			return c.NoContent(http.StatusNoContent)
 		}
+		unlock, err := state.LockLifecycle(id)
+		if err != nil {
+			return c.JSON(http.StatusConflict, map[string]string{"error": err.Error()})
+		}
+		defer unlock()
+		st, err = state.LoadState(id)
+		if err != nil || st.Status != state.StatusRunning {
+			return c.JSON(http.StatusConflict, map[string]string{"error": "task is no longer running"})
+		}
 		if err := cgMgr.Freeze(id); err != nil {
 			// A missing cgroup means the runtime is gone (the task exited); do
 			// not persist SUSPENDED for a task that cannot actually be frozen.
@@ -1968,11 +2002,20 @@ func templatePage(rawLimit, rawOffset string) (int, int, error) {
 
 // StartE2BServer starts a REST API compatible with E2B SDK and serves the WebUI on the given port.
 func StartE2BServer(port int) error {
+	return startE2BServer(port, true)
+}
+
+// StartWebUIServer serves the WebUI and its HTTP routes without registering a cluster worker.
+func StartWebUIServer(port int) error {
+	return startE2BServer(port, false)
+}
+
+func startE2BServer(port int, runClusterWorker bool) error {
 	tlsConfig, err := serverTLSConfig()
 	if err != nil {
 		return err
 	}
-	e, err := NewE2BServer()
+	e, err := newE2BServer(runClusterWorker)
 	if err != nil {
 		return err
 	}

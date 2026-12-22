@@ -63,7 +63,7 @@ func TestClusterDiskAndLostWorkerRecovery(t *testing.T) {
 	}
 
 	e := echo.New()
-	if err := registerDiskCluster(e.Group("/api"), nil, template.NewStore(t.TempDir())); err != nil {
+	if err := registerDiskCluster(e.Group("/api"), nil, template.NewStore(t.TempDir()), true); err != nil {
 		t.Fatal(err)
 	}
 	request := func(method, route, body, key string) int {
@@ -285,9 +285,10 @@ func TestReconcileOnlineCheckpointFreeze(t *testing.T) {
 		stale      bool
 		wantFreeze string
 		wantStatus state.Status
+		wantErr    bool
 	}{
 		{name: "resume original runtime", wantFreeze: "0", wantStatus: state.StatusRunning},
-		{name: "keep expired runtime frozen", expired: true, wantFreeze: "1", wantStatus: state.StatusSuspended},
+		{name: "reject expired runtime fake freezer", expired: true, wantFreeze: "1", wantStatus: state.StatusRunning, wantErr: true},
 		{name: "ignore replaced runtime", stale: true, wantFreeze: "1", wantStatus: state.StatusRunning},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -325,15 +326,15 @@ func TestReconcileOnlineCheckpointFreeze(t *testing.T) {
 			if err := os.WriteFile(intent, data, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if err := finishClusterFreeze(lifecycle.New(cgroup.NewManager()), st.ID, intent); err != nil {
-				t.Fatal(err)
+			if err := finishClusterFreeze(lifecycle.New(cgroup.NewManager()), st.ID, intent); (err != nil) != tt.wantErr {
+				t.Fatalf("reconcile error = %v, want error %v", err, tt.wantErr)
 			}
 			frozen, err := os.ReadFile(filepath.Join(cgDir, "cgroup.freeze"))
 			if err != nil || string(frozen) != tt.wantFreeze {
 				t.Fatalf("cgroup.freeze = %q, %v", frozen, err)
 			}
 			current, err := state.LoadState(st.ID)
-			if err != nil || current.Status != tt.wantStatus || clusterFreezePending(st.ID) {
+			if err != nil || current.Status != tt.wantStatus || clusterFreezePending(st.ID) != tt.wantErr {
 				t.Fatalf("state after checkpoint reconciliation = %+v, %v", current, err)
 			}
 		})
@@ -503,4 +504,79 @@ func TestNFSExportValidation(t *testing.T) {
 			t.Fatalf("accepted malformed export %q", source)
 		}
 	}
+}
+
+func TestWatchdogRestartSkipsOwnedRestart(t *testing.T) {
+	oldRoot := state.Root()
+	state.SetRoot(t.TempDir())
+	t.Cleanup(func() { state.SetRoot(oldRoot) })
+	st := &state.ContainerState{
+		ID: "restart-task", Status: state.StatusExited, E2BSandbox: true,
+		RestartPolicy: "on-failure", RestartLimit: 2,
+	}
+	if err := state.SaveState(st.ID, st); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.OpenFile(filepath.Join(state.Root(), st.ID, ".restart.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	if err := restartSandbox(nil, st.ID); err != nil {
+		t.Fatal(err)
+	}
+	current, err := state.LoadState(st.ID)
+	if err != nil || current.RestartAttempts != 0 || !current.RestartAt.IsZero() {
+		t.Fatalf("competing watchdog altered restart state: %+v, %v", current, err)
+	}
+}
+
+func TestClusterBackupRequiresHostConfirmation(t *testing.T) {
+	oldRoot := state.Root()
+	state.SetRoot(t.TempDir())
+	t.Cleanup(func() { state.SetRoot(oldRoot) })
+	st := &state.ContainerState{ID: "running-task", Status: state.StatusRunning, E2BSandbox: true}
+	state.StampPID(st, os.Getpid())
+	if err := state.SaveState(st.ID, st); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state.Root(), st.ID, "live-volumes.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := diskCluster{}
+	if _, err := d.capture(context.Background(), clusterJob{Action: "backup", Sandbox: st.ID}); err == nil ||
+		!strings.Contains(err.Error(), "cannot be independently verified") {
+		t.Fatalf("online backup with empty guest-attested journal: %v", err)
+	}
+}
+
+func TestWebUIRegistersClusterRoutesWithoutAWorker(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "cluster")
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PVM_CLUSTER_ROOT", root)
+	t.Setenv("PVM_CLUSTER_WORKER_ID", "worker-shared-by-services")
+	t.Setenv("PVM_CLUSTER_SLOTS", "1")
+	lock, err := os.OpenFile(filepath.Join(root, "worker-worker-shared-by-services.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	e := echo.New()
+	if err := registerDiskCluster(e.Group("/api"), nil, template.NewStore(t.TempDir()), false); err != nil {
+		t.Fatalf("WebUI with API-owned worker: %v", err)
+	}
+	for _, route := range e.Routes() {
+		if route.Method == http.MethodGet && route.Path == "/api/cluster" {
+			return
+		}
+	}
+	t.Fatal("WebUI lost the HTTP route for cluster state")
 }

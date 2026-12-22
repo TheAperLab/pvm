@@ -170,12 +170,28 @@ type ContainerState struct {
 	Deadline    time.Time    `json:"deadline,omitempty"`
 
 	// runtime linkage (filled during provisioning)
-	VolumeBindings []VolumeBinding `json:"volume_bindings,omitempty"`
-	NetworkTap     string          `json:"network_tap,omitempty"`
-	Bridge         string          `json:"bridge,omitempty"`
-	GatewayIP      string          `json:"gateway_ip,omitempty"`
+	ActiveOverlay string `json:"active_overlay,omitempty"`
+	// VhostDiskGate records that the live backend supports pausing its I/O.
+	VhostDiskGate bool `json:"vhost_disk_gate,omitempty"`
+	// ReuseOverlay keeps a restored vhost overlay through the next launch.
+	ReuseOverlay         bool            `json:"reuse_overlay,omitempty"`
+	OverlayRestore       *OverlayRestore `json:"overlay_restore,omitempty"`
+	VolumeBindings       []VolumeBinding `json:"volume_bindings,omitempty"`
+	VolumesSurviveDetach *bool           `json:"volumes_survive_detach,omitempty"`
+	NetworkTap           string          `json:"network_tap,omitempty"`
+	Bridge               string          `json:"bridge,omitempty"`
+	GatewayIP            string          `json:"gateway_ip,omitempty"`
 
 	mu sync.Mutex `json:"-"`
+}
+
+// OverlayRestore binds a restored disk inode to the authorized task spec.
+// StagedPath remains set until the staged inode is durably installed.
+type OverlayRestore struct {
+	SpecFP     string `json:"spec_fp"`
+	Device     uint64 `json:"device"`
+	Inode      uint64 `json:"inode"`
+	StagedPath string `json:"staged_path,omitempty"`
 }
 
 // DeepResumeIntent records the CRIU worker and the point at which its
@@ -347,6 +363,12 @@ func (s *ContainerState) snapshotLocked() *ContainerState {
 		NetworkTap:      s.NetworkTap,
 		Bridge:          s.Bridge,
 		GatewayIP:       s.GatewayIP,
+
+		ActiveOverlay:        s.ActiveOverlay,
+		VhostDiskGate:        s.VhostDiskGate,
+		ReuseOverlay:         s.ReuseOverlay,
+		OverlayRestore:       s.OverlayRestore,
+		VolumesSurviveDetach: s.VolumesSurviveDetach,
 	}
 	if len(s.Metadata) > 0 {
 		cp.Metadata = make(map[string]string, len(s.Metadata))

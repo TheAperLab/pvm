@@ -147,27 +147,25 @@ func RemoveContainer(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	return WithSnapshotFiles(ctx, func() error {
-		unlock, err := lockCloneFiles(ctx)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		defer unlock()
-		if err := CheckDelete(id); err != nil {
-			return err
-		}
-		parent := cloneParent(dir, id)
-		if err := os.RemoveAll(dir); err != nil {
-			return err
-		}
-		if parent != "" {
-			unregisterCloneRef(parent, id)
-		}
+	unlock, err := lockSnapshotFiles(ctx)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil
-	})
+	}
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := CheckDelete(id); err != nil {
+		return err
+	}
+	parent := cloneParent(dir, id)
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	if parent != "" {
+		unregisterCloneRef(parent, id)
+	}
+	return nil
 }
 
 // ReplaceRootfs publishes a staged expansion only while the old disk is unreferenced.
@@ -177,14 +175,14 @@ func ReplaceRootfs(ctx context.Context, id, staged string) error {
 		return err
 	}
 	return WithSnapshotFiles(ctx, func() error {
-		unlock, err := lockCloneFiles(ctx)
-		if err != nil {
-			return err
-		}
-		defer unlock()
-		if err := CheckDelete(id); err != nil {
-			return err
-		}
-		return os.Rename(staged, filepath.Join(dir, "rootfs.img"))
+		return replaceDisk(id, staged, filepath.Join(dir, "rootfs.img"))
 	})
+}
+
+// replaceDisk requires the snapshot file lock.
+func replaceDisk(id, staged, target string) error {
+	if err := CheckDelete(id); err != nil {
+		return err
+	}
+	return os.Rename(staged, target)
 }

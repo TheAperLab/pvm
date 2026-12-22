@@ -151,6 +151,15 @@ func (m *Manager) Registered() []string {
 	return out
 }
 
+// PreservesHostPathOnDetach identifies drivers that leave the host export
+// mounted when the last guest detaches. External drivers have no such contract.
+func (m *Manager) PreservesHostPathOnDetach(driver string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, builtin := m.plugins[driver].(*BuiltinPlugin)
+	return builtin
+}
+
 // Attach provisions (or reuses) the host path for volumeID on behalf of
 // sandboxID. The Manager validates the ids, takes the per-volume lifecycle
 // lock FIRST, and only then reserves the refcount and fills
