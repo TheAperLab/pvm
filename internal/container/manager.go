@@ -2,6 +2,7 @@ package container
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -11,6 +12,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 	"uml-container/internal/audit"
 	"uml-container/internal/cgroup"
@@ -19,6 +22,7 @@ import (
 	"uml-container/internal/cow"
 	"uml-container/internal/fsjson"
 	"uml-container/internal/identity"
+	"uml-container/internal/image"
 	"uml-container/internal/jail"
 	"uml-container/internal/lifecycle"
 	"uml-container/internal/log"
@@ -26,6 +30,7 @@ import (
 	"uml-container/internal/network"
 	"uml-container/internal/network/dnslearn"
 	"uml-container/internal/network/egress"
+	"uml-container/internal/snapshot"
 	"uml-container/internal/spec"
 	"uml-container/internal/state"
 	"uml-container/internal/uidalloc"
@@ -41,6 +46,9 @@ const (
 	KeyVolumeHost  ContextKey = "volume_host"
 	KeyVolumeGuest ContextKey = "volume_guest"
 )
+
+// ErrGuestNotLaunched reports a boot failure before a guest process existed.
+var ErrGuestNotLaunched = errors.New("container: guest did not launch")
 
 // Manager launches UML sandboxes. It has two entry points:
 //   - Start: the legacy/umlctl path. Takes a flat config.ContainerConfig and
@@ -164,8 +172,77 @@ type Booted struct {
 	logFile io.WriteCloser
 	// consoleOut/consoleErr are the rotating per-stream logs; closed with
 	// logFile in WaitExit / Boot error paths.
-	consoleOut io.WriteCloser
-	consoleErr io.WriteCloser
+	consoleOut     io.WriteCloser
+	consoleErr     io.WriteCloser
+	releaseTap     func()
+	releaseRuntime func()
+	pid            int
+	pidStart       string
+}
+
+var activeRuntimes sync.Map
+
+// RuntimeActive reports whether a launch or its cleanup is owned by this process.
+func RuntimeActive(id string) bool {
+	_, ok := activeRuntimes.Load(filepath.Join(state.Root(), id))
+	return ok
+}
+
+func claimRuntime(id string) (func(), error) {
+	key := filepath.Join(state.Root(), id)
+	if _, exists := activeRuntimes.LoadOrStore(key, true); exists {
+		return nil, fmt.Errorf("container %s is running or still being cleaned up", id)
+	}
+	return func() { activeRuntimes.Delete(key) }, nil
+}
+
+const privateRootfsBase = "private_rootfs_base"
+
+func preparePrivateRootfs(ctx context.Context, base, target string, st *state.ContainerState) (bool, error) {
+	info, err := os.Lstat(target)
+	if errors.Is(err, os.ErrNotExist) {
+		err := image.CloneRootfs(ctx, base, target)
+		return err == nil, err
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1 {
+		return false, fmt.Errorf("container: %s is not a private regular disk", target)
+	}
+	if st == nil || st.Status == state.StatusProvisioning || st.Status == state.StatusResuming {
+		return false, fmt.Errorf("container: cannot verify ownership of existing disk %s", target)
+	}
+	if previous := st.Metadata[privateRootfsBase]; previous != "" && base != target && previous != base {
+		return false, errors.New("container: requested base does not match the private disk")
+	}
+	return false, nil
+}
+
+func growTaskRootfs(ctx context.Context, id, target string, size int64, created bool) error {
+	if created {
+		return image.GrowExt4(ctx, target, size)
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		return err
+	}
+	if size <= info.Size() {
+		return image.GrowExt4(ctx, target, size)
+	}
+	stage, err := os.MkdirTemp(filepath.Dir(target), ".grow-rootfs-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	disk := filepath.Join(stage, "rootfs.img")
+	if err := image.CloneRootfs(ctx, target, disk); err != nil {
+		return err
+	}
+	if err := image.GrowExt4(ctx, disk, size); err != nil {
+		return err
+	}
+	return snapshot.ReplaceRootfs(ctx, id, disk)
 }
 
 // closeConsoleLogs closes every console writer (idempotent, nil-safe).
@@ -211,7 +288,73 @@ func (m *Manager) Start(ctx context.Context, cfg *config.ContainerConfig) error 
 // cgroup setup, and the Running state transition, then RETURNS as soon as
 // the process has started. The caller MUST eventually call WaitExit to reap
 // the process, record the terminal status, and release the jail directory.
-func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (*Booted, error) {
+func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (_ *Booted, retErr error) {
+	if _, err := state.ContainerDir(cfg.ID); err != nil {
+		return nil, err
+	}
+	releaseRuntime, err := claimRuntime(cfg.ID)
+	if err != nil {
+		return nil, err
+	}
+	booted := false
+	defer func() {
+		if !booted {
+			releaseRuntime()
+		}
+	}()
+	st, loadErr := state.LoadState(cfg.ID)
+	previousState := st
+	if loadErr != nil {
+		st = &state.ContainerState{ID: cfg.ID, Name: cfg.Name, StartedAt: time.Now()}
+	}
+	if state.PIDIdentityOK(st) {
+		return nil, fmt.Errorf("container %s already has a live process", cfg.ID)
+	}
+	launchAttempted := false
+	defer func() {
+		if retErr != nil && !launchAttempted {
+			retErr = fmt.Errorf("%w: %w", ErrGuestNotLaunched, retErr)
+		}
+	}()
+	releaseTap, err := network.AcquireTapLease(state.Root(), cfg.NetworkTap)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if !booted {
+			releaseTap()
+		}
+	}()
+	if !cfg.Ephemeral && !(cfg.UseVirtio && cfg.VhostUserSocket != "") && image.IsCachedRootfs(cfg.Rootfs) {
+		dir, err := state.ContainerDir(cfg.ID)
+		if err != nil {
+			return nil, err
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, err
+		}
+		privateRootfs := filepath.Join(dir, "rootfs.img")
+		base, err := validateRootfs(cfg.Rootfs)
+		if err != nil {
+			return nil, err
+		}
+		created, err := preparePrivateRootfs(ctx, base, privateRootfs, previousState)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if !booted && created {
+				_ = os.Remove(privateRootfs)
+			}
+		}()
+		if st.Metadata == nil {
+			st.Metadata = make(map[string]string)
+		}
+		st.Metadata[privateRootfsBase] = base
+		privateCfg := *cfg
+		privateCfg.Rootfs = privateRootfs
+		cfg = &privateCfg
+	}
 	// Rootless hard boundary plumbing, BEFORE args are built: the uid range
 	// decides both the jail mapping and whether the tap is attached
 	// host-side and inherited as an fd (vec0:transport=fd) instead of being
@@ -225,7 +368,6 @@ func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (*Boote
 		fmt.Printf("Warning: uid range allocation for %s failed (%v); running with degraded mountns-only jail\n", cfg.ID, err)
 		uidBase, uidRange = 0, 0
 	}
-	booted := false
 	defer func() {
 		if !booted {
 			m.releaseUIDRange(cfg.ID)
@@ -261,17 +403,10 @@ func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (*Boote
 		ctx = context.WithValue(ctx, uml.KeyStderrWriter, consoleErr)
 	}
 
-	st, err := state.LoadState(cfg.ID)
-	if err != nil {
-		st = &state.ContainerState{ID: cfg.ID, Name: cfg.Name, StartedAt: time.Now()}
-	}
 	// legacy path writes legacy status strings; FSM is not engaged here.
-	if st.Status == "" {
-		st.Status = state.StatusRunning
-	} else {
-		st.Status = state.StatusRunning
-	}
-	st.PID = 0
+	previousStatus := st.Status
+	st.Status = state.StatusProvisioning
+	state.StampPID(st, 0)
 	if saveErr := state.SaveState(cfg.ID, st); saveErr != nil {
 		fmt.Printf("Warning: failed to save state: %v\n", saveErr)
 	}
@@ -334,6 +469,7 @@ func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (*Boote
 		consoleSession = console.Default().Attach(cfg.ID)
 		ctx = context.WithValue(ctx, uml.KeyConsoleTee, consoleSession)
 	}
+	launchAttempted = true
 	pid, p, err := m.Launcher.Start(ctx, cfg.Kernel, args, logFile)
 	// Stamp the pid WITH its /proc starttime: later control paths
 	// (deep pause checkpoint+kill) refuse to act on a recycled pid.
@@ -350,6 +486,10 @@ func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (*Boote
 		}
 		st.Status = state.StatusExited
 		state.SaveState(cfg.ID, st)
+		if _, local := m.Launcher.(*uml.DefaultLauncher); local && pid == 0 && p == nil {
+			// The default launcher only returns an error before cmd.Start succeeds.
+			launchAttempted = false
+		}
 		return nil, err
 	}
 
@@ -391,6 +531,12 @@ func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (*Boote
 		jailEnv.SignalReady()
 	}
 
+	now := time.Now()
+	st.StartedAt, st.EndedAt = now, time.Time{}
+	st.RestartError = ""
+	st.Transitions = append(st.Transitions, state.Transition{
+		From: previousStatus, To: state.StatusRunning, Actor: state.ActorController, Reason: "boot", At: now,
+	})
 	st.Status = state.StatusRunning
 	state.SaveState(cfg.ID, st)
 
@@ -402,7 +548,8 @@ func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (*Boote
 		consoleSession.SetStdin(p.Stdin)
 	}
 	booted = true
-	return &Booted{Process: p, jail: jailEnv, logFile: logFile, consoleOut: consoleOut, consoleErr: consoleErr}, nil
+	return &Booted{Process: p, jail: jailEnv, logFile: logFile, consoleOut: consoleOut, consoleErr: consoleErr,
+		releaseTap: releaseTap, releaseRuntime: releaseRuntime, pid: st.PID, pidStart: st.Metadata[state.MetaPIDStart]}, nil
 }
 
 // WaitExit blocks until a Booted process exits, records the terminal legacy
@@ -412,6 +559,12 @@ func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (*Boote
 // path tore the sandbox down), the terminal status is skipped rather than
 // recreating a phantom state.json.
 func (m *Manager) WaitExit(id string, b *Booted) error {
+	if b.releaseRuntime != nil {
+		defer b.releaseRuntime()
+	}
+	if b.releaseTap != nil {
+		defer b.releaseTap()
+	}
 	if b.jail != nil {
 		defer b.jail.Cleanup()
 	}
@@ -424,18 +577,22 @@ func (m *Manager) WaitExit(id string, b *Booted) error {
 	// closed now that the process lifecycle is complete.
 	b.closeConsoleLogs()
 	st, lerr := state.LoadState(id)
-	if lerr == nil && st != nil {
+	if lerr == nil && st != nil && (b.pid == 0 || st.PID == b.pid && st.Metadata[state.MetaPIDStart] == b.pidStart) {
 		// Deep pause: the process death was INTENTIONAL (checkpointed and
 		// killed by lifecycle.DeepPause); the Suspended state must survive
 		// for the criu-restore resume — do not record a terminal status.
-		if st.Status == state.StatusSuspended && st.Metadata["pause_mode"] == "deep" {
+		if st.Status.Terminal() || (st.Status == state.StatusSuspended || st.Status == state.StatusResuming) && st.Metadata["pause_mode"] == "deep" {
 			return err
 		}
+		previous := st.Status
+		st.Status = state.StatusStopped
 		if err != nil {
 			st.Status = state.StatusExited
-		} else {
-			st.Status = state.StatusStopped
 		}
+		st.EndedAt = time.Now()
+		st.Transitions = append(st.Transitions, state.Transition{
+			From: previous, To: st.Status, Actor: state.ActorController, Reason: "guest exit", At: st.EndedAt,
+		})
 		state.SaveState(id, st)
 	}
 	return err
@@ -448,7 +605,7 @@ func (m *Manager) WaitExit(id string, b *Booted) error {
 // transitions the FSM toward Completed/Failed.
 //
 // taskID, if empty, is derived from the spec's Runtime.Name.
-func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec) error {
+func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec) (retErr error) {
 	if s == nil {
 		return fmt.Errorf("container: nil TaskSpec")
 	}
@@ -472,6 +629,19 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 	// ledgers, no state, no attached volumes.
 	if err := s.Validate(); err != nil {
 		return fmt.Errorf("container: invalid task spec: %w", err)
+	}
+	releaseRuntime, err := claimRuntime(taskID)
+	if err != nil {
+		return err
+	}
+	defer releaseRuntime()
+	st, loadErr := state.LoadState(taskID)
+	if state.PIDIdentityOK(st) {
+		return fmt.Errorf("container %s already has a live process", taskID)
+	}
+	var previousState *state.ContainerState
+	if st != nil {
+		previousState = &state.ContainerState{Status: st.Status, Metadata: st.Metadata}
 	}
 	// Persist the canonical (already validated) spec next to the state: the
 	// artifact gate, TTL watchdog and other control planes re-read it
@@ -518,7 +688,6 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 
 	// Load/create lifecycle state early so any subsequent failure can flip it
 	// to Failed consistently (including the spec-evidence append below).
-	st, loadErr := state.LoadState(taskID)
 	if loadErr != nil {
 		// A non-nil error here means the state file exists but is corrupt or
 		// unreadable, NOT that the task is new (a missing file returns nil,
@@ -540,6 +709,7 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 	// /tasks/:id/*) can honor auto_resume/idle policy without the spec file.
 	st.IdleTimeout = s.Lifecycle.IdleTimeout
 	st.AutoResume = s.Lifecycle.AutoResume
+	st.VolumeBindings = nil
 	st.Status = state.StatusPending
 	state.SaveState(taskID, st)
 
@@ -618,7 +788,18 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 	if err := st.Transition(state.StatusProvisioning, state.ActorController, "start task"); err != nil {
 		return err
 	}
-	state.SaveState(taskID, st)
+	defer func() {
+		if retErr != nil && (st.Status == state.StatusProvisioning || st.Status == state.StatusReady) {
+			if err := st.Transition(state.StatusFailed, state.ActorController, retErr.Error()); err != nil {
+				retErr = errors.Join(retErr, err)
+			} else if err := state.SaveState(taskID, st); err != nil {
+				retErr = errors.Join(retErr, err)
+			}
+		}
+	}()
+	if err := state.SaveState(taskID, st); err != nil {
+		return err
+	}
 
 	// Provision the block device the kernel will mount. Two paths, selected by
 	// Kernel.UseVhostBlk:
@@ -714,6 +895,16 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 				state.SaveState(taskID, st)
 				return fmt.Errorf("container: volume attach %q: %w", vm.Name, err)
 			}
+			binding, err := state.InspectVolume(vm.Name, vm.Driver, res.HostPath, vm.Path, vm.ReadOnly)
+			if err != nil {
+				for _, av := range attachedVolumes {
+					_ = m.Volumes.Detach(context.Background(), &volume.DetachRequest{SandboxID: taskID, VolumeID: av.Name, Driver: av.Driver})
+				}
+				_ = st.Transition(state.StatusFailed, state.ActorController, "volume inspection failed")
+				_ = state.SaveState(taskID, st)
+				return err
+			}
+			st.VolumeBindings = append(st.VolumeBindings, binding)
 			// Rootless jail ownership preflight (see volumeAccessNote): when
 			// the monitor will run under NEWUSER, foreign-owned volumes that
 			// are not world-accessible will EACCES in the guest. Warn with an
@@ -750,7 +941,58 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 	// line and the overlay we actually created cannot drift apart.
 	resolvedRootfs := ""
 	overlayCreated := false // true only when we created a qcow2 overlay (the compact path)
-	if s.Workspace.BaseImage != "" {
+	baseImage := s.Workspace.BaseImage
+	var grownRootfs string
+	// A half-provisioned overlay must not outlive a failed launch: every
+	// failure path between here and overlayCommitted = true below returns
+	// before the task becomes authoritatively Running, and the stale qcow2
+	// (plus its backing registration) would be mistaken for a real task
+	// image by later snapshots/metadata walks. cow.RemoveOverlay (not a bare
+	// os.Remove) also drops the backing-root registration CreateOverlay
+	// recorded for this overlay; it tolerates a missing overlay file itself.
+	overlayCommitted := false
+	defer func() {
+		if overlayCommitted {
+			return
+		}
+		if overlayCreated {
+			if rmErr := cow.RemoveOverlay(overlayPath); rmErr != nil {
+				fmt.Printf("Warning: remove half-provisioned overlay %s: %v\n", overlayPath, rmErr)
+			}
+		}
+		if grownRootfs != "" {
+			_ = os.Remove(grownRootfs)
+		}
+	}()
+
+	if s.Workspace.RootfsSizeMB > 0 {
+		base, err := validateRootfsContained(baseImage)
+		if err != nil {
+			cleanupVolumes()
+			return err
+		}
+		target := filepath.Join(dir, "rootfs.img")
+		created, err := preparePrivateRootfs(ctx, base, target, previousState)
+		if err != nil {
+			cleanupVolumes()
+			return err
+		}
+		if created {
+			grownRootfs = target
+		}
+		if err := growTaskRootfs(ctx, taskID, target, s.Workspace.RootfsSizeMB<<20, created); err != nil {
+			cleanupVolumes()
+			return err
+		}
+		if st.Metadata == nil {
+			st.Metadata = make(map[string]string)
+		}
+		if base != target {
+			st.Metadata[privateRootfsBase] = base
+		}
+		baseImage = target
+	}
+	if baseImage != "" {
 		if s.Kernel.UseVhostBlk {
 			// vhost path: wrap the qcow2 base in a per-task qcow2 overlay.
 			// The backing path comes from caller-supplied spec content, so it
@@ -759,7 +1001,7 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 			// the image roots — or a symlink escaping them — must never reach
 			// CreateOverlay, which would open it read-only and bind it into the
 			// overlay's backing chain. Boot/open exactly the resolved path.
-			resolvedBase, verr := validateRootfsContained(s.Workspace.BaseImage)
+			resolvedBase, verr := validateRootfsContained(baseImage)
 			if verr != nil {
 				cleanupVolumes()
 				_ = ledger.Append(audit.Record{Phase: audit.PhaseExec, Subject: taskID, Action: "overlay", Decision: audit.DecisionDeny, Reason: "base image validation failed: " + verr.Error()})
@@ -784,6 +1026,7 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 					state.SaveState(taskID, st)
 					return fmt.Errorf("container: create qcow2 overlay for %s: %w", taskID, err)
 				}
+				overlayCreated = true
 				// The overlay is opened by the vhost backend (manager-side) and,
 				// on ubd paths, potentially by the namespaced monitor: ownership
 				// must land inside the container's uid range so DAC passes once
@@ -796,13 +1039,12 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 						return fmt.Errorf("container: chown overlay %s into uid range %d: %w", overlayPath, uidBase, chErr)
 					}
 				}
-				overlayCreated = true
 			}
 		} else {
 			// ubd path: mount the base directly (no CoW). Works with raw or
 			// qcow2-as-flat-file; ubd reads raw bytes, so callers normally pass
 			// a raw ext4 image here. Recorded as a constrained isolation level.
-			resolvedRootfs = s.Workspace.BaseImage
+			resolvedRootfs = baseImage
 			if s.Workspace.Ephemeral {
 				// Ephemeral on the ubd path: buildTaskArgs appends the ubd 'r'
 				// flag (ubd0r=), so the device itself is opened read-only on
@@ -818,22 +1060,6 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 			}
 		}
 	}
-
-	// A half-provisioned overlay must not outlive a failed launch: every
-	// failure path between here and overlayCommitted = true below returns
-	// before the task becomes authoritatively Running, and the stale qcow2
-	// (plus its backing registration) would be mistaken for a real task
-	// image by later snapshots/metadata walks. cow.RemoveOverlay (not a bare
-	// os.Remove) also drops the backing-root registration CreateOverlay
-	// recorded for this overlay; it tolerates a missing overlay file itself.
-	overlayCommitted := false
-	defer func() {
-		if overlayCreated && !overlayCommitted {
-			if rmErr := cow.RemoveOverlay(overlayPath); rmErr != nil {
-				fmt.Printf("Warning: remove half-provisioned overlay %s: %v\n", overlayPath, rmErr)
-			}
-		}
-	}()
 
 	// vhost-user-blk backend over the overlay.
 	var sockPath string
@@ -932,6 +1158,7 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 	// Transparent L7 bookkeeping (bridge plane): the wildcard listener's
 	// port (0 = none) and the guest IP whose :80/:443 REDIRECT rules must
 	// be removed at teardown.
+	hasL7Policy := len(s.Network.EgressRules)+len(s.Network.EgressAllowDomains)+len(s.Network.EgressBlockDomains) > 0
 	transparentPort := 0
 	transparentGuestIP := ""
 	if m.Egress != nil && s.Network.Enabled {
@@ -983,9 +1210,6 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 		// declared, a second per-task listener accepts iptables-REDIRECTed
 		// :80/:443 traffic so the guest needs NO proxy configuration. The
 		// REDIRECT rules are installed later, once the guest IP exists.
-		hasL7Policy := len(s.Network.EgressRules) > 0 ||
-			len(s.Network.EgressAllowDomains) > 0 ||
-			len(s.Network.EgressBlockDomains) > 0
 		if hasL7Policy && !tcDataplane {
 			if tln, terr := m.Egress.ListenTransparentForTask(ctx, taskID); terr == nil {
 				defer tln.Close()
@@ -1089,6 +1313,16 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 	if s.Network.Enabled {
 		tapName = s.Network.TAP
 	}
+	releaseTap, err := network.AcquireTapLease(state.Root(), tapName)
+	if err != nil {
+		cleanupVolumes()
+		return err
+	}
+	defer releaseTap()
+	if s.Network.Enabled && s.Network.RequirePolicyReady && (tapName == "" || m.Egress == nil || rawEgressAddr == "") {
+		cleanupVolumes()
+		return fmt.Errorf("container: TAP and egress listener are required by network.require_policy_ready")
+	}
 	tapFile, tapFD, err := prepareTapFD(tapName, rootlessJailActive(uidRange))
 	if err != nil {
 		cleanupVolumes()
@@ -1125,13 +1359,16 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 		filterAttached := false
 		dpAttached := false
 		detachNet = func() {
+			teardownFailed := false
 			if dpAttached {
 				if derr := network.DetachTapDataplane(taskID); derr != nil {
+					teardownFailed = true
 					fmt.Printf("Warning: tc dataplane detach for %s: %v\n", taskID, derr)
 				}
 			}
 			if filterAttached {
 				if derr := network.DetachTaskFilter(taskID, tapName); derr != nil {
+					teardownFailed = true
 					fmt.Printf("Warning: tc filter detach for %s: %v\n", taskID, derr)
 				}
 			}
@@ -1139,12 +1376,19 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 			// the network goes away.
 			if transparentPort != 0 && transparentGuestIP != "" {
 				if err := network.DisableTransparentL7(taskID, transparentGuestIP, transparentPort); err != nil {
+					teardownFailed = true
 					fmt.Printf("Warning: transparent L7 removal for %s: %v\n", taskID, err)
 				}
 			}
 			// Inbound port mappings (bridge plane): remove rules + records.
 			if err := network.CleanupTaskPortMappings(taskID); err != nil {
+				teardownFailed = true
 				fmt.Printf("Warning: port mapping cleanup for %s: %v\n", taskID, err)
+			}
+			if teardownFailed {
+				if err := network.QuarantineTap(state.Root(), tapName); err != nil {
+					fmt.Printf("Warning: failed to quarantine TAP %s: %v\n", tapName, err)
+				}
 			}
 			if ipam != nil {
 				ipam.Release(taskID)
@@ -1281,6 +1525,10 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 		} else if bridgePlane {
 			st.Metadata["dataplane"] = "bridge"
 		}
+		if s.Network.RequirePolicyReady && (!dpAttached && !filterAttached || bridgePlane && hasL7Policy && transparentGuestIP == "") {
+			cleanupVolumes()
+			return fmt.Errorf("container: network policy bootstrap did not finish")
+		}
 
 		// Inbound port mappings ([[network.port_mappings]]): bridge plane
 		// only — the bridgeless tc plane reverse-NATs established sessions
@@ -1354,7 +1602,7 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 				state.SaveState(taskID, st)
 				return fmt.Errorf("container: dns learner for %s: %w", taskID, lerr)
 			}
-			if !filterAttached {
+			if !filterAttached && !dpAttached {
 				warn := "dns_learn_enabled but the tc egress filter is degraded: " +
 					"learned entries are tracked in-memory only (L7 rebinding guard active, " +
 					"no eBPF whitelist-map updates)"
@@ -1382,9 +1630,14 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 			// 169.254.68.5 (pvm-gw) in tc mode; binding it may fail without
 			// root — StartProxy then falls back to loopback (audited there).
 			preferBind := net.JoinHostPort(dnsGateway.String(), "53")
-			if addr, perr := learner.StartProxy(dnsCtx, preferBind); perr != nil {
-				// Even the loopback fallback failed: continue WITHOUT DNS
-				// learning (L7 proxy still enforces), with evidence.
+			addr, perr := learner.StartProxy(dnsCtx, preferBind)
+			if s.Network.RequirePolicyReady && (perr != nil || addr != preferBind) {
+				dnsCancel()
+				learner.Close()
+				cleanupVolumes()
+				return fmt.Errorf("container: DNS policy proxy could not bind %s", preferBind)
+			}
+			if perr != nil {
 				learner.AuditDegraded(fmt.Sprintf("dns proxy bind failed: %v; task runs without DNS learning", perr))
 			} else {
 				fmt.Printf("DNS-learn proxy for %s on %s (upstream %s)\n", taskID, addr, learner.Upstream())
@@ -1569,14 +1822,18 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 			memBytes = b
 		}
 	}
-	if setupErr := cg.Setup(taskID, pid, memBytes, s.Runtime.CPU); setupErr != nil {
+	setupErr := cg.Setup(taskID, pid, memBytes, s.Runtime.CPU)
+	if setupErr == nil {
+		setupErr = cg.SetIO(taskID, resolvedRootfs, s.Runtime.IO)
+	}
+	if setupErr != nil {
 		// Fail closed when limits were REQUESTED, same contract as the
 		// Boot path: do NOT SignalReady — a workload must never run
 		// outside its confirmed cgroup limits. Kill the barrier-blocked
 		// stage-1 child and reap it (the deferred jailEnv.Cleanup closes
 		// the sync pipe as a second fail-closed net). Without requested
 		// limits the failure stays a warning (cgroup-less test/CI hosts).
-		if memBytes > 0 || s.Runtime.CPU > 0 {
+		if memBytes > 0 || s.Runtime.CPU > 0 || s.Runtime.IO.Active() {
 			if p != nil && p.Cmd != nil && p.Cmd.Process != nil {
 				_ = p.Cmd.Process.Kill()
 				_ = m.Launcher.Wait(p)
@@ -1631,6 +1888,16 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 	// on disk: the overlay is a live task artifact, not half-provisioned
 	// state — the deferred removal above must leave it alone from here on.
 	overlayCommitted = true
+	if err := RunPostStartHook(ctx, taskID, s.Lifecycle.PostStart); err != nil {
+		_ = st.Transition(state.StatusFailed, state.ActorController, "post_start hook failed: "+err.Error())
+		_ = state.SaveState(taskID, st)
+		if p != nil && p.Cmd != nil && p.Cmd.Process != nil {
+			_ = p.Cmd.Process.Kill()
+			_ = m.Launcher.Wait(p)
+		}
+		cleanupVolumes()
+		return err
+	}
 
 	if m.OnProvisioned != nil {
 		m.OnProvisioned(taskID, pid, tokenStr)
@@ -1650,6 +1917,10 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 	waitErr := m.Launcher.Wait(p)
 
 	cleanupVolumes()
+	if lifecycle.IsDeepPaused(taskID) {
+		// The checkpoint owns the task state once deep pause terminates the guest.
+		return nil
+	}
 
 	if waitErr != nil {
 		_ = st.Transition(state.StatusFailed, state.ActorAgent, "exited with error: "+waitErr.Error())
@@ -2189,4 +2460,53 @@ func resolveAutoDataplane(s *spec.TaskSpec) string {
 		return spec.DataplaneBridge
 	}
 	return spec.DataplaneTC
+}
+
+// RunPostStartHook waits for a guest shell using a no-op probe before
+// executing the configured hook once.
+func RunPostStartHook(ctx context.Context, taskID, command string) error {
+	if command == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	session, err := console.Default().Get(taskID)
+	if err != nil {
+		return err
+	}
+	for ctx.Err() == nil {
+		probe, stop := context.WithTimeout(ctx, 2*time.Second)
+		result, err := session.Exec(probe, ":", 3*time.Second)
+		probeErr := probe.Err()
+		stop()
+		if err == nil && result.ExitCode == 0 {
+			return RunLifecycleHook(ctx, taskID, command)
+		}
+		if err != nil && probeErr == nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+// RunLifecycleHook runs a configured guest command. The result is
+// guest-attested and is not used as host verification evidence.
+func RunLifecycleHook(ctx context.Context, taskID, command string) error {
+	if command == "" {
+		return nil
+	}
+	session, err := console.Default().Get(taskID)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	result, err := session.Exec(ctx, command, 30*time.Second)
+	if err != nil {
+		return err
+	}
+	if result.ExitCode != 0 {
+		return fmt.Errorf("guest lifecycle hook exited with status %d", result.ExitCode)
+	}
+	return nil
 }

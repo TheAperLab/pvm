@@ -82,8 +82,8 @@ func ensureDNSLearner(taskID string, req *dnsPolicyRequest) (*dnslearn.Learner, 
 			cfg.MaxEntries = req.MaxLearnedEntries
 			if req.LearnTTL != "" {
 				d, err := time.ParseDuration(req.LearnTTL)
-				if err != nil || d <= 0 {
-					return nil, fmt.Errorf("learn_ttl %q: must be a positive Go duration", req.LearnTTL)
+				if err != nil || d <= 0 || d > dnslearn.MaxLearnTTL {
+					return nil, fmt.Errorf("learn_ttl %q: must be a positive Go duration no greater than %s", req.LearnTTL, dnslearn.MaxLearnTTL)
 				}
 				cfg.LearnTTL = d
 			}
@@ -266,9 +266,9 @@ func registerDNSEgressRoutes(api *echo.Group) {
 		}
 		if req.LearnTTL != "" {
 			d, err := time.ParseDuration(req.LearnTTL)
-			if err != nil || d <= 0 {
+			if err != nil || d <= 0 || d > dnslearn.MaxLearnTTL {
 				return c.JSON(http.StatusBadRequest, map[string]string{
-					"error": fmt.Sprintf("learn_ttl %q: must be a positive Go duration", req.LearnTTL),
+					"error": fmt.Sprintf("learn_ttl %q: must be a positive Go duration no greater than %s", req.LearnTTL, dnslearn.MaxLearnTTL),
 				})
 			}
 			l.SetLearnTTL(d)

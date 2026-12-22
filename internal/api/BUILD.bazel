@@ -2,7 +2,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "api",
-    srcs = ["auth.go", "collectors.go", "dns_egress.go", "e2b_compat.go", "e2b_server.go", "envd.go", "exec_runtime.go", "gate_spec.go", "identity_api.go", "incident_api.go", "network_dataplane.go", "observability.go", "pool_quota.go", "pool_runtime.go", "portmap_api.go", "template_extra.go", "watchdog.go"],
+    srcs = ["auth.go", "cluster.go", "collectors.go", "dns_egress.go", "e2b_compat.go", "e2b_server.go", "envd.go", "exec_runtime.go", "gate_spec.go", "identity_api.go", "incident_api.go", "live_volume.go", "mcp.go", "network_dataplane.go", "observability.go", "pool_quota.go", "pool_runtime.go", "portmap_api.go", "telemetry.go", "template_extra.go", "watchdog.go"],
     importpath = "uml-container/internal/api",
     visibility = ["//:__subpackages__"],
     deps = [
@@ -16,6 +16,7 @@ go_library(
         "//internal/cow",
         "//internal/identity",
         "//internal/image",
+        "//internal/fsjson",
         "//internal/incident",
         "//internal/lifecycle",
         "//internal/metrics",
@@ -31,8 +32,10 @@ go_library(
         "//internal/version",
         "//internal/volume",
         "//webui",
+        "@com_github_google_uuid//:go_default_library",
         "@com_github_labstack_echo_v4//:echo",
         "@com_github_labstack_echo_v4//middleware",
+        "@org_golang_x_sys//unix",
     ],
 )
 
@@ -42,6 +45,7 @@ go_test(
         "auth_test.go",
         "collectors_test.go",
         "controlplanes_test.go",
+        "cubesandbox_followup_test.go",
         "dns_egress_test.go",
         "e2b_compat_test.go",
         "e2b_server_test.go",
@@ -56,12 +60,19 @@ go_test(
     deps = [
         "//internal/approval",
         "//internal/audit",
+        "//internal/cgroup",
+        "//internal/console",
+        "//internal/image",
+        "//internal/incident",
+        "//internal/lifecycle",
         "//internal/network/dnslearn",
         "//internal/network/egress",
         "//internal/policy",
         "//internal/pool",
         "//internal/snapshot",
         "//internal/state",
+        "//internal/template",
+        "//sdk/go",
         "@com_github_labstack_echo_v4//:echo",
     ],
 )

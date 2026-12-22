@@ -1,14 +1,43 @@
 package snapshot
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 
 	"uml-container/internal/state"
 )
+
+// Serialize backing changes across the API and CLI, which can share a state root.
+func lockCloneFiles(ctx context.Context) (func(), error) {
+	lock, err := os.OpenFile(filepath.Join(state.Root(), ".clone.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() { _ = lock.Close() }, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			_ = lock.Close()
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			_ = lock.Close()
+			return nil, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
 
 // Clone→parent reference tracking.
 //
@@ -88,21 +117,18 @@ func ClonesOf(id string) ([]string, error) {
 	return out, nil
 }
 
-// PrepareDelete guards container-directory removal:
-//
-//  1. It refuses (wrapping ErrHasClones) while live clones still branch
-//     from this container — deleting it would break their backing chains.
-//  2. It drops this container's own marker from ITS parent (recorded when
-//     this container is itself a clone), so the parent becomes deletable
-//     again.
-//
-// Callers must invoke this before os.RemoveAll of the container dir and
-// abort on error.
-func PrepareDelete(id string) error {
-	dir, err := state.ContainerDir(id)
-	if err != nil {
-		return err
+func cloneParent(dir, id string) string {
+	data, err := os.ReadFile(filepath.Join(dir, cloneParentFile))
+	if err == nil {
+		if parent := strings.TrimSpace(string(data)); parent != id && validContainerID.MatchString(parent) {
+			return parent
+		}
 	}
+	return ""
+}
+
+// CheckDelete checks for dependent clones without releasing any backing reference.
+func CheckDelete(id string) error {
 	clones, err := ClonesOf(id)
 	if err != nil {
 		// Fail closed like the cow engine's reference scan: an unreadable
@@ -112,11 +138,53 @@ func PrepareDelete(id string) error {
 	if len(clones) > 0 {
 		return fmt.Errorf("%w: %q <- [%s] (delete the clones first)", ErrHasClones, id, strings.Join(clones, ", "))
 	}
-	// Not a parent of live clones: release OUR claim on our own parent, if any.
-	if data, rerr := os.ReadFile(filepath.Join(dir, cloneParentFile)); rerr == nil {
-		if parent := strings.TrimSpace(string(data)); parent != "" && parent != id {
+	return nil
+}
+
+// RemoveContainer keeps the backing reference until the clone is removed.
+func RemoveContainer(ctx context.Context, id string) error {
+	dir, err := state.ContainerDir(id)
+	if err != nil {
+		return err
+	}
+	return WithSnapshotFiles(ctx, func() error {
+		unlock, err := lockCloneFiles(ctx)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		if err := CheckDelete(id); err != nil {
+			return err
+		}
+		parent := cloneParent(dir, id)
+		if err := os.RemoveAll(dir); err != nil {
+			return err
+		}
+		if parent != "" {
 			unregisterCloneRef(parent, id)
 		}
+		return nil
+	})
+}
+
+// ReplaceRootfs publishes a staged expansion only while the old disk is unreferenced.
+func ReplaceRootfs(ctx context.Context, id, staged string) error {
+	dir, err := state.ContainerDir(id)
+	if err != nil {
+		return err
 	}
-	return nil
+	return WithSnapshotFiles(ctx, func() error {
+		unlock, err := lockCloneFiles(ctx)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		if err := CheckDelete(id); err != nil {
+			return err
+		}
+		return os.Rename(staged, filepath.Join(dir, "rootfs.img"))
+	})
 }

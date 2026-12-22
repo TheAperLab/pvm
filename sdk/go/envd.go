@@ -66,10 +66,28 @@ const maxRunOutputBytes = 64 << 20 // 64 MiB
 
 // EnvdClient speaks the Connect-JSON surface of one sandbox.
 type EnvdClient struct {
-	base string // http(s)://host:49983
-	task string // X-Task-Id routing header
-	http *http.Client
-	user string
+	base        string // http(s)://host:49983
+	task        string // X-Task-Id routing header
+	http        *http.Client
+	user        string
+	accessToken string
+}
+
+// WithAccessToken returns a client using the token from sandbox creation or connect.
+func (e *EnvdClient) WithAccessToken(token string) *EnvdClient {
+	copy := *e
+	copy.accessToken = token
+	return &copy
+}
+
+// WithHTTPS selects HTTPS for a loopback envd listener configured with TLS.
+// The server certificate is verified against the client's trusted roots.
+func (e *EnvdClient) WithHTTPS() *EnvdClient {
+	copy := *e
+	if host, ok := strings.CutPrefix(e.base, "http://"); ok {
+		copy.base = "https://" + host
+	}
+	return &copy
 }
 
 // NewEnvdClient builds a client for host (default 127.0.0.1). host may
@@ -124,6 +142,9 @@ func withDefaultEnvdPort(host string) string {
 // (CheckRedirect -> ErrUseLastResponse), so without this check a 307/308
 // would leak through to callers as a confusing empty-body decode failure.
 func (e *EnvdClient) do(req *http.Request) (*http.Response, error) {
+	if e.accessToken != "" {
+		req.Header.Set("X-Access-Token", e.accessToken)
+	}
 	resp, err := e.http.Do(req)
 	if err != nil {
 		return nil, err
@@ -171,6 +192,24 @@ type envdEvent struct {
 // Run executes a shell command via /process.Process/Start and collects the
 // streamed stdout/stderr events until the end event.
 func (e *EnvdClient) Run(ctx context.Context, command string, envs map[string]string) (*CommandResult, error) {
+	return e.run(ctx, command, envs, nil)
+}
+
+// RunStream passes decoded stdout and stderr bytes to emit as frames arrive.
+// A chunk may end in the middle of a UTF-8 character. Returning an error from
+// emit closes the response and returns that error to the caller.
+func (e *EnvdClient) RunStream(ctx context.Context, command string, envs map[string]string, emit func(stdout, stderr []byte) error) (int, error) {
+	if emit == nil {
+		return 0, fmt.Errorf("envd: RunStream requires an output callback")
+	}
+	result, err := e.run(ctx, command, envs, emit)
+	if err != nil {
+		return 0, err
+	}
+	return result.ExitCode, nil
+}
+
+func (e *EnvdClient) run(ctx context.Context, command string, envs map[string]string, emit func(stdout, stderr []byte) error) (*CommandResult, error) {
 	proc := map[string]interface{}{
 		"cmd":  "/bin/bash",
 		"args": []string{"-l", "-c", command},
@@ -197,9 +236,15 @@ func (e *EnvdClient) Run(ctx context.Context, command string, envs map[string]st
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("envd: Start -> %d: %s", resp.StatusCode, string(b))
 	}
+	if contentType := resp.Header.Get("Content-Type"); contentType != "" &&
+		contentType != "application/octet-stream" && !strings.HasPrefix(contentType, "application/connect+json") {
+		return nil, fmt.Errorf("envd: Start expected a Connect stream, got %s", contentType)
+	}
 
 	br := bufio.NewReader(resp.Body)
 	var out CommandResult
+	var stdoutBuffer, stderrBuffer strings.Builder
+	ended := false
 	for {
 		flags, payload, rerr := ReadEnvelope(br)
 		if rerr == io.EOF {
@@ -212,43 +257,71 @@ func (e *EnvdClient) Run(ctx context.Context, command string, envs map[string]st
 			return nil, fmt.Errorf("envd: compressed frames unsupported")
 		}
 		if flags&ConnectEndStreamFlag != 0 {
-			var trailer struct {
-				Error string `json:"error"`
+			if err := envdTrailerError(payload); err != nil {
+				return nil, err
 			}
-			_ = json.Unmarshal(payload, &trailer)
-			if trailer.Error != "" {
-				return nil, fmt.Errorf("envd: %s", trailer.Error)
+			if !ended {
+				return nil, fmt.Errorf("envd: stream ended without process status")
 			}
+			out.Stdout, out.Stderr = stdoutBuffer.String(), stderrBuffer.String()
 			return &out, nil
 		}
 		var ev envdEvent
 		if err := json.Unmarshal(payload, &ev); err != nil {
 			continue // tolerate unknown frames
 		}
-		if s := ev.Event.Data.Stdout; s != "" {
-			out.Stdout += decodeB64(s)
-		}
-		if s := ev.Event.Data.Stderr; s != "" {
-			out.Stderr += decodeB64(s)
-		}
-		if total := len(out.Stdout) + len(out.Stderr); total > maxRunOutputBytes {
-			return nil, fmt.Errorf("envd: run output exceeded limit: %d bytes accumulated (stdout %d + stderr %d) > %d", total, len(out.Stdout), len(out.Stderr), maxRunOutputBytes)
+		stdout, stderr := decodeB64(ev.Event.Data.Stdout), decodeB64(ev.Event.Data.Stderr)
+		if emit != nil {
+			if stdout != "" || stderr != "" {
+				if err := emit([]byte(stdout), []byte(stderr)); err != nil {
+					return nil, err
+				}
+			}
+		} else {
+			stdoutSize, stderrSize := stdoutBuffer.Len()+len(stdout), stderrBuffer.Len()+len(stderr)
+			if total := stdoutSize + stderrSize; total > maxRunOutputBytes {
+				return nil, fmt.Errorf("envd: run output exceeded limit: %d bytes accumulated (stdout %d + stderr %d) > %d", total, stdoutSize, stderrSize, maxRunOutputBytes)
+			}
+			stdoutBuffer.WriteString(stdout)
+			stderrBuffer.WriteString(stderr)
 		}
 		if end := ev.Event.End; end != nil {
+			ended = true
 			switch {
+			case end.Error != "":
+				return nil, fmt.Errorf("envd: process failed: %s", end.Error)
 			case end.ExitCode != nil:
 				out.ExitCode = *end.ExitCode
 			case end.ExitCode2 != nil:
 				out.ExitCode = *end.ExitCode2
 			case end.Status != "":
 				out.ExitCode = exitCodeFromStatus(end.Status)
-			case end.Error != "":
-				return nil, fmt.Errorf("envd: process failed: %s", end.Error)
 			case end.Exited:
 				out.ExitCode = 0
 			}
 		}
 	}
+}
+
+func envdTrailerError(payload []byte) error {
+	var trailer struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(payload, &trailer); err != nil {
+		return fmt.Errorf("envd: malformed end frame: %w", err)
+	}
+	if len(trailer.Error) == 0 || string(trailer.Error) == "null" || string(trailer.Error) == `""` {
+		return nil
+	}
+	var detail struct{ Code, Message string }
+	if err := json.Unmarshal(trailer.Error, &detail); err == nil && detail.Message != "" {
+		return fmt.Errorf("envd: %s: %s", detail.Code, detail.Message)
+	}
+	var message string
+	if json.Unmarshal(trailer.Error, &message) == nil {
+		return fmt.Errorf("envd: %s", message)
+	}
+	return fmt.Errorf("envd: %s", trailer.Error)
 }
 
 // Filesystem unary RPC helper (filesystem.Filesystem/<method>).
@@ -344,7 +417,15 @@ func (e *EnvdClient) ReadFile(ctx context.Context, path string) ([]byte, error) 
 
 // WriteFile uploads a file through the raw /files endpoint.
 func (e *EnvdClient) WriteFile(ctx context.Context, path string, data []byte) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.RawFileURL(path), bytes.NewReader(data))
+	return e.WriteFileFrom(ctx, path, bytes.NewReader(data))
+}
+
+// WriteFileFrom uploads a file without buffering the entire input in memory.
+func (e *EnvdClient) WriteFileFrom(ctx context.Context, path string, data io.Reader) error {
+	if data == nil {
+		return fmt.Errorf("envd: upload requires a reader")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.RawFileURL(path), data)
 	if err != nil {
 		return err
 	}

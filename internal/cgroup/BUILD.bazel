@@ -5,6 +5,7 @@ go_library(
     srcs = ["manager.go"],
     importpath = "uml-container/internal/cgroup",
     visibility = ["//:__subpackages__"],
+    deps = ["@org_golang_x_sys//unix"],
 )
 
 go_test(

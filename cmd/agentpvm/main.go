@@ -437,6 +437,7 @@ func apiCmd(args []string) {
 	fs.Parse(args)
 	if err := api.StartE2BServer(*port); err != nil {
 		fmt.Fprintf(os.Stderr, "API Server Error: %v\n", err)
+		os.Exit(1)
 	}
 }
 

@@ -306,11 +306,15 @@ func (m *Manager) List() []string {
 // findMarkerEnd locates the END marker "__PVM_E_<token>__:<exit>" in
 // collected bytes WITHOUT regex: the token is random so MustCompile ran per
 // Exec (~20-50µs on the per-tool-call path). Returns (start, end, exit)
-// with exit = -1 when no marker is present; end points just past the
-// digits (mirroring the old regex `__PVM_E_<tok>__:([0-9]+)` capture
-// semantics — no trailing bytes are required after the digits). The
-// interactive shell echoes the typed command (literal $?), which must NOT
-// match — the digit requirement guarantees that.
+// with exit = -1 when no complete marker is present; end points just past
+// the digits (mirroring the old regex `__PVM_E_<tok>__:([0-9]+)` capture
+// semantics). The digits must be followed by a complete line terminator
+// (LF or CRLF) before the marker is accepted: console output arrives in
+// chunks, so a buffer that ends right after the first digit of a
+// multi-digit status (e.g. "1" of "127") must keep waiting instead of
+// reporting the wrong exit code. The interactive shell echoes the typed
+// command (literal $?), which must NOT match — the digit requirement
+// guarantees that.
 func findMarkerEnd(collected []byte, token string) (int, int, int) {
 	prefix := []byte("__PVM_E_" + token + "__:")
 	for from := 0; ; {
@@ -324,14 +328,40 @@ func findMarkerEnd(collected []byte, token string) (int, int, int) {
 		for j < len(collected) && collected[j] >= '0' && collected[j] <= '9' {
 			j++
 		}
-		if j > digits {
-			exit := 0
-			for _, c := range collected[digits:j] {
-				exit = exit*10 + int(c-'0')
-			}
-			return start, j, exit
+		if j == digits {
+			from = start + 1
+			continue
 		}
-		from = start + 1
+		// Require a complete line terminator after the digits. Anything
+		// still missing means the marker line is only partially received;
+		// report "not found" so the caller keeps collecting.
+		if j >= len(collected) {
+			return -1, -1, -1
+		}
+		switch collected[j] {
+		case '\n':
+			// LF: complete.
+		case '\r':
+			// CRLF: a trailing CR alone may still be completed by the
+			// next chunk, so wait for the LF.
+			if j+1 >= len(collected) {
+				return -1, -1, -1
+			}
+			if collected[j+1] != '\n' {
+				from = start + 1
+				continue
+			}
+		default:
+			// Digits glued to other bytes are not a well-formed marker
+			// line; skip this candidate.
+			from = start + 1
+			continue
+		}
+		exit := 0
+		for _, c := range collected[digits:j] {
+			exit = exit*10 + int(c-'0')
+		}
+		return start, j, exit
 	}
 }
 
@@ -352,6 +382,15 @@ func findMarkerEnd(collected []byte, token string) (int, int, int) {
 // or checked before a tail wait returns ctx.Err(); tail-wait errors, including
 // closure or cancellation, are converted to an exec timeout error.
 func (s *Session) Exec(ctx context.Context, cmd string, timeout time.Duration) (*Result, error) {
+	return s.exec(ctx, cmd, timeout, nil)
+}
+
+// ExecStream emits guest-attested console output while the command runs.
+func (s *Session) ExecStream(ctx context.Context, cmd string, timeout time.Duration, emit func([]byte) error) (*Result, error) {
+	return s.exec(ctx, cmd, timeout, emit)
+}
+
+func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, emit func([]byte) error) (*Result, error) {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
@@ -388,6 +427,8 @@ func (s *Session) Exec(ctx context.Context, cmd string, timeout time.Duration) (
 	}
 
 	var collected []byte
+	begun, emitted := false, false
+	endPrefix := []byte("__PVM_E_" + token + "__:")
 	off := int64(startOff)
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
@@ -409,12 +450,65 @@ func (s *Session) Exec(ctx context.Context, cmd string, timeout time.Duration) (
 		}
 		off = next
 		collected = append(collected, chunk...)
+		if emit != nil {
+			if !begun {
+				start := bytes.Index(collected, begin)
+				if start < 0 {
+					collected = append([]byte(nil), tailN(collected, len(begin)-1)...)
+					continue
+				}
+				lf := bytes.IndexByte(collected[start:], '\n')
+				if lf < 0 {
+					collected = collected[start:]
+					continue
+				}
+				begun = true
+				collected = collected[start+lf+1:]
+			}
+			end, _, exit := findMarkerEnd(collected, token)
+			n := end
+			if n < 0 {
+				n = consoleOutputLength(collected, endPrefix)
+			}
+			part := collected[:n]
+			if !emitted {
+				part = bytes.TrimLeft(part, "\r\n")
+			}
+			if len(part) > 0 {
+				if err := emit(part); err != nil {
+					return nil, err
+				}
+				emitted = true
+			}
+			if end >= 0 {
+				return &Result{ExitCode: exit, Duration: time.Since(started)}, nil
+			}
+			collected = append([]byte(nil), collected[n:]...)
+			continue
+		}
 		if ms, me, exit := findMarkerEnd(collected, token); ms >= 0 {
 			out := extractBetween(collected, begin, collected[ms:me])
 			return &Result{Stdout: out, ExitCode: exit, Duration: time.Since(started)}, nil
 		}
 	}
 	return nil, fmt.Errorf("console: exec timed out after %s (no END marker; guest may not be at a shell prompt); collected tail: %q", timeout, tailN(collected, 300))
+}
+
+// consoleOutputLength keeps only a suffix that could still form an end marker.
+func consoleOutputLength(data, marker []byte) int {
+	if i := bytes.LastIndex(data, marker); i >= 0 {
+		tail := data[i+len(marker):]
+		digits := bytes.TrimSuffix(tail, []byte{'\r'})
+		if len(digits) <= 3 && bytes.IndexFunc(digits, func(r rune) bool { return r < '0' || r > '9' }) < 0 {
+			return i
+		}
+	}
+	for length := min(len(data), len(marker)-1); length > 0; length-- {
+		if bytes.HasSuffix(data, marker[:length]) {
+			return len(data) - length
+		}
+	}
+	return len(data)
 }
 
 // tailN returns the last n bytes of buf.

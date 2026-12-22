@@ -110,12 +110,33 @@ func (m *Manager) Disarm(taskID string) {
 // after success. State load, transition, save, quota, and thaw failures are
 // returned; a missing cgroup during thaw is ignored.
 func (m *Manager) Resume(taskID string) error {
+	unlock, err := lockResume(taskID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	st, err := state.LoadState(taskID)
 	if err != nil {
 		return err
 	}
+	// Idempotent success when the task is ALREADY Running (CubeSandbox
+	// cfb7f501): the caller's target state is reached, which is different
+	// from a task that genuinely cannot be resumed. The signal is only
+	// issued from the freshly loaded state — every other non-Suspended
+	// status remains an invalid transition.
+	if st.Status == state.StatusRunning {
+		return nil
+	}
+	if st.Status == state.StatusResuming && st.Metadata["pause_mode"] != "deep" {
+		if err := m.reconcileShallowResume(st); err != nil {
+			return err
+		}
+	}
 	if st.Status != state.StatusSuspended {
 		return state.ErrInvalidTransition
+	}
+	if err := state.VerifyVolumeBindings(st.VolumeBindings); err != nil {
+		return fmt.Errorf("lifecycle: resume %s: %w", taskID, err)
 	}
 	// Re-reserve the paused task's memory quota BEFORE touching the runtime:
 	// a refusal (ErrQuotaExceeded) must leave the task suspended and frozen,
@@ -127,27 +148,17 @@ func (m *Manager) Resume(taskID string) error {
 	// Restore the pre-pause memory.max BEFORE the thaw: a ballooned task
 	// must not revive squeezed into an OOM. st is persisted below, so the
 	// cleared marker commits with the resume.
-	m.RestorePauseBalloon(taskID, st)
-	if err := m.cg.Thaw(taskID); err != nil {
-		// Best-effort: if cgroup was already removed, still resume the FSM.
-		if !isNotExist(err) {
-			m.releaseQuota(taskID)
-			return err
-		}
-	}
 	if err := st.Transition(state.StatusResuming, state.ActorController, "auto-resume"); err != nil {
 		m.releaseQuota(taskID)
 		return err
 	}
 	if err := saveState(taskID, st); err != nil {
-		// Resuming was NOT persisted: on disk the task is still Suspended,
-		// but its cgroup was already thawed. Compensate by re-freezing so
-		// the frozen runtime matches the persisted Suspended state — then
-		// Resume can simply be retried. A missing cgroup (task exited,
-		// tests) is fine; other freeze errors have no remedy at this layer.
-		m.refreezeBestEffort(taskID)
 		m.releaseQuota(taskID)
 		return err
+	}
+	m.RestorePauseBalloon(taskID, st)
+	if err := m.cg.Thaw(taskID); err != nil && !isNotExist(err) {
+		return errors.Join(err, m.reconcileShallowResume(st))
 	}
 	if err := st.Transition(state.StatusRunning, state.ActorController, "resumed"); err != nil {
 		m.releaseQuota(taskID)
@@ -214,6 +225,10 @@ func (m *Manager) pause(taskID string, gen uint64) {
 	// Deep mode: checkpoint + kill instead of the shallow freeze.
 	if m.deepPauseWanted(taskID) {
 		if derr := m.DeepPause(taskID); derr != nil {
+			if IsDeepPaused(taskID) {
+				fmt.Printf("Warning: deep autopause for %s committed the checkpoint but could not finish teardown: %v\n", taskID, derr)
+				return
+			}
 			// Actually fall back to the shallow freeze below (the log has
 			// always claimed it): without criu the old retry-only path left
 			// the task Running forever, pausing nothing every 30s.

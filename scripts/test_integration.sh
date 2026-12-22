@@ -11,7 +11,7 @@ dd if=/dev/zero of=rootfs.img bs=1M count=100
 mkfs.ext4 rootfs.img
 
 echo "Downloading Alpine Edge minirootfs..."
-EDGE_TAR=$(curl -s https://dl-cdn.alpinelinux.org/alpine/edge/releases/$ALPINE_ARCH/latest-releases.yaml | grep "file: alpine-minirootfs" | head -n 1 | awk '{print $2}')
+EDGE_TAR=$(curl -s https://dl-cdn.alpinelinux.org/alpine/edge/releases/$ALPINE_ARCH/latest-releases.yaml | grep "file: alpine-minirootfs" | awk 'NR == 1 { print $2 }')
 wget -q "https://dl-cdn.alpinelinux.org/alpine/edge/releases/$ALPINE_ARCH/${EDGE_TAR}" -O alpine.tar.gz
 
 echo "Mounting and extracting..."
@@ -25,6 +25,13 @@ cat << 'EOF' | sudo tee mnt/init.sh
 echo "=============================="
 echo " HELLO_FROM_UML_CONTAINER"
 echo "=============================="
+if [ "$(uname -m)" = aarch64 ]; then
+    mount -o remount,rw /
+    echo ARM64_SNAPSHOT_PAYLOAD >/arm64-snapshot-payload
+    sync
+    echo ARM64_SNAPSHOT_READY
+    sleep 30
+fi
 # Power off the UML kernel
 poweroff -f
 EOF
@@ -38,6 +45,19 @@ echo "Running UML with custom compiled linux kernel..."
 # at <RootDir>/<id>/logs/console.log (RootDir defaults to /var/lib/uml-container/containers).
 UMLCTL_LOG=uml.log
 CONSOLE_LOG=/var/lib/uml-container/containers/integration-test/logs/console.log
+
+ROOTFS_REAL=$(realpath ./rootfs.img)
+if [ "$ALPINE_ARCH" = aarch64 ]; then
+    STATE_DIR=/var/lib/uml-container/containers/integration-test
+    CGROUP_DIR=/sys/fs/cgroup/uml/integration-test
+    if [ -z "${AGENTPVM_BIN:-}" ]; then
+        go build -o bin/agentpvm ./cmd/agentpvm
+        AGENTPVM_BIN="$(pwd)/bin/agentpvm"
+    fi
+    sudo mkdir -p "$STATE_DIR"
+    sudo install -m 0600 "$ROOTFS_REAL" "$STATE_DIR/rootfs.img"
+    ROOTFS_REAL="$STATE_DIR/rootfs.img"
+fi
 
 # fb4ed76a hardened validateRootfs: the rootfs is interpolated into the UML
 # kernel cmdline (ubd0=...) and must be absolute — resolve against the cwd
@@ -71,14 +91,40 @@ KERNEL_REAL=$(realpath ./bin/linux)
 # a seccomp-denied call loops as EPERM in the strace) plus a bounded live
 # strace of the UML pid. All /proc reads are read-only.
 DIAG_AFTER=90
+if sudo test -f "$CONSOLE_LOG"; then
+    sudo truncate -s 0 "$CONSOLE_LOG"
+fi
 set +e
-sudo timeout -k 15 "${BOOT_TIMEOUT}" ./bin/umlctl start --name integration-test --kernel ./bin/linux --rootfs "$(pwd)/rootfs.img" --init /init.sh > "$UMLCTL_LOG" 2>&1 &
+sudo timeout -k 15 "${BOOT_TIMEOUT}" ./bin/umlctl start --name integration-test --kernel ./bin/linux --rootfs "$ROOTFS_REAL" --init /init.sh > "$UMLCTL_LOG" 2>&1 &
 LAUNCH_PID=$!
 ELAPSED=0
 DIAG_DONE=0
+ARM64_CHECK=0
 while kill -0 "$LAUNCH_PID" 2>/dev/null; do
     sleep 5
     ELAPSED=$((ELAPSED + 5))
+    if [ "$ALPINE_ARCH" = aarch64 ] && [ "$ARM64_CHECK" -eq 0 ] \
+        && sudo grep -q ARM64_SNAPSHOT_READY "$CONSOLE_LOG" 2>/dev/null; then
+        ARM64_CHECK=1
+        echo 1 | sudo tee "$CGROUP_DIR/cgroup.freeze" >/dev/null
+        for _ in $(seq 1 50); do
+            sudo grep -qx 'frozen 1' "$CGROUP_DIR/cgroup.events" && break
+            sleep 0.1
+        done
+        if sudo grep -qx 'frozen 1' "$CGROUP_DIR/cgroup.events"; then
+            RESULT=$(sudo env PVM_CRIU_BIN=/nonexistent "$AGENTPVM_BIN" snapshot create integration-test native-arm64)
+            SNAP_RC=$?
+            SNAP_ID=$(awk '/^Event snapshot created:/ {print $4}' <<< "$RESULT")
+            if [ "$SNAP_RC" -eq 0 ] && [ -n "$SNAP_ID" ] \
+                && sudo debugfs -R 'cat /arm64-snapshot-payload' "$STATE_DIR/snapshots/$SNAP_ID/rootfs.img" 2>/dev/null \
+                   | grep -qx ARM64_SNAPSHOT_PAYLOAD; then
+                ARM64_CHECK=2
+            else
+                echo "ARM64 filesystem snapshot failed: $RESULT"
+            fi
+        fi
+        echo 0 | sudo tee "$CGROUP_DIR/cgroup.freeze" >/dev/null
+    fi
     if [ "$ELAPSED" -ge "$DIAG_AFTER" ] && [ "$DIAG_DONE" -eq 0 ]; then
         DIAG_DONE=1
         UML_PID_LIVE=$(sudo grep -o '"pid"[[:space:]]*:[[:space:]]*[0-9]\+' /var/lib/uml-container/containers/integration-test/state.json 2>/dev/null | grep -o '[0-9]\+$' || true)
@@ -140,7 +186,7 @@ if [ "$START_RC" -ne 0 ]; then
         # Fall back to the raw path when rootfs.img is missing or realpath
         # fails: under set -e a bare failing substitution would abort the
         # script here, skipping the identity check and the kill cleanup.
-        ROOTFS_REAL=$(realpath ./rootfs.img 2>/dev/null || echo "./rootfs.img")
+        ROOTFS_REAL=${ROOTFS_REAL:-./rootfs.img}
         IS_OURS=0
         case "$PROC_EXE" in
             "$KERNEL_REAL"|"$JAIL_ENTRY") IS_OURS=1 ;;
@@ -162,6 +208,11 @@ if [ "$START_RC" -ne 0 ]; then
     else
         echo "(no UML pid recorded in state.json; nothing to kill)"
     fi
+    exit 1
+fi
+
+if [ "$ALPINE_ARCH" = aarch64 ] && [ "$ARM64_CHECK" -ne 2 ]; then
+    echo "FAILED: ARM64 guest did not complete the freezer and filesystem snapshot test"
     exit 1
 fi
 

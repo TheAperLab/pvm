@@ -1,12 +1,17 @@
 package cgroup
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 var validContainerID = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
@@ -99,7 +104,11 @@ func (m *Manager) Setup(containerID string, pid int, memory int64, cpu int) erro
 // Missing files / permission errors are returned so the caller can fall back
 // to running without limits rather than failing hard.
 func (m *Manager) enableControllers(wantMemory, wantCPU bool) error {
-	if !wantMemory && !wantCPU {
+	return m.enableControllerSet(wantMemory, wantCPU, false)
+}
+
+func (m *Manager) enableControllerSet(wantMemory, wantCPU, wantIO bool) error {
+	if !wantMemory && !wantCPU && !wantIO {
 		return nil
 	}
 
@@ -140,6 +149,12 @@ func (m *Manager) enableControllers(wantMemory, wantCPU bool) error {
 	if wantCPU && strings.Contains(availStr, "cpu") {
 		toEnable = append(toEnable, "+cpu")
 	}
+	if wantIO {
+		if !strings.Contains(" "+strings.TrimSpace(availStr)+" ", " io ") {
+			return fmt.Errorf("io controller is unavailable")
+		}
+		toEnable = append(toEnable, "+io")
+	}
 	if len(toEnable) == 0 {
 		// Nothing we can enable; let the subsequent memory.max/cpu.max write
 		// produce the canonical error.
@@ -166,6 +181,64 @@ func (m *Manager) enableControllers(wantMemory, wantCPU bool) error {
 		}
 	}
 	return nil
+}
+
+type IOLimits struct {
+	ReadBPS   uint64 `toml:"read_bps" json:"read_bps,omitempty"`
+	WriteBPS  uint64 `toml:"write_bps" json:"write_bps,omitempty"`
+	ReadIOPS  uint64 `toml:"read_iops" json:"read_iops,omitempty"`
+	WriteIOPS uint64 `toml:"write_iops" json:"write_iops,omitempty"`
+}
+
+func (l IOLimits) Active() bool { return l != (IOLimits{}) }
+
+// SetIO limits the block device backing a file for the UML task's own cgroup.
+func (m *Manager) SetIO(containerID, rootfs string, limits IOLimits) error {
+	if !limits.Active() {
+		return nil
+	}
+	if !validContainerID.MatchString(containerID) {
+		return fmt.Errorf("invalid container ID")
+	}
+	var st syscall.Stat_t
+	if err := syscall.Stat(rootfs, &st); err != nil {
+		return fmt.Errorf("stat I/O device: %w", err)
+	}
+	major, minor := unix.Major(uint64(st.Dev)), unix.Minor(uint64(st.Dev))
+	if major == 0 {
+		return fmt.Errorf("I/O limits require a local block-backed rootfs")
+	}
+	if err := m.enableControllerSet(false, false, true); err != nil {
+		return err
+	}
+	format := func(v uint64) string {
+		if v == 0 {
+			return "max"
+		}
+		return strconv.FormatUint(v, 10)
+	}
+	value := fmt.Sprintf("%d:%d rbps=%s wbps=%s riops=%s wiops=%s", major, minor,
+		format(limits.ReadBPS), format(limits.WriteBPS), format(limits.ReadIOPS), format(limits.WriteIOPS))
+	return writeControl(filepath.Join(m.CgroupRoot, containerID, "io.max"), value)
+}
+
+// ReclaimMemory asks cgroup v2 to reclaim file-backed pages without lowering memory.max.
+func (m *Manager) ReclaimMemory(containerID string, bytes int64) error {
+	if !validContainerID.MatchString(containerID) || bytes <= 0 {
+		return fmt.Errorf("invalid cgroup memory reclaim request")
+	}
+	// swappiness=0 avoids proactively swapping the task's anonymous memory.
+	return writeControl(filepath.Join(m.CgroupRoot, containerID, "memory.reclaim"), strconv.FormatInt(bytes, 10)+" swappiness=0")
+}
+
+func writeControl(path, value string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.WriteString(value)
+	return err
 }
 
 // MemoryUnlimited is the sentinel MemoryMax returns for a cgroup whose
@@ -242,6 +315,33 @@ func (m *Manager) Freeze(containerID string) error {
 	return os.WriteFile(freezeFile, []byte("1"), 0644)
 }
 
+// FreezeAndWait waits until the kernel confirms every process is frozen.
+// Callers own the matching thaw, including when waiting fails after freezing.
+func (m *Manager) FreezeAndWait(ctx context.Context, containerID string) error {
+	if err := m.Freeze(containerID); err != nil {
+		return err
+	}
+	events := filepath.Join(m.CgroupRoot, containerID, "cgroup.events")
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		data, err := os.ReadFile(events)
+		if err != nil {
+			return err
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			if line == "frozen 1" {
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
+	}
+}
+
 // Thaw resumes all processes in the cgroup
 func (m *Manager) Thaw(containerID string) error {
 	if !validContainerID.MatchString(containerID) {
@@ -250,4 +350,70 @@ func (m *Manager) Thaw(containerID string) error {
 	cgPath := filepath.Join(m.CgroupRoot, containerID)
 	freezeFile := filepath.Join(cgPath, "cgroup.freeze")
 	return os.WriteFile(freezeFile, []byte("0"), 0644)
+}
+
+// ContainsPID checks membership in the task's host-managed cgroup.
+func (m *Manager) ContainsPID(id string, pid int) (bool, error) {
+	if !validContainerID.MatchString(id) || pid <= 0 {
+		return false, fmt.Errorf("invalid cgroup or process identity")
+	}
+	data, err := os.ReadFile(filepath.Join(m.CgroupRoot, id, "cgroup.procs"))
+	if err != nil {
+		return false, err
+	}
+	for _, member := range strings.Fields(string(data)) {
+		if member == strconv.Itoa(pid) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// Kill terminates the task cgroup and its descendants without signalling a numeric PID.
+func (m *Manager) Kill(id string) error {
+	if !validContainerID.MatchString(id) {
+		return fmt.Errorf("invalid container ID")
+	}
+	file, err := os.OpenFile(filepath.Join(m.CgroupRoot, id, "cgroup.kill"), os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	_, err = file.WriteString("1")
+	closeErr := file.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
+}
+
+// WaitEmpty waits for cgroup v2 to confirm that the entire task subtree is empty.
+func (m *Manager) WaitEmpty(ctx context.Context, id string) error {
+	if !validContainerID.MatchString(id) {
+		return fmt.Errorf("invalid container ID")
+	}
+	dir := filepath.Join(m.CgroupRoot, id)
+	events := filepath.Join(dir, "cgroup.events")
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		data, err := os.ReadFile(events)
+		if os.IsNotExist(err) {
+			if _, statErr := os.Stat(dir); os.IsNotExist(statErr) {
+				return nil
+			}
+		}
+		if err != nil {
+			return err
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			if line == "populated 0" {
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
+	}
 }

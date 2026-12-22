@@ -55,6 +55,8 @@ type Record struct {
 	Status      string    `json:"status"` // "READY" | "PENDING" | "FAILED"
 	ImageRef    string    `json:"image_ref,omitempty"`
 	ImagePath   string    `json:"image_path,omitempty"`
+	Tenant      string    `json:"tenant,omitempty"`
+	Shared      bool      `json:"shared,omitempty"`
 	CreatedAt   time.Time `json:"created_at"`
 	// ImageSizeBytes / ImageSHA256 describe the READY image (filled at
 	// build/promotion or first inspection).
@@ -77,6 +79,20 @@ type Store struct {
 	mu      sync.Mutex
 	root    string
 	aliases map[string]string // alias -> templateID
+}
+
+// OwnsImagePath reports whether a resolved host path points inside the template store.
+func (s *Store) OwnsImagePath(path string) bool {
+	root, err := filepath.Abs(s.root)
+	if err != nil {
+		return false
+	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return false
+	}
+	within, err := filepath.Rel(root, path)
+	return err == nil && filepath.IsLocal(within)
 }
 
 func resolveRoot() string {
@@ -279,7 +295,10 @@ func (s *Store) getLocked(id string) (*Record, error) {
 	}
 	data, err := os.ReadFile(filepath.Join(dir, "meta.json"))
 	if err != nil {
-		return nil, fmt.Errorf("%w: %q", ErrNotFound, id)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: %q", ErrNotFound, id)
+		}
+		return nil, err
 	}
 	var rec Record
 	if err := json.Unmarshal(data, &rec); err != nil {
@@ -304,12 +323,12 @@ func (s *Store) getByAliasLocked(alias string) (*Record, error) {
 		return nil, fmt.Errorf("%w: alias %q", ErrNotFound, alias)
 	}
 	rec, err := s.getLocked(id)
-	if err != nil {
+	if errors.Is(err, ErrNotFound) {
 		// Record vanished on disk (deleted externally); drop the stale entry.
 		delete(s.aliases, alias)
 		return nil, fmt.Errorf("%w: alias %q", ErrNotFound, alias)
 	}
-	return rec, nil
+	return rec, err
 }
 
 // ResolveIdentifier returns the template ID for either a raw id (tpl-/snap-)

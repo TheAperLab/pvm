@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -48,6 +49,10 @@ const (
 	// (often 30–60s on CDNs) does not churn the eBPF whitelist. The
 	// effective lifetime is min(max(DNS TTL, minLearnTTL), learn_ttl).
 	minLearnTTL = 300 * time.Second
+	// MaxLearnTTL is the hard ceiling for the configurable learn_ttl cap
+	// (CubeSandbox e22c54e8's 86400s upper bound): without it an operator
+	// could pin learned IPs forever, keeping revoked endpoints reachable.
+	MaxLearnTTL = 24 * time.Hour
 )
 
 // MapWriter is the per-task eBPF whitelist-map sink. Implementations must be
@@ -158,7 +163,7 @@ func New(cfg Config) (*Learner, error) {
 		taskID:     cfg.TaskID,
 		ledger:     cfg.Ledger,
 		enabled:    true,
-		maxTTL:     cfg.LearnTTL,
+		maxTTL:     min(cfg.LearnTTL, MaxLearnTTL),
 		maxEntries: cfg.MaxEntries,
 		learned:    map[string][]entry{},
 		sweepEvery: defaultSweepEvery,
@@ -173,6 +178,19 @@ func New(cfg Config) (*Learner, error) {
 	up, err := normalizeUpstream(cfg.Upstream)
 	if err != nil {
 		return nil, err
+	}
+	if configured := strings.TrimSpace(os.Getenv("PVM_DNS_UPSTREAMS")); configured != "" {
+		approved := false
+		for _, entry := range strings.Split(configured, ",") {
+			host, err := normalizeUpstream(strings.TrimSpace(entry))
+			if err != nil || strings.TrimSpace(entry) == "" {
+				return nil, fmt.Errorf("dnslearn: invalid PVM_DNS_UPSTREAMS entry")
+			}
+			approved = approved || host == up
+		}
+		if !approved {
+			return nil, fmt.Errorf("dnslearn: upstream %s is not approved", up)
+		}
 	}
 	l.upstream = up
 	for _, d := range cfg.AllowDomains {
@@ -474,8 +492,11 @@ func (l *Learner) Enabled() bool {
 }
 
 // SetLearnTTL changes the TTL cap for FUTURE inserts (existing entries keep
-// their expiry).
+// their expiry). Values above MaxLearnTTL are clamped to it.
 func (l *Learner) SetLearnTTL(d time.Duration) {
+	if d > MaxLearnTTL {
+		d = MaxLearnTTL
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.maxTTL = d

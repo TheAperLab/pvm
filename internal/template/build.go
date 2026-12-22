@@ -12,10 +12,10 @@ package template
 //     `umlctl image pull`): the file is verified and bound directly (no
 //     root needed);
 //   - image_ref is a Docker/tarball reference: delegated to image.Pull
-//     (root required for loop-mount extraction; the already-exists fast
-//     path lets CI pre-seed the store and complete builds unprivileged).
+//     (OCI export and ext4 construction are unprivileged).
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -36,18 +36,27 @@ const (
 	PhaseVerify  = "verify"
 	PhasePull    = "pull"
 	PhaseExtract = "extract"
+	PhaseFormat  = "format"
+	PhaseCache   = "cache"
+	PhasePublish = "publish"
 	PhaseDone    = "done"
 	PhaseFailed  = "failed"
 )
 
 // BuildStatus is the persisted progress record.
 type BuildStatus struct {
-	Phase     string    `json:"phase"`
-	Pct       int       `json:"pct"`
-	LogTail   string    `json:"log_tail,omitempty"`
-	Error     string    `json:"error,omitempty"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Phase       string    `json:"phase"`
+	Pct         int       `json:"pct"`
+	BuildID     string    `json:"build_id,omitempty"`
+	StartedAt   time.Time `json:"started_at,omitempty"`
+	FailedPhase string    `json:"failed_phase,omitempty"`
+	LogTail     string    `json:"log_tail,omitempty"`
+	Error       string    `json:"error,omitempty"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
+
+var metricTemplateStageSeconds = metrics.Counter("pvm_template_stage_seconds_total", "Time spent in template build phases in seconds", "phase")
+var metricTemplateStages = metrics.Counter("pvm_template_stages_total", "Template build phases finished", "phase", "outcome")
 
 var metricTemplateBuilds = metrics.Counter("pvm_template_builds_total", "Template builds started", "outcome")
 
@@ -144,7 +153,7 @@ func (b *Builder) Start(s *Store, id string) error {
 			delete(b.running, id)
 			b.mu.Unlock()
 		}()
-		b.run(s, id, rec.ImageRef)
+		b.run(s, rec)
 	}()
 	return nil
 }
@@ -218,15 +227,34 @@ func (b *Builder) Wait(s *Store, id string, timeout time.Duration) (*BuildStatus
 }
 
 // run drives one build to completion.
-func (b *Builder) run(s *Store, id, imageRef string) {
-	fail := func(format string, args ...interface{}) {
-		reason := fmt.Sprintf(format, args...)
-		metricTemplateBuilds.Inc("failed")
-		b.progress(s, id, BuildStatus{Phase: PhaseFailed, Pct: 100, Error: reason, UpdatedAt: time.Now().UTC()}, reason)
-		_ = s.Update(id, func(r *Record) error { r.Status = "FAILED"; return nil })
+func (b *Builder) run(s *Store, rec *Record) {
+	id, imageRef := rec.TemplateID, rec.ImageRef
+	started := time.Now().UTC()
+	buildID := id + "-" + fmt.Sprint(started.UnixNano())
+	phase, phaseStart := PhaseQueued, started
+	progress := func(next string, pct int, detail string) {
+		now := time.Now().UTC()
+		if phase != next {
+			metricTemplateStageSeconds.Add(now.Sub(phaseStart).Seconds(), phase)
+			outcome := "ok"
+			if next == PhaseFailed {
+				outcome = "failed"
+			}
+			metricTemplateStages.Inc(phase, outcome)
+		}
+		st := BuildStatus{Phase: next, Pct: pct, BuildID: buildID, StartedAt: started, UpdatedAt: now}
+		if next == PhaseFailed {
+			st.Error, st.FailedPhase = detail, phase
+		}
+		b.progress(s, id, st, detail)
+		phase, phaseStart = next, now
 	}
-	b.log(s, id, fmt.Sprintf("build start: image_ref=%q", imageRef))
-	b.progress(s, id, BuildStatus{Phase: PhaseQueued, Pct: 5, UpdatedAt: time.Now().UTC()}, "queued")
+	fail := func(format string, args ...interface{}) {
+		metricTemplateBuilds.Inc("failed")
+		_ = s.Update(id, func(r *Record) error { r.Status = "FAILED"; return nil })
+		progress(PhaseFailed, 100, fmt.Sprintf(format, args...))
+	}
+	progress(PhaseQueued, 5, "queued")
 
 	if strings.TrimSpace(imageRef) == "" {
 		fail("no image_ref on template record")
@@ -234,8 +262,20 @@ func (b *Builder) run(s *Store, id, imageRef string) {
 	}
 
 	// Rootfs-path class: bind an existing image file directly.
+	if rec.Tenant != "" && filepath.IsAbs(imageRef) {
+		path, err := s.ResolveTenantImagePath(imageRef)
+		if err != nil {
+			fail("tenant image path is outside the approved image root or is not a regular file")
+			return
+		}
+		imageRef = path
+	}
 	if fi, err := os.Stat(imageRef); err == nil && !fi.IsDir() {
-		b.progress(s, id, BuildStatus{Phase: PhaseVerify, Pct: 50, UpdatedAt: time.Now().UTC()}, "verifying rootfs path")
+		if rec.Tenant != "" && !filepath.IsAbs(imageRef) {
+			fail("tenant image paths must be absolute")
+			return
+		}
+		progress(PhaseVerify, 50, "verifying rootfs path")
 		if fi.Size() == 0 {
 			fail("rootfs %s is empty", imageRef)
 			return
@@ -245,33 +285,51 @@ func (b *Builder) run(s *Store, id, imageRef string) {
 			fail("persist image path: %v", err)
 			return
 		}
-		b.finish(s, id)
+		b.finish(s, id, progress, fail)
 		return
 	}
 
 	// Docker/tarball reference class.
-	b.progress(s, id, BuildStatus{Phase: PhasePull, Pct: 30, UpdatedAt: time.Now().UTC()}, "pulling image")
-	if err := image.Pull(imageRef); err != nil {
-		fail("image pull failed: %v", err)
-		return
-	}
-	b.progress(s, id, BuildStatus{Phase: PhaseExtract, Pct: 80, UpdatedAt: time.Now().UTC()}, "image ready in store")
-	storePath, err := image.StorePath(imageRef)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	positions := map[string]int{PhasePull: 30, PhaseExtract: 50, PhaseFormat: 75, PhaseCache: 90, PhasePublish: 95}
+	storePath, err := image.PullImageWithProgress(ctx, imageRef, func(stage string) {
+		progress(stage, positions[stage], "image "+stage)
+	})
 	if err != nil {
-		fail("resolve store path: %v", err)
+		fail("image pull failed: %v", err)
 		return
 	}
 	if err := s.Update(id, func(r *Record) error { r.ImagePath = storePath; return nil }); err != nil {
 		fail("persist image path: %v", err)
 		return
 	}
-	b.finish(s, id)
+	b.finish(s, id, progress, fail)
+}
+
+// ResolveTenantImagePath limits local imports to approved, regular image files.
+func (s *Store) ResolveTenantImagePath(path string) (string, error) {
+	resolved, err := image.ResolveRootfsUnder(path, image.DefaultDir)
+	if err != nil {
+		return "", err
+	}
+	if s.OwnsImagePath(resolved) {
+		return "", fmt.Errorf("%w: path belongs to the template store", ErrInvalid)
+	}
+	fi, err := os.Stat(resolved)
+	if err != nil {
+		return "", err
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("%w: image must be a regular file", ErrInvalid)
+	}
+	return resolved, nil
 }
 
 // finish marks the template READY and fills missing version pins before
 // reporting the build done. If the READY update fails, it reports PhaseFailed
 // and attempts to mark the template FAILED.
-func (b *Builder) finish(s *Store, id string) {
+func (b *Builder) finish(s *Store, id string, progress func(string, int, string), fail func(string, ...interface{})) {
 	// Persist READY BEFORE reporting PhaseDone: a Wait() caller must never
 	// observe a done build.json whose record is still PENDING or lacks
 	// ImagePath — using that template would fail downstream. The version
@@ -282,14 +340,11 @@ func (b *Builder) finish(s *Store, id string) {
 		pinBuildVersions(r)
 		return nil
 	}); err != nil {
-		metricTemplateBuilds.Inc("failed")
-		b.progress(s, id, BuildStatus{Phase: PhaseFailed, Pct: 100, Error: fmt.Sprintf("persist READY record: %v", err), UpdatedAt: time.Now().UTC()}, "failed")
-		_ = s.Update(id, func(r *Record) error { r.Status = "FAILED"; return nil })
+		fail("persist READY record: %v", err)
 		return
 	}
 	metricTemplateBuilds.Inc("done")
-	b.progress(s, id, BuildStatus{Phase: PhaseDone, Pct: 100, UpdatedAt: time.Now().UTC()}, "done")
-	b.log(s, id, "template READY")
+	progress(PhaseDone, 100, "template READY")
 }
 
 // progress persists build.json and appends a log line.
@@ -298,11 +353,11 @@ func (b *Builder) progress(s *Store, id string, st BuildStatus, note string) {
 	if err != nil {
 		return
 	}
+	b.log(s, id, "build="+st.BuildID+" phase="+st.Phase+" pct="+fmt.Sprint(st.Pct)+" "+note)
 	if tail := readTail(filepath.Join(dir, "build.log"), 4096); tail != "" {
 		st.LogTail = tail
 	}
 	_ = fsjson.Write(filepath.Join(dir, "build.json"), st)
-	b.log(s, id, "phase="+st.Phase+" pct="+fmt.Sprint(st.Pct)+" "+note)
 }
 
 func (b *Builder) log(s *Store, id, line string) {

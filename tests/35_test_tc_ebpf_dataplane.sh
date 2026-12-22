@@ -119,13 +119,13 @@ LEDGER1="$(ledger_file tc35-task)"
 if [ "$(id -u)" -ne 0 ]; then
     # Without root the TC attach MUST fail and MUST be audit-recorded — a
     # silent downgrade would be a security hole.
-    grep '"action":"security:degraded_warning"' "$LEDGER1" | grep -q "tc egress filter attach failed" \
+    grep -q "tc egress filter attach failed" <(grep '"action":"security:degraded_warning"' "$LEDGER1") \
         || fail "no degraded_warning for the tc filter attach: $(cat "$LEDGER1")"
     echo "   security:degraded_warning for tc filter attach in ledger ✓"
 else
     # Running as real root the attach may have succeeded; then teardown must
     # have removed the pin instead of a degraded row being written.
-    if grep '"action":"security:degraded_warning"' "$LEDGER1" | grep -q "tc egress filter attach failed"; then
+    if grep -q "tc egress filter attach failed" <(grep '"action":"security:degraded_warning"' "$LEDGER1"); then
         echo "   degraded row present (attach failed even as root: restricted bpffs/kernel) ✓"
     else
         [ ! -e /sys/fs/bpf/pvm/tc35-task ] || fail "pin dir leaked for tc35-task after task exit"
@@ -217,12 +217,12 @@ LEDGERT="$(ledger_file tc35t-task)"
 if [ "$(id -u)" -ne 0 ]; then
     # Non-root: pvm-gw setup and/or the clsact attach MUST fail and MUST be
     # audit-recorded — silent downgrade would be a security hole.
-    grep '"action":"security:degraded_warning"' "$LEDGERT" | grep -q "tc dataplane" \
+    grep -q "tc dataplane" <(grep '"action":"security:degraded_warning"' "$LEDGERT") \
         || fail "no degraded_warning naming the tc dataplane: $(cat "$LEDGERT")"
     echo "   security:degraded_warning for tc dataplane in ledger ✓"
 else
     # Root: attach may have succeeded for real; then the pins must be gone.
-    if grep '"action":"security:degraded_warning"' "$LEDGERT" | grep -q "tc dataplane"; then
+    if grep -q "tc dataplane" <(grep '"action":"security:degraded_warning"' "$LEDGERT"); then
         echo "   degraded row present (attach failed even as root) ✓"
     else
         [ ! -e /sys/fs/bpf/pvm/tc35t-task ] || fail "pin dir leaked for tc35t-task after task exit"
@@ -249,9 +249,9 @@ gateway_ip = "10.0.0.1/24"'
     LEDGERF="$(ledger_file tc35f-task)"
     # BOTH downgrades must be evidenced: the tc dataplane attach AND the
     # classic filter attach.
-    grep '"action":"security:degraded_warning"' "$LEDGERF" | grep -q "tc dataplane" \
+    grep -q "tc dataplane" <(grep '"action":"security:degraded_warning"' "$LEDGERF") \
         || fail "fallback lost the tc-dataplane degraded row: $(cat "$LEDGERF")"
-    grep '"action":"security:degraded_warning"' "$LEDGERF" | grep -q "tc egress filter attach failed" \
+    grep -q "tc egress filter attach failed" <(grep '"action":"security:degraded_warning"' "$LEDGERF") \
         || fail "fallback lost the classic-filter degraded row: $(cat "$LEDGERF")"
     echo "   fallback: IPAM pvm_ip + raw egress_proxy + both degraded rows ✓"
 fi
@@ -376,7 +376,7 @@ fi
 echo "   pins removed on task exit ✓"
 # And the ledger must NOT carry a tc-filter degraded row for this task.
 LEDGER3="$(ledger_file "$TASK")"
-if [ -f "$LEDGER3" ] && grep '"action":"security:degraded_warning"' "$LEDGER3" | grep -q "tc egress filter attach failed"; then
+if [ -f "$LEDGER3" ] && grep -q "tc egress filter attach failed" <(grep '"action":"security:degraded_warning"' "$LEDGER3"); then
     fail "root leg attached for real but still recorded a tc-filter degraded warning"
 fi
 echo "   no degraded row for the successful attach ✓"
@@ -441,7 +441,7 @@ done
 if [ -z "$found" ]; then
     # A restricted kernel may still refuse the attach; that is legal ONLY
     # with an audit row (evidence-based skip, mirroring leg 1's contract).
-    if grep '"action":"security:degraded_warning"' "$(ledger_file "$TASK2")" 2>/dev/null | grep -q "tc dataplane"; then
+    if grep -q "tc dataplane" <(grep '"action":"security:degraded_warning"' "$(ledger_file "$TASK2")" 2>/dev/null); then
         echo "   (tc dataplane attach degraded despite preflight; audit row present) ✓"
         wait "$RUN_PID" 2>/dev/null || true
         echo "✅ 35_test_tc_ebpf_dataplane.sh PASSED"
@@ -451,7 +451,7 @@ if [ -z "$found" ]; then
     fail "egress_sessions never pinned at $PIN2 (run still up: $(kill -0 "$RUN_PID" 2>/dev/null && echo yes || echo no))"
 fi
 echo "   egress_sessions pinned at $PIN2 while task runs ✓"
-$SUDO_CMD ip -o -4 addr show dev pvm-gw | grep -q "169\.254\.68\.5/32" \
+grep -q "169\.254\.68\.5/32" <($SUDO_CMD ip -o -4 addr show dev pvm-gw) \
     || fail "pvm-gw does not carry 169.254.68.5/32: $($SUDO_CMD ip addr show pvm-gw)"
 echo "   pvm-gw carries 169.254.68.5/32 ✓"
 # The tc plane pins the SHARED whitelist map at the SAME standard path the
@@ -477,7 +477,7 @@ if $SUDO_CMD test -e "$PIN2"; then
 fi
 echo "   pins removed on task exit ✓"
 LEDGER7="$(ledger_file "$TASK2")"
-if [ -f "$LEDGER7" ] && grep '"action":"security:degraded_warning"' "$LEDGER7" | grep -q "tc dataplane"; then
+if [ -f "$LEDGER7" ] && grep -q "tc dataplane" <(grep '"action":"security:degraded_warning"' "$LEDGER7"); then
     fail "root leg attached for real but still recorded a tc-dataplane degraded warning"
 fi
 echo "   no tc-dataplane degraded row for the successful attach ✓"

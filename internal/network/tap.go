@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -13,6 +15,9 @@ import (
 )
 
 func CreateTap(name string) error {
+	if !ifNameRe.MatchString(name) || name == "." || name == ".." {
+		return fmt.Errorf("failed to create tap %q: invalid interface name", name)
+	}
 	cmd := exec.Command("ip", "tuntap", "add", "mode", "tap", name)
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("failed to create tap %s: %v", name, err)
@@ -20,10 +25,66 @@ func CreateTap(name string) error {
 
 	cmd = exec.Command("ip", "link", "set", name, "up")
 	if err := cmd.Run(); err != nil {
+		_ = exec.Command("ip", "tuntap", "del", "mode", "tap", name).Run()
 		return fmt.Errorf("failed to bring up tap %s: %v", name, err)
 	}
 
 	return nil
+}
+
+// AcquireTapLease keeps a named TAP assigned to one PVM task until its
+// dataplane, firewall rules, and DNS learner have been torn down.
+func AcquireTapLease(root, name string) (func(), error) {
+	if name == "" {
+		return func() {}, nil
+	}
+	if !ifNameRe.MatchString(name) || name == "." || name == ".." {
+		return nil, fmt.Errorf("network: invalid TAP name %q", name)
+	}
+	dir := filepath.Join(root, ".tap-leases")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	fd, err := unix.Open(filepath.Join(dir, name+".lock"), unix.O_CREAT|unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("network: TAP %s already leased or unavailable: %w", name, err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, name+".quarantine")); !os.IsNotExist(err) {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("network: TAP %s quarantined pending dataplane cleanup", name)
+	}
+	// A process crash releases flock but does not tear down kernel rules.
+	// The persistent marker transfers that decision to the operator.
+	active := filepath.Join(dir, name+".in-use")
+	marker, err := os.OpenFile(active, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("network: TAP %s requires cleanup before reuse: %w", name, err)
+	}
+	if err := marker.Close(); err != nil {
+		_ = unix.Close(fd)
+		return nil, err
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			_ = os.Remove(active)
+			_ = unix.Close(fd)
+		})
+	}, nil
+}
+
+// QuarantineTap prevents reuse of an interface whose teardown failed. An
+// operator can remove the marker after clearing the interface's old rules.
+func QuarantineTap(root, name string) error {
+	if !ifNameRe.MatchString(name) {
+		return fmt.Errorf("network: invalid TAP name %q", name)
+	}
+	return os.WriteFile(filepath.Join(root, ".tap-leases", name+".quarantine"), nil, 0o600)
 }
 
 // TAP ioctl numbers and flags (Linux UAPI, identical on x86_64/aarch64).
@@ -76,7 +137,7 @@ type ifreqFlags struct {
 // cleanup semantics.
 func OpenTapFD(name string) (*os.File, error) {
 	if !ifNameRe.MatchString(name) {
-		return nil, fmt.Errorf("network: invalid tap name %q", name)
+		return nil, fmt.Errorf("failed to create tap %q: invalid interface name", name)
 	}
 	f, err := os.OpenFile("/dev/net/tun", os.O_RDWR, 0)
 	if err != nil {

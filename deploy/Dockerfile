@@ -32,7 +32,7 @@ RUN CGO_ENABLED=0 go build -trimpath \
 # gcr.io/distroless/base-debian12:nonroot (and drop the wget healthcheck in
 # docker-compose.yml) for a smaller, shell-free image.
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates wget \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates wget e2fsprogs iproute2 util-linux \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --home /var/lib/pvm --shell /usr/sbin/nologin pvm
 COPY --from=build /out/agentpvm /usr/local/bin/agentpvm

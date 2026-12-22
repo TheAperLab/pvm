@@ -132,6 +132,28 @@ type ContainerState struct {
 	SpecFP    string            `json:"spec_fingerprint,omitempty"`
 	Metadata  map[string]string `json:"metadata,omitempty"`
 
+	// Template is the E2B templateID the sandbox was created from. It is
+	// persisted separately from Name (the sandbox's own generated name) so
+	// Info/List keep reporting the original template across pause/resume.
+	Template      string            `json:"template,omitempty"`
+	TemplateAlias string            `json:"template_alias,omitempty"`
+	E2BSandbox    bool              `json:"e2b_sandbox,omitempty"`
+	E2BAutoPause  bool              `json:"e2b_auto_pause,omitempty"`
+	DeepResume    *DeepResumeIntent `json:"deep_resume,omitempty"`
+	// CPUCount / MemoryMB snapshot the create-time sandbox shape so the
+	// E2B Info/List views can report it without re-reading the spec file.
+	CPUCount        int       `json:"cpu_count,omitempty"`
+	MemoryMB        int64     `json:"memory_mb,omitempty"`
+	DiskSizeBytes   int64     `json:"disk_size_bytes,omitempty"`
+	LastReclaim     time.Time `json:"last_reclaim,omitempty"`
+	RestartPolicy   string    `json:"restart_policy,omitempty"`
+	RestartLimit    int       `json:"restart_limit,omitempty"`
+	RestartAttempts int       `json:"restart_attempts,omitempty"`
+	RestartAt       time.Time `json:"restart_at,omitempty"`
+	RestartError    string    `json:"restart_error,omitempty"`
+	PostStart       string    `json:"post_start,omitempty"`
+	PreStop         string    `json:"pre_stop,omitempty"`
+
 	// Lifecycle config snapshot (from TaskSpec.Lifecycle) so API endpoints
 	// can honor idle/resume policy without re-reading the spec file.
 	IdleTimeout string `json:"idle_timeout,omitempty"`
@@ -148,11 +170,22 @@ type ContainerState struct {
 	Deadline    time.Time    `json:"deadline,omitempty"`
 
 	// runtime linkage (filled during provisioning)
-	NetworkTap string `json:"network_tap,omitempty"`
-	Bridge     string `json:"bridge,omitempty"`
-	GatewayIP  string `json:"gateway_ip,omitempty"`
+	VolumeBindings []VolumeBinding `json:"volume_bindings,omitempty"`
+	NetworkTap     string          `json:"network_tap,omitempty"`
+	Bridge         string          `json:"bridge,omitempty"`
+	GatewayIP      string          `json:"gateway_ip,omitempty"`
 
 	mu sync.Mutex `json:"-"`
+}
+
+// DeepResumeIntent records the CRIU worker and the point at which its
+// restored process identity was persisted.
+type DeepResumeIntent struct {
+	BootID      string `json:"boot_id"`
+	Gated       bool   `json:"gated,omitempty"`
+	WorkerPID   int    `json:"worker_pid,omitempty"`
+	WorkerStart string `json:"worker_start,omitempty"`
+	Restored    bool   `json:"restored,omitempty"`
 }
 
 // transitions is the allowed FSM edge table. Anything not listed is rejected.
@@ -166,7 +199,7 @@ var allowed = map[Status][]Status{
 	StatusReady:        {StatusRunning, StatusSuspended, StatusFailed, StatusQuarantined, StatusDestroy},
 	StatusRunning:      {StatusSuspended, StatusReview, StatusFailed, StatusQuarantined, StatusDestroy},
 	StatusSuspended:    {StatusResuming, StatusReview, StatusFailed, StatusQuarantined, StatusDestroy},
-	StatusResuming:     {StatusRunning, StatusFailed, StatusQuarantined, StatusDestroy},
+	StatusResuming:     {StatusRunning, StatusSuspended, StatusFailed, StatusQuarantined, StatusDestroy},
 	StatusReview:       {StatusCompleted, StatusFailed, StatusQuarantined, StatusDestroy},
 	StatusFailed:       {StatusProvisioning, StatusQuarantined, StatusDestroy},
 	StatusQuarantined:  {StatusFailed, StatusDestroy},
@@ -282,23 +315,38 @@ func (s *ContainerState) snapshotLocked() *ContainerState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cp := &ContainerState{
-		ID:          s.ID,
-		Name:        s.Name,
-		Tenant:      s.Tenant,
-		Caller:      s.Caller,
-		Status:      s.Status,
-		PID:         s.PID,
-		StartedAt:   s.StartedAt,
-		EndedAt:     s.EndedAt,
-		SpecFP:      s.SpecFP,
-		IdleTimeout: s.IdleTimeout,
-		AutoResume:  s.AutoResume,
-		MCP:         s.MCP,
-		Retries:     s.Retries,
-		Deadline:    s.Deadline,
-		NetworkTap:  s.NetworkTap,
-		Bridge:      s.Bridge,
-		GatewayIP:   s.GatewayIP,
+		ID:              s.ID,
+		Name:            s.Name,
+		Tenant:          s.Tenant,
+		Caller:          s.Caller,
+		Status:          s.Status,
+		PID:             s.PID,
+		StartedAt:       s.StartedAt,
+		EndedAt:         s.EndedAt,
+		SpecFP:          s.SpecFP,
+		Template:        s.Template,
+		TemplateAlias:   s.TemplateAlias,
+		E2BSandbox:      s.E2BSandbox,
+		E2BAutoPause:    s.E2BAutoPause,
+		CPUCount:        s.CPUCount,
+		MemoryMB:        s.MemoryMB,
+		DiskSizeBytes:   s.DiskSizeBytes,
+		LastReclaim:     s.LastReclaim,
+		RestartPolicy:   s.RestartPolicy,
+		RestartLimit:    s.RestartLimit,
+		RestartAttempts: s.RestartAttempts,
+		RestartAt:       s.RestartAt,
+		RestartError:    s.RestartError,
+		PostStart:       s.PostStart,
+		PreStop:         s.PreStop,
+		IdleTimeout:     s.IdleTimeout,
+		AutoResume:      s.AutoResume,
+		MCP:             s.MCP,
+		Retries:         s.Retries,
+		Deadline:        s.Deadline,
+		NetworkTap:      s.NetworkTap,
+		Bridge:          s.Bridge,
+		GatewayIP:       s.GatewayIP,
 	}
 	if len(s.Metadata) > 0 {
 		cp.Metadata = make(map[string]string, len(s.Metadata))
@@ -306,6 +354,11 @@ func (s *ContainerState) snapshotLocked() *ContainerState {
 			cp.Metadata[k] = v
 		}
 	}
+	if s.DeepResume != nil {
+		attempt := *s.DeepResume
+		cp.DeepResume = &attempt
+	}
+	cp.VolumeBindings = append([]VolumeBinding(nil), s.VolumeBindings...)
 	if len(s.Transitions) > 0 {
 		cp.Transitions = append([]Transition(nil), s.Transitions...)
 	}

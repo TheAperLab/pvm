@@ -4,17 +4,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
 	"uml-container/internal/cow"
+	"uml-container/internal/fsjson"
+	"uml-container/internal/image"
 	"uml-container/internal/state"
 
 	"golang.org/x/sys/unix"
@@ -23,17 +25,39 @@ import (
 // EventSnapshot represents a point-in-time snapshot linked to a specific event
 // and its cryptographic audit hash chain entry.
 type EventSnapshot struct {
-	ID          string            `json:"id"`
-	TaskID      string            `json:"task_id"`
-	EventID     string            `json:"event_id"`
-	AuditHash   string            `json:"audit_hash,omitempty"`
-	StateStatus string            `json:"state_status,omitempty"`
-	DiskOverlay string            `json:"disk_overlay,omitempty"`
-	CreatedAt   time.Time         `json:"created_at"`
-	Metadata    map[string]string `json:"metadata,omitempty"`
+	ID           string            `json:"id"`
+	TaskID       string            `json:"task_id"`
+	EventID      string            `json:"event_id"`
+	AuditHash    string            `json:"audit_hash,omitempty"`
+	StateStatus  string            `json:"state_status,omitempty"`
+	DiskOverlay  string            `json:"disk_overlay,omitempty"`
+	CreatedAt    time.Time         `json:"created_at"`
+	ExpiresAt    *time.Time        `json:"expires_at,omitempty"`
+	MemoryParent string            `json:"memory_parent,omitempty"`
+	Metadata     map[string]string `json:"metadata,omitempty"`
 }
 
-var eventSnapshotMu sync.Mutex
+type snapshotLock chan struct{}
+
+func (lock snapshotLock) Lock()   { lock <- struct{}{} }
+func (lock snapshotLock) Unlock() { <-lock }
+
+var eventSnapshotMu = make(snapshotLock, 1)
+
+// WithSnapshotFiles keeps a snapshot and its storage dependencies available
+// while a consumer reads or materializes its data.
+func WithSnapshotFiles(ctx context.Context, read func() error) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case eventSnapshotMu <- struct{}{}:
+	}
+	defer eventSnapshotMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return read()
+}
 
 // pidMatchesStart reports whether pid still names the process started at
 // (approximately) want. It compares /proc/<pid>/stat's starttime against the
@@ -173,6 +197,7 @@ type SnapshotOptions struct {
 	// the overlay copy so the captured disk describes one instant; restoring
 	// the snapshot boots a fresh guest over that disk.
 	FilesystemOnly bool
+	TTL            time.Duration
 }
 
 // CreateEventSnapshot creates an event-level snapshot for a task/container.
@@ -190,6 +215,9 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 	}
 	if eventID == "" {
 		eventID = "manual"
+	}
+	if opts.TTL < 0 || (opts.TTL > 0 && auditHash != "") {
+		return nil, fmt.Errorf("snapshot: TTL must be nonnegative and is only supported for snapshots without an audit reference")
 	}
 
 	eventSnapshotMu.Lock()
@@ -273,20 +301,35 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 		}
 		freeze.close()
 	}()
+	delete(metadata, "memory_incremental")
+	delete(metadata, "memory_process")
+	var memoryParent string
 	if dumpMemory {
-		// Incremental dumps (opt-in, PVM_SNAPSHOT_INCREMENTAL=1): chain onto
-		// the task's previous FULL-memory snapshot so only pages dirtied since
-		// are written (--track-mem + a RELATIVE --prev-images-dir, which a
-		// later restore follows through the chain).
+		// CRIU resets dirty tracking at the dump, before the snapshot is
+		// published. Clear the durable head before attempting another dump.
 		prevRel := ""
-		if os.Getenv("PVM_SNAPSHOT_INCREMENTAL") == "1" {
-			prevRel = prevImagesRel(targetDir, snapDir, previousMemoryDir(taskID, snapDir))
+		trackMemory := os.Getenv("PVM_SNAPSHOT_INCREMENTAL") == "1"
+		identity := memoryProcessIdentity(st)
+		if trackMemory && identity != "" {
+			prevRel = prevImagesRel(targetDir, snapDir, trackedMemoryDir(snapDir, identity))
 		}
-		if err := DumpMemoryExt(st.PID, MemoryImagesDir(targetDir), prevRel, true); err == nil {
+		headPath := filepath.Join(snapDir, memoryHeadFile)
+		var err error
+		if _, statErr := os.Stat(headPath); !errors.Is(statErr, os.ErrNotExist) {
+			err = fsjson.Write(headPath, memoryHead{})
+		}
+		if err == nil {
+			err = runMemoryDump(st.PID, MemoryImagesDir(targetDir), prevRel, true, trackMemory, false)
+		}
+		if err == nil {
 			if prevRel != "" {
+				memoryParent = filepath.Base(filepath.Dir(filepath.Join(MemoryImagesDir(targetDir), prevRel)))
 				metadata["memory_incremental"] = "prev-relative:" + prevRel
 			}
 			metadata["memory_state"] = string(MemoryFull)
+			if trackMemory && identity != "" {
+				metadata["memory_process"] = identity
+			}
 		} else {
 			metadata["memory_state"] = string(MemoryDegraded)
 			metadata["memory_error"] = err.Error()
@@ -321,6 +364,21 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 				return nil, fmt.Errorf("snapshot: capture overlay: overlay branch: %v; fallback copy: %w", err, cerr)
 			}
 		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		raw := filepath.Join(dir, "rootfs.img")
+		if _, err := os.Stat(raw); err == nil {
+			overlayDst = filepath.Join(targetDir, "rootfs.img")
+			if err := image.CloneRootfs(context.Background(), raw, overlayDst); err != nil {
+				_ = os.RemoveAll(targetDir)
+				return nil, fmt.Errorf("snapshot: capture raw rootfs: %w", err)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			_ = os.RemoveAll(targetDir)
+			return nil, err
+		}
+	} else {
+		_ = os.RemoveAll(targetDir)
+		return nil, err
 	}
 	// Both captures (memory + overlay) are complete: thaw the guest.
 	// Clear frozen FIRST so the deferred safety net never double-sends.
@@ -334,14 +392,19 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 	}
 
 	snap := &EventSnapshot{
-		ID:          snapID,
-		TaskID:      taskID,
-		EventID:     eventID,
-		AuditHash:   auditHash,
-		StateStatus: string(st.Status),
-		DiskOverlay: overlayDst,
-		CreatedAt:   now,
-		Metadata:    metadata,
+		ID:           snapID,
+		TaskID:       taskID,
+		EventID:      eventID,
+		AuditHash:    auditHash,
+		StateStatus:  string(st.Status),
+		DiskOverlay:  overlayDst,
+		CreatedAt:    now,
+		Metadata:     metadata,
+		MemoryParent: memoryParent,
+	}
+	if opts.TTL > 0 {
+		expiresAt := now.Add(opts.TTL)
+		snap.ExpiresAt = &expiresAt
 	}
 
 	metaBytes, err := json.MarshalIndent(snap, "", "  ")
@@ -352,6 +415,10 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 	if err := os.WriteFile(filepath.Join(targetDir, "snapshot.json"), metaBytes, 0644); err != nil {
 		os.RemoveAll(targetDir)
 		return nil, fmt.Errorf("snapshot: write metadata: %w", err)
+	}
+	if identity := metadata["memory_process"]; identity != "" {
+		// Failure to publish the head only makes the next dump a full dump.
+		_ = fsjson.Write(filepath.Join(snapDir, memoryHeadFile), memoryHead{Snapshot: snapID, Process: identity})
 	}
 
 	return snap, nil
@@ -445,7 +512,10 @@ func DeleteEventSnapshot(taskID, snapshotID string) error {
 
 	eventSnapshotMu.Lock()
 	defer eventSnapshotMu.Unlock()
+	return deleteEventSnapshot(taskID, snapshotID)
+}
 
+func deleteEventSnapshot(taskID, snapshotID string) error {
 	snapDir, err := snapshotsDir(taskID)
 	if err != nil {
 		return err
@@ -463,41 +533,94 @@ func DeleteEventSnapshot(taskID, snapshotID string) error {
 	if err := PrepareDeleteEventSnapshot(taskID, snapshotID); err != nil {
 		return err
 	}
-	return os.RemoveAll(targetDir)
+	trash := filepath.Join(snapDir, ".trash")
+	if err := os.MkdirAll(trash, 0o700); err != nil {
+		return err
+	}
+	removed := filepath.Join(trash, snapshotID)
+	if err := os.Rename(targetDir, removed); err != nil {
+		return err
+	}
+	return os.RemoveAll(removed)
 }
 
-// previousMemoryDir finds the NEWEST earlier snapshot of taskID that
-// carries a memory image set (a full dump or the head of an incremental
-// chain). The candidate must sort BEFORE the snapshot being created's
-// parent dir name space; callers pass the snapshots root for context.
-func previousMemoryDir(taskID, _ string) string {
+// SweepExpiredEventSnapshots collects only expired, unreferenced snapshots.
+// Blocked snapshots remain eligible for a later tick, including after restart.
+func SweepExpiredEventSnapshots(taskID string, now time.Time) error {
+	if !validContainerID.MatchString(taskID) {
+		return fmt.Errorf("snapshot: invalid task id %q", taskID)
+	}
+	eventSnapshotMu.Lock()
+	defer eventSnapshotMu.Unlock()
 	root, err := snapshotsDir(taskID)
 	if err != nil {
-		return ""
+		return err
 	}
 	entries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
-		return ""
+		return err
 	}
-	// Snapshot ids embed their creation nanotime, so lexicographic order
-	// approximates chronological order within one task.
-	var best string
-	for _, e := range entries {
-		if !e.IsDir() {
+	failures := os.RemoveAll(filepath.Join(root, ".trash"))
+	for i := len(entries) - 1; i >= 0; i-- {
+		entry := entries[i]
+		if !entry.IsDir() || !validContainerID.MatchString(entry.Name()) {
 			continue
 		}
-		mem := MemoryImagesDir(filepath.Join(root, e.Name()))
-		if info, err := os.Stat(mem); err != nil || !info.IsDir() {
+		snap, err := readEventSnapshot(filepath.Join(root, entry.Name()))
+		if err != nil || snap.ExpiresAt == nil || snap.ExpiresAt.After(now) || snap.AuditHash != "" {
 			continue
 		}
-		if best == "" || e.Name() > filepath.Base(best) {
-			best = filepath.Join(root, e.Name())
+		if err := deleteEventSnapshot(taskID, entry.Name()); err != nil && !errors.Is(err, ErrSnapshotInUse) {
+			failures = errors.Join(failures, err)
 		}
 	}
-	if best == "" {
+	return failures
+}
+
+func readEventSnapshot(dir string) (EventSnapshot, error) {
+	var snap EventSnapshot
+	data, err := os.ReadFile(filepath.Join(dir, "snapshot.json"))
+	if err == nil {
+		err = json.Unmarshal(data, &snap)
+	}
+	return snap, err
+}
+
+const memoryHeadFile = ".memory-tracking.json"
+
+type memoryHead struct {
+	Snapshot string `json:"snapshot,omitempty"`
+	Process  string `json:"process,omitempty"`
+}
+
+func trackedMemoryDir(root, identity string) string {
+	raw, err := os.ReadFile(filepath.Join(root, memoryHeadFile))
+	var head memoryHead
+	if err != nil || json.Unmarshal(raw, &head) != nil ||
+		head.Process != identity || !validContainerID.MatchString(head.Snapshot) {
 		return ""
 	}
-	return MemoryImagesDir(best)
+	dir := filepath.Join(root, head.Snapshot)
+	snap, err := readEventSnapshot(dir)
+	if err != nil || snap.Metadata["memory_state"] != string(MemoryFull) || snap.Metadata["memory_process"] != identity {
+		return ""
+	}
+	mem := MemoryImagesDir(dir)
+	if info, err := os.Stat(mem); err != nil || !info.IsDir() {
+		return ""
+	}
+	return mem
+}
+
+func memoryProcessIdentity(st *state.ContainerState) string {
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil || !state.PIDIdentityOK(st) || st.Metadata[state.MetaPIDStart] == "" {
+		return ""
+	}
+	return strings.TrimSpace(string(boot)) + ":" + strconv.Itoa(st.PID) + ":" + st.Metadata[state.MetaPIDStart]
 }
 
 // prevImagesRel computes the RELATIVE --prev-images-dir value for prev

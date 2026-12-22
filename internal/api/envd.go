@@ -23,9 +23,11 @@ import (
 	"bufio"
 	"crypto/sha1"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -38,6 +40,7 @@ import (
 	"time"
 
 	"uml-container/internal/console"
+	"uml-container/internal/lifecycle"
 	"uml-container/internal/metrics"
 	"uml-container/internal/state"
 )
@@ -45,6 +48,8 @@ import (
 const (
 	envdDefaultPort   = 49983
 	envdDefaultWSPort = 49982
+	envdReadTimeout   = 2 * time.Minute
+	envdWriteTimeout  = 10 * time.Second
 
 	connectCompressedFlag = 0x01
 	connectEndStreamFlag  = 0x02
@@ -64,6 +69,29 @@ var metricEnvdRequests = metrics.Counter("pvm_envd_requests_total", "envd-compat
 //     request must carry "Authorization: Bearer <API_SECRET>". Keep the
 //     secret set whenever PVM_ENVD_ADDR leaves loopback.
 func StartEnvdListeners() error {
+	return startEnvdListeners(nil)
+}
+
+func serverTLSConfig() (*tls.Config, error) {
+	certFile, keyFile := os.Getenv("PVM_TLS_CERT_FILE"), os.Getenv("PVM_TLS_KEY_FILE")
+	if certFile == "" && keyFile == "" {
+		return nil, nil
+	}
+	if certFile == "" || keyFile == "" {
+		return nil, errors.New("PVM_TLS_CERT_FILE and PVM_TLS_KEY_FILE must be set together")
+	}
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("load server TLS certificate: %w", err)
+	}
+	return &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}, nil
+}
+
+func startEnvdListeners(autoMgr *lifecycle.Manager) error {
+	tlsConfig, err := serverTLSConfig()
+	if err != nil {
+		return err
+	}
 	rpcPort := envdPortFromEnv("PVM_ENVD_PORT", envdDefaultPort)
 	wsPort := envdPortFromEnv("PVM_ENVD_WS_PORT", envdDefaultWSPort)
 	host := os.Getenv("PVM_ENVD_ADDR")
@@ -82,16 +110,77 @@ func StartEnvdListeners() error {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/process.Process/", envdAuth(envdProcess))
-	mux.HandleFunc("/filesystem.Filesystem/", envdAuth(envdFilesystem))
-	mux.HandleFunc("/files", envdAuth(envdRawFiles))
+	mux.HandleFunc("/process.Process/", envdAuth(envdActivity(autoMgr, envdProcess)))
+	mux.HandleFunc("/filesystem.Filesystem/", envdAuth(envdActivity(autoMgr, envdFilesystem)))
+	mux.HandleFunc("/files", envdAuth(envdActivity(autoMgr, envdRawFiles)))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, `{"status":"ok","service":"envd"}`)
 	})
-	go func() { _ = http.Serve(rpcLn, mux) }()
-	go func() { _ = http.Serve(wsLn, envdAuth(http.HandlerFunc(envdVersionWS))) }()
+	serve := func(ln net.Listener, handler http.Handler) {
+		srv := &http.Server{
+			Handler: handler, ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout: envdReadTimeout, WriteTimeout: 2 * time.Minute, IdleTimeout: time.Minute,
+		}
+		if tlsConfig != nil {
+			srv.TLSConfig = tlsConfig.Clone()
+			_ = srv.ServeTLS(ln, "", "")
+			return
+		}
+		_ = srv.Serve(ln)
+	}
+	go serve(rpcLn, mux)
+	go serve(wsLn, envdAuth(http.HandlerFunc(envdVersionWS)))
 	return nil
+}
+
+func envdActivity(autoMgr *lifecycle.Manager, next http.HandlerFunc) http.HandlerFunc {
+	if autoMgr == nil {
+		return next
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, err := envdTaskID(r)
+		if err != nil || !idRegex.MatchString(id) {
+			envdError(w, http.StatusBadRequest, "a valid sandbox ID is required")
+			return
+		}
+		release := taskLock(id)
+		st, err := state.LoadState(id)
+		if err != nil {
+			release()
+			envdError(w, http.StatusNotFound, "sandbox not found")
+			return
+		}
+		resuming := st.AutoResume && (st.Status == state.StatusSuspended || st.Status == state.StatusResuming)
+		if resuming {
+			deadline := time.Now().Add(defaultSandboxTimeout)
+			if st.E2BAutoPause && !st.Deadline.IsZero() && st.Deadline.Before(deadline) {
+				st.Deadline = deadline
+				if err := state.SaveState(id, st); err != nil {
+					release()
+					envdError(w, http.StatusInternalServerError, "sandbox deadline could not be saved")
+					return
+				}
+			}
+			if lifecycle.IsDeepPaused(id) {
+				err = autoMgr.DeepResume(id)
+			} else {
+				err = autoMgr.Resume(id)
+			}
+			if err == nil {
+				st, err = state.LoadState(id)
+			}
+		}
+		if err != nil || (st.Status != state.StatusRunning && st.Status != state.StatusReady) {
+			release()
+			envdError(w, http.StatusConflict, "sandbox is not running")
+			return
+		}
+		bumpIdleTimer(st, autoMgr)
+		release()
+		r.Header.Set("X-Task-Id", id)
+		next(w, r)
+	}
 }
 
 // envdAuth enforces the shared API_SECRET bearer token when configured.
@@ -105,13 +194,26 @@ func envdAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		auth := r.Header.Get("Authorization")
 		const prefix = "Bearer "
-		if !strings.HasPrefix(auth, prefix) || subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(auth, prefix)), []byte(secret)) != 1 {
-			metricEnvdRequests.Inc("unauthorized")
-			w.Header().Set("WWW-Authenticate", "Bearer")
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		if strings.HasPrefix(auth, prefix) && subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(auth, prefix)), []byte(secret)) == 1 {
+			next(w, r)
 			return
 		}
-		next(w, r)
+		if token := r.Header.Get("X-Access-Token"); token != "" {
+			if id, err := envdTaskID(r); err == nil && idRegex.MatchString(id) {
+				if st, err := state.LoadState(id); err == nil && !taskUnusableForExec(st) {
+					dir, _ := state.ContainerDir(id)
+					stored, err := os.ReadFile(filepath.Join(dir, "envd-token"))
+					if err == nil && subtle.ConstantTimeCompare([]byte(token), stored) == 1 {
+						r.Header.Set("X-Task-Id", id)
+						next(w, r)
+						return
+					}
+				}
+			}
+		}
+		metricEnvdRequests.Inc("unauthorized")
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
 	}
 }
 
@@ -153,6 +255,7 @@ func envdVersionWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	_ = conn.SetWriteDeadline(time.Now().Add(envdWriteTimeout))
 
 	accept := base64.StdEncoding.EncodeToString(sha1Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")))
 	fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept)
@@ -163,10 +266,12 @@ func envdVersionWS(w http.ResponseWriter, r *http.Request) {
 	// Ping/pong/close loop: read frames, answer pings, exit on close/EOF.
 	buf := bufio.NewReader(rw)
 	for {
+		_ = conn.SetReadDeadline(time.Now().Add(envdReadTimeout))
 		opcode, payload, err := readWSFrame(buf)
 		if err != nil {
 			return
 		}
+		_ = conn.SetWriteDeadline(time.Now().Add(envdWriteTimeout))
 		switch opcode {
 		case 0x8: // close
 			writeWSFrame(rw, 0x8, nil)
@@ -285,15 +390,35 @@ func envdTaskID(r *http.Request) (string, error) {
 	if t := r.URL.Query().Get("task"); t != "" {
 		return t, nil
 	}
+	if t := r.Header.Get("E2B-Sandbox-ID"); t != "" {
+		return t, nil
+	}
+	host := r.Host
+	if name, _, err := net.SplitHostPort(host); err == nil {
+		host = name
+	}
+	label, _, _ := strings.Cut(host, ".")
+	if port, id, ok := strings.Cut(label, "-"); ok && idRegex.MatchString(id) {
+		if p, err := strconv.Atoi(port); err == nil && p > 0 && p <= 65535 {
+			return id, nil
+		}
+	}
 	// Default: the single live task.
 	states, err := state.ListAll()
 	if err != nil {
 		return "", err
 	}
+	var eligible string
 	for _, st := range states {
-		if st != nil && (st.Status == state.StatusRunning || st.Status == state.StatusReady) {
-			return st.ID, nil
+		if st != nil && (st.Status == state.StatusRunning || st.Status == state.StatusReady || (st.Status == state.StatusSuspended && st.AutoResume)) {
+			if eligible != "" {
+				return "", fmt.Errorf("envd: multiple live tasks (send X-Task-Id)")
+			}
+			eligible = st.ID
 		}
+	}
+	if eligible != "" {
+		return eligible, nil
 	}
 	return "", fmt.Errorf("envd: no live task (send X-Task-Id)")
 }
@@ -386,6 +511,10 @@ func envdProcess(w http.ResponseWriter, r *http.Request) {
 		envdProcessStart(w, r, task)
 	case "SendStdin":
 		envdProcessStdin(w, r, task)
+	case "SendInput":
+		envdSendInput(w, r, task)
+	case "StreamInput":
+		envdStreamInput(w, r, task)
 	case "Kill":
 		// The console exec model has no persistent pid table; a kill is
 		// satisfied by detaching the session's pending waiters.
@@ -407,7 +536,8 @@ func envdProcessStart(w http.ResponseWriter, r *http.Request, task string) {
 			Envs map[string]string `json:"envs"`
 			Cwd  string            `json:"cwd"`
 		} `json:"process"`
-		Stdin bool `json:"stdin"`
+		Stdin bool             `json:"stdin"`
+		PTY   *json.RawMessage `json:"pty"`
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
 	if err != nil {
@@ -436,39 +566,175 @@ func envdProcessStart(w http.ResponseWriter, r *http.Request, task string) {
 		}
 	}
 
-	flusher, _ := w.(http.Flusher)
-	w.Header().Set("Content-Type", "application/connect+json")
-	w.WriteHeader(http.StatusOK)
-
-	send := func(v any, flags byte) {
-		raw, _ := json.Marshal(v)
-		w.Write(envdEncodeEnvelope(raw, flags))
-		if flusher != nil {
-			flusher.Flush()
+	prepareEnvdStream(w)
+	var writeErr error
+	send := func(v any, flags byte) error {
+		if writeErr == nil {
+			writeErr = sendEnvdFrame(w, v, flags)
 		}
+		return writeErr
+	}
+	if err := send(map[string]any{"event": map[string]any{"start": map[string]int{"pid": 1}}}, 0); err != nil {
+		return
+	}
+	channel := "stdout"
+	if req.PTY != nil {
+		channel = "pty"
 	}
 
 	sess, serr := console.Default().Get(task)
 	switch {
 	case serr == nil:
-		res, eerr := sess.Exec(r.Context(), command, envdExecTimeout())
+		res, eerr := sess.ExecStream(r.Context(), command, envdExecTimeout(), func(data []byte) error {
+			return send(envdOutputEvent(channel, data), 0)
+		})
 		if eerr != nil {
 			send(map[string]interface{}{"event": map[string]interface{}{"end": map[string]interface{}{"error": eerr.Error()}}}, 0)
 			send(map[string]string{}, connectEndStreamFlag)
 			return
 		}
-		if res.Stdout != "" {
-			send(stdoutEvent(res.Stdout), 0)
-		}
 		send(endEvent(res.ExitCode), 0)
 	case os.Getenv("PVM_EXEC_SIM") == "1":
 		out := fmt.Sprintf("simulated (%s): %s", task, command)
-		send(stdoutEvent(out), 0)
+		send(envdOutputEvent(channel, []byte(out)), 0)
 		send(endEvent(0), 0)
 	default:
 		send(map[string]interface{}{"event": map[string]interface{}{"end": map[string]interface{}{"error": "no console session for task (boot a sandbox or set PVM_EXEC_SIM=1)"}}}, 0)
 	}
 	send(map[string]string{}, connectEndStreamFlag)
+}
+
+func prepareEnvdStream(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/connect+json")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+}
+
+func sendEnvdFrame(w http.ResponseWriter, payload any, flags byte) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	return flushEnvd(w, envdEncodeEnvelope(raw, flags))
+}
+
+func flushEnvd(w http.ResponseWriter, data []byte) error {
+	response := http.NewResponseController(w)
+	err := response.SetWriteDeadline(time.Now().Add(envdWriteTimeout))
+	if err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	if len(data) > 0 {
+		if _, err := w.Write(data); err != nil {
+			return err
+		}
+	}
+	if err := response.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	// Keep healthy long-lived streams open between writes.
+	_ = response.SetWriteDeadline(time.Time{})
+	return nil
+}
+
+type envdInput struct {
+	Stdin []byte `json:"stdin"`
+	PTY   []byte `json:"pty"`
+}
+
+type envdProcessSelector struct {
+	PID int    `json:"pid"`
+	Tag string `json:"tag"`
+}
+
+func (input envdInput) writeTo(w io.Writer) error {
+	data := input.Stdin
+	if input.PTY != nil {
+		data = input.PTY
+	}
+	_, err := w.Write(data)
+	return err
+}
+
+func envdSendInput(w http.ResponseWriter, r *http.Request, task string) {
+	var req struct {
+		Process envdProcessSelector `json:"process"`
+		Input   envdInput           `json:"input"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		envdError(w, http.StatusBadRequest, "invalid process input")
+		return
+	}
+	sess, err := console.Default().Get(task)
+	if err != nil || req.Process.PID != 1 || req.Process.Tag != "" || sess.Stdin() == nil {
+		envdError(w, http.StatusNotFound, "console process not found")
+		return
+	}
+	if err := req.Input.writeTo(sess.Stdin()); err != nil {
+		envdError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSONBody(w, map[string]any{})
+}
+
+func envdStreamInput(w http.ResponseWriter, r *http.Request, task string) {
+	sess, err := console.Default().Get(task)
+	if err != nil || sess.Stdin() == nil {
+		envdError(w, http.StatusNotFound, "console process not found")
+		return
+	}
+	stdin := sess.Stdin()
+	response := http.NewResponseController(w)
+	_ = response.EnableFullDuplex()
+	prepareEnvdStream(w)
+	if err := flushEnvd(w, nil); err != nil {
+		return
+	}
+	end := func(code, message string) {
+		_ = sendEnvdFrame(w, map[string]any{"error": map[string]string{"code": code, "message": message}}, connectEndStreamFlag)
+	}
+	started := false
+	for {
+		_ = response.SetReadDeadline(time.Now().Add(envdReadTimeout))
+		flags, payload, err := envdReadEnvelope(r.Body)
+		if errors.Is(err, io.EOF) || (err == nil && flags == connectEndStreamFlag) {
+			if !started {
+				end("invalid_argument", "missing input stream start")
+				return
+			}
+			if sendEnvdFrame(w, map[string]any{}, 0) == nil {
+				_ = sendEnvdFrame(w, map[string]any{}, connectEndStreamFlag)
+			}
+			return
+		}
+		var event struct {
+			Start *struct {
+				Process envdProcessSelector `json:"process"`
+			} `json:"start"`
+			Data *struct {
+				Input envdInput `json:"input"`
+			} `json:"data"`
+			Keepalive *struct{} `json:"keepalive"`
+		}
+		if err != nil || flags != 0 || json.Unmarshal(payload, &event) != nil {
+			end("invalid_argument", "invalid input stream frame")
+			return
+		}
+		switch {
+		case !started && event.Start != nil && event.Start.Process.PID == 1 && event.Start.Process.Tag == "" && event.Data == nil:
+			started = true
+		case started && event.Start == nil && event.Data != nil:
+			if err := event.Data.Input.writeTo(stdin); err != nil {
+				end("unavailable", err.Error())
+				return
+			}
+		case started && event.Start == nil && event.Keepalive != nil:
+		default:
+			end("invalid_argument", "unexpected input stream event")
+			return
+		}
+	}
 }
 
 func envdProcessStdin(w http.ResponseWriter, r *http.Request, task string) {
@@ -508,8 +774,8 @@ func envdExecTimeout() time.Duration {
 	return 30 * time.Second
 }
 
-func stdoutEvent(s string) map[string]interface{} {
-	return map[string]interface{}{"event": map[string]interface{}{"data": map[string]string{"stdout": base64.StdEncoding.EncodeToString([]byte(s))}}}
+func envdOutputEvent(channel string, data []byte) map[string]any {
+	return map[string]any{"event": map[string]any{"data": map[string][]byte{channel: data}}}
 }
 
 func endEvent(code int) map[string]interface{} {
@@ -629,7 +895,7 @@ func listDirEntries(dir string) ([]envdFileEntry, error) {
 			e.Type = "DIRECTORY"
 		} else if fi, err := de.Info(); err == nil {
 			e.Size = fi.Size()
-			e.ModTime = fi.ModTime().UTC().Format(time.RFC3339)
+			e.ModTime = fi.ModTime().UTC().Format(time.RFC3339Nano)
 		}
 		out = append(out, e)
 	}
@@ -657,26 +923,25 @@ func envdWatchDir(w http.ResponseWriter, r *http.Request, ws, rel string) {
 		envdError(w, http.StatusBadRequest, ferr.Error())
 		return
 	}
-	flusher, _ := w.(http.Flusher)
-	w.Header().Set("Content-Type", "application/connect+json")
-	w.WriteHeader(http.StatusOK)
-
-	snapshot := func() map[string]envdFileEntry {
-		out := map[string]envdFileEntry{}
-		if entries, err := listDirEntries(p); err == nil {
-			for _, e := range entries {
-				out[e.Name] = e
-			}
+	snapshot := func() (map[string]envdFileEntry, error) {
+		entries, err := listDirEntries(p)
+		if err != nil {
+			return nil, err
 		}
-		return out
+		out := make(map[string]envdFileEntry, len(entries))
+		for _, e := range entries {
+			out[e.Name] = e
+		}
+		return out, nil
 	}
-	prev := snapshot()
-	send := func(v any) {
-		raw, _ := json.Marshal(v)
-		w.Write(envdEncodeEnvelope(raw, 0))
-		if flusher != nil {
-			flusher.Flush()
-		}
+	prev, err := snapshot()
+	if err != nil {
+		envdError(w, http.StatusNotFound, "watch directory unavailable")
+		return
+	}
+	prepareEnvdStream(w)
+	if err := flushEnvd(w, nil); err != nil {
+		return
 	}
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
@@ -685,15 +950,23 @@ func envdWatchDir(w http.ResponseWriter, r *http.Request, ws, rel string) {
 		case <-r.Context().Done():
 			return
 		case <-ticker.C:
-			cur := snapshot()
+			cur, err := snapshot()
+			if err != nil {
+				_ = sendEnvdFrame(w, map[string]any{"error": map[string]string{"code": "unavailable", "message": "watch directory became unavailable"}}, connectEndStreamFlag)
+				return
+			}
 			for name, e := range cur {
-				if _, ok := prev[name]; !ok {
-					send(map[string]interface{}{"event": map[string]interface{}{"name": name, "type": "CHANGED", "entry": e}})
+				if old, ok := prev[name]; !ok || old != e {
+					if sendEnvdFrame(w, map[string]any{"event": map[string]any{"name": name, "type": "CHANGED", "entry": e}}, 0) != nil {
+						return
+					}
 				}
 			}
 			for name := range prev {
 				if _, ok := cur[name]; !ok {
-					send(map[string]interface{}{"event": map[string]interface{}{"name": name, "type": "REMOVED"}})
+					if sendEnvdFrame(w, map[string]any{"event": map[string]any{"name": name, "type": "REMOVED"}}, 0) != nil {
+						return
+					}
 				}
 			}
 			prev = cur
@@ -725,29 +998,90 @@ func envdRawFiles(w http.ResponseWriter, r *http.Request) {
 		envdError(w, http.StatusBadRequest, ferr.Error())
 		return
 	}
+	response := http.NewResponseController(w)
+	writer := envdFileWriter{ResponseWriter: w, response: response}
 	switch r.Method {
 	case http.MethodGet:
-		http.ServeFile(w, r, p)
+		http.ServeFile(writer, r, p)
 	case http.MethodPost:
+		const maxUpload = 256 << 20
+		if r.ContentLength > maxUpload {
+			envdError(w, http.StatusRequestEntityTooLarge, "file exceeds upload limit")
+			return
+		}
+		// The response can wait for a healthy upload. Arm its write deadline
+		// when headers or response bytes are sent.
+		_ = response.SetWriteDeadline(time.Time{})
+		w = writer
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			envdError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		dst, err := os.Create(p)
+		dst, err := os.CreateTemp(filepath.Dir(p), ".envd-upload-")
 		if err != nil {
 			envdError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		if _, err := io.Copy(dst, io.LimitReader(r.Body, 256<<20)); err != nil {
-			dst.Close()
+		defer os.Remove(dst.Name())
+		if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() {
+			if err := dst.Chmod(info.Mode().Perm()); err != nil {
+				_ = dst.Close()
+				envdError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+		body := http.MaxBytesReader(writer.ResponseWriter, r.Body, maxUpload)
+		if _, err := io.Copy(dst, envdFileReader{Reader: body, response: response}); err != nil {
+			_ = dst.Close()
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				envdError(w, http.StatusRequestEntityTooLarge, "file exceeds upload limit")
+			} else {
+				envdError(w, http.StatusInternalServerError, err.Error())
+			}
+			return
+		}
+		if err := errors.Join(dst.Sync(), dst.Close()); err != nil {
 			envdError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		dst.Close()
+		if err := os.Rename(dst.Name(), p); err != nil {
+			envdError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 	default:
 		envdError(w, http.StatusMethodNotAllowed, "GET/POST only")
 	}
+}
+
+type envdFileReader struct {
+	io.Reader
+	response *http.ResponseController
+}
+
+func (r envdFileReader) Read(p []byte) (int, error) {
+	if err := r.response.SetReadDeadline(time.Now().Add(envdReadTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return 0, err
+	}
+	return r.Reader.Read(p)
+}
+
+type envdFileWriter struct {
+	http.ResponseWriter
+	response *http.ResponseController
+}
+
+func (w envdFileWriter) WriteHeader(status int) {
+	_ = w.response.SetWriteDeadline(time.Now().Add(envdWriteTimeout))
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w envdFileWriter) Write(p []byte) (int, error) {
+	if err := w.response.SetWriteDeadline(time.Now().Add(envdWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return 0, err
+	}
+	return w.ResponseWriter.Write(p)
 }
 
 // --- helpers ---

@@ -297,9 +297,11 @@ selftest() {
         "$BASH" "${BASH_SOURCE[0]}" --out "$tmp/out" --lines 10 > "$tmp/run.log" 2>&1 \
         || { cat "$tmp/run.log"; die "selftest: collection run failed"; }
 
-    tgz=$(find "$tmp/out" -name 'pvm-diag-*.tar.gz' | head -n 1)
+    # -print -quit stops find itself after the first hit; `find | head` can
+    # kill find with SIGPIPE and trip pipefail on large result sets.
+    tgz=$(find "$tmp/out" -name 'pvm-diag-*.tar.gz' -print -quit)
     [ -n "$tgz" ] || die "selftest: no pvm-diag-*.tar.gz produced"
-    tar -tzf "$tgz" | grep -qE '(state|logs)/' || die "selftest: tar has no state/log content"
+    grep -qE '(state|logs)/' <(tar -tzf "$tgz") || die "selftest: tar has no state/log content"
 
     xdir="$tmp/extracted"
     mkdir -p "$xdir"

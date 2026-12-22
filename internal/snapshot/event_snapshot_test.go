@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -175,5 +176,83 @@ func TestEventSnapshot_FilesystemOnly(t *testing.T) {
 	snapDir := filepath.Dir(snap.DiskOverlay)
 	if _, err := os.Stat(MemoryImagesDir(snapDir)); !os.IsNotExist(err) {
 		t.Errorf("filesystem-only snapshot wrote a criu memory dir (err=%v)", err)
+	}
+}
+
+func TestEventSnapshotTTLRespectsMemoryDependencies(t *testing.T) {
+	root := t.TempDir()
+	previous := state.Root()
+	state.SetRoot(root)
+	t.Cleanup(func() { state.SetRoot(previous) })
+	const task = "ttl-task"
+	if err := state.SaveState(task, &state.ContainerState{ID: task, Status: state.StatusReady}); err != nil {
+		t.Fatal(err)
+	}
+	parent, err := CreateEventSnapshotWithOptions(task, "parent", "", nil, SnapshotOptions{FilesystemOnly: true, TTL: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := CreateEventSnapshot(task, "child", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, task, "snapshots")
+	mem := MemoryImagesDir(filepath.Join(dir, child.ID))
+	if err := os.MkdirAll(mem, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..", "..", parent.ID, "criu"), filepath.Join(mem, "parent")); err != nil {
+		t.Fatal(err)
+	}
+	if err := DeleteEventSnapshot(task, parent.ID); !errors.Is(err, ErrSnapshotInUse) {
+		t.Fatalf("delete parent while referenced: %v", err)
+	}
+	now := parent.CreatedAt.Add(2 * time.Second)
+	if err := SweepExpiredEventSnapshots(task, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GetEventSnapshot(task, parent.ID); err != nil {
+		t.Fatalf("TTL removed a referenced parent: %v", err)
+	}
+	if err := DeleteEventSnapshot(task, child.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := SweepExpiredEventSnapshots(task, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GetEventSnapshot(task, parent.ID); err == nil {
+		t.Fatal("TTL did not collect the now-unreferenced parent")
+	}
+}
+
+func TestEventRawDiskSnapshotRetainsCapturedBytes(t *testing.T) {
+	old := state.Root()
+	state.SetRoot(t.TempDir())
+	t.Cleanup(func() { state.SetRoot(old) })
+	const task = "raw-task"
+	if err := state.SaveState(task, &state.ContainerState{ID: task, Status: state.StatusReady}); err != nil {
+		t.Fatal(err)
+	}
+	live := filepath.Join(state.Root(), task, "rootfs.img")
+	if err := os.WriteFile(live, []byte("before"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := CreateEventSnapshotWithOptions(task, "raw", "", nil, SnapshotOptions{FilesystemOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(live, []byte("after!"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(snap.DiskOverlay)
+	if err != nil || string(got) != "before" {
+		t.Fatalf("snapshot data = %q, err = %v", got, err)
+	}
+	if err := Rollback(task, snap.ID); err != nil {
+		t.Fatal(err)
+	}
+	got, err = os.ReadFile(live)
+	if err != nil || string(got) != "before" {
+		t.Fatalf("rollback data = %q, err = %v", got, err)
 	}
 }

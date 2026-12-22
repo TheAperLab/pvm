@@ -103,6 +103,9 @@ make "${MAKE_ARGS[@]}" defconfig
 ./scripts/config --enable CONFIG_DEVTMPFS_MOUNT
 ./scripts/config --enable CONFIG_UNIX
 ./scripts/config --enable CONFIG_EXT4_FS
+./scripts/config --enable CONFIG_NETWORK_FILESYSTEMS
+./scripts/config --enable CONFIG_NFS_FS
+./scripts/config --enable CONFIG_NFS_V4
 ./scripts/config --enable CONFIG_OVERLAY_FS
 
 # Enable virtio-uml

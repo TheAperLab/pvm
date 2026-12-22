@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uml-container/internal/image"
 	"uml-container/internal/lifecycle"
 	"uml-container/internal/policy"
 	"uml-container/internal/pool"
@@ -443,7 +444,7 @@ func TestValidateAPIRootfs_ResolvesSymlinksAndKeepsFormatChecks(t *testing.T) {
 		{"relative_path", "relative/path", "absolute path"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := validateRootfsUnder(tc.in, aliasDir); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if _, err := image.ResolveRootfsUnder(tc.in, aliasDir); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("rootfs %q: want error containing %q, got %v", tc.in, tc.want, err)
 			}
 		})
@@ -451,7 +452,7 @@ func TestValidateAPIRootfs_ResolvesSymlinksAndKeepsFormatChecks(t *testing.T) {
 
 	// A rootfs reached through the symlinked image root resolves to the real
 	// trusted path, which is what the caller must keep using.
-	got, err := validateRootfsUnder(filepath.Join(aliasDir, "alpine.img"), aliasDir)
+	got, err := image.ResolveRootfsUnder(filepath.Join(aliasDir, "alpine.img"), aliasDir)
 	if err != nil {
 		t.Fatalf("valid rootfs through symlinked image dir: %v", err)
 	}
@@ -464,7 +465,7 @@ func TestValidateAPIRootfs_ResolvesSymlinksAndKeepsFormatChecks(t *testing.T) {
 	if err := os.Symlink("alpine.img", filepath.Join(realDir, "current.img")); err != nil {
 		t.Fatalf("symlink image: %v", err)
 	}
-	got, err = validateRootfsUnder(filepath.Join(aliasDir, "current.img"), aliasDir)
+	got, err = image.ResolveRootfsUnder(filepath.Join(aliasDir, "current.img"), aliasDir)
 	if err != nil {
 		t.Fatalf("symlinked final component: %v", err)
 	}
@@ -486,7 +487,7 @@ func TestValidateAPIRootfs_ResolvesSymlinksAndKeepsFormatChecks(t *testing.T) {
 	if err := os.Symlink(elsewhere, filepath.Join(realDir, "swapped")); err != nil {
 		t.Fatalf("symlink swap: %v", err)
 	}
-	if _, err := validateRootfsUnder(filepath.Join(aliasDir, "swapped", "evil.img"), aliasDir); err == nil ||
+	if _, err := image.ResolveRootfsUnder(filepath.Join(aliasDir, "swapped", "evil.img"), aliasDir); err == nil ||
 		!strings.Contains(err.Error(), "rootfs must live under") {
 		t.Fatalf("symlink-swapped rootfs must be rejected post-resolution, got %v", err)
 	}

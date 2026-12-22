@@ -1,21 +1,23 @@
 package image
 
 import (
-	"archive/tar"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
-	"math/rand"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"time"
 	"uml-container/internal/filesystem"
 	"uml-container/internal/state"
-	"uml-container/internal/tarutil"
 
 	"github.com/google/go-containerregistry/pkg/crane"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"golang.org/x/sys/unix"
 )
 
 // defaultRegistryAllowlist is used when PVM_REGISTRY_ALLOWLIST is unset.
@@ -144,153 +146,130 @@ func StorePath(imageRef string) (string, error) {
 // layer constrains caller-supplied rootfs paths to this tree.
 const DefaultDir = "/var/lib/uml-container/images"
 
-// Pull downloads an image (either Docker or tarball) and extracts it into a new ext4 image
+// Pull ensures the reference is available at its stable StorePath.
 func Pull(imageRef string) error {
-	// Normalize an explicit scheme away FIRST (see normalizeImageRef): go-
-	// containerregistry's name.ParseReference would otherwise treat the
-	// "http:" prefix as the registry host ("http://reg/img" -> registry
-	// "http:") and the pull would fail deep inside the library instead of
-	// here with a clean ref. The store name computed below then matches
-	// StorePath's for the same reference.
-	imageRef = normalizeImageRef(imageRef)
-	// Registry allowlist: refuse references outside the configured set before
-	// any network or disk activity.
+	_, err := PullImage(context.Background(), imageRef)
+	return err
+}
+
+// PullImage resolves the image once and returns the immutable base path.
+// Templates pin this path so a subsequent tag update cannot change their disk.
+func PullImage(ctx context.Context, imageRef string) (string, error) {
+	return pullImage(ctx, imageRef, DefaultDir)
+}
+
+// PullImageWithProgress reports bounded phase names as the build progresses.
+func PullImageWithProgress(ctx context.Context, imageRef string, stage func(string)) (string, error) {
+	return pullImageProgress(ctx, imageRef, DefaultDir, stage)
+}
+
+func pullImage(ctx context.Context, imageRef, storeDir string) (string, error) {
+	return pullImageProgress(ctx, imageRef, storeDir, nil)
+}
+
+func pullImageProgress(ctx context.Context, imageRef, storeDir string, stage func(string)) (string, error) {
+	if stage == nil {
+		stage = func(string) {}
+	}
+	stage("pull")
 	if !registryAllowed(imageRef) {
-		return fmt.Errorf("image %q: registry %q is not on the allowlist (PVM_REGISTRY_ALLOWLIST)", imageRef, registryHost(imageRef))
+		return "", fmt.Errorf("image %q: registry %q is not on the allowlist (PVM_REGISTRY_ALLOWLIST)", imageRef, registryHost(imageRef))
 	}
-	imgDir := DefaultDir
-	if err := os.MkdirAll(imgDir, 0755); err != nil {
-		return fmt.Errorf("failed to create image directory %s: %v", imgDir, err)
+	ref := normalizeImageRef(imageRef)
+	if strings.TrimSpace(ref) == "" {
+		return "", fmt.Errorf("image: empty reference")
 	}
-
-	// Collision-free store name: sha256(imageRef). See imageName.
-	safeName := strings.TrimSuffix(imageName(imageRef), ".img")
-	imgPath := filepath.Join(imgDir, safeName+".img")
-
-	if _, err := os.Stat(imgPath); err == nil {
-		fmt.Printf("Image %s already exists\n", imageRef)
-		return nil
+	if err := os.MkdirAll(storeDir, 0o755); err != nil {
+		return "", err
 	}
 
-	// Everything from here on writes into /var/lib and mounts a loop device
-	// (via sudo mount), which requires root. Fail fast with a clear error
-	// instead of a confusing mid-pull permission failure. The allowlist and
-	// already-exists fast-paths above stay usable unprivileged (unit tests
-	// and tests/22 rely on exactly those paths).
-	if os.Geteuid() != 0 {
-		return fmt.Errorf("image pull of %q requires root (current euid %d); rerun as root or via sudo", imageRef, os.Geteuid())
+	alias := filepath.Join(storeDir, imageName(ref))
+	// Older installations published regular files directly at StorePath.
+	if info, err := os.Lstat(alias); err == nil && info.Mode().IsRegular() {
+		stage("cache")
+		return alias, nil
 	}
-
-	// Build on a temporary path and rename into place only after success, so a
-	// crashed/partial extraction can never be mistaken for a complete image on
-	// the next run (the Stat fast-path above would otherwise reuse it).
-	// Pick an unused name WITHOUT creating the file: CreateExt4Image reserves
-	// the path atomically via O_CREATE|O_EXCL, and handing it an already-
-	// existing file would defeat that non-overwrite guarantee (the open would
-	// just fail with EEXIST).
-	tmpImgPath, err := unusedTempPath(imgDir, safeName+"-", ".img.tmp")
+	unlock, err := lockImageBuild(ctx, alias+".lock")
 	if err != nil {
-		return fmt.Errorf("failed to allocate temp image path: %v", err)
+		return "", err
 	}
-	// Whatever happens below, never leave a .tmp behind on failure.
-	cleanup := func() {
-		os.Remove(tmpImgPath)
-	}
+	defer unlock()
 
-	// Create ext4 image (500MB default)
-	if err := filesystem.CreateExt4Image(tmpImgPath, 500); err != nil {
-		cleanup()
-		return err
-	}
-
-	mnt, err := os.MkdirTemp(imgDir, "mnt-"+safeName+"-*")
+	opts := append(cranePullOptions(imageRef), crane.WithContext(ctx),
+		crane.WithPlatform(&v1.Platform{OS: "linux", Architecture: runtime.GOARCH}))
+	img, err := crane.Pull(ref, opts...)
 	if err != nil {
-		cleanup()
-		return fmt.Errorf("failed to create temp mount dir: %v", err)
+		return "", fmt.Errorf("crane pull %q: %w", ref, err)
 	}
-	defer os.RemoveAll(mnt)
+	digest, err := img.Digest()
+	if err != nil {
+		return "", fmt.Errorf("image: resolve manifest digest: %w", err)
+	}
+	if _, err := v1.NewHash(digest.String()); err != nil {
+		return "", err
+	}
+	name := fmt.Sprintf("oci-%s-%s-ext4-v1.img", digest.Algorithm, digest.Hex)
+	artifact := filepath.Join(storeDir, name)
+	buildUnlock, err := lockImageBuild(ctx, artifact+".lock")
+	if err != nil {
+		return "", err
+	}
+	defer buildUnlock()
 
-	mounted := false
-	if err := exec.Command("sudo", "mount", "-o", "loop", tmpImgPath, mnt).Run(); err != nil {
-		cleanup()
-		return fmt.Errorf("failed to mount image: %v", err)
-	}
-	mounted = true
-	// Ensure umount runs before cleanup removes the mountpoint. Ignore umount
-	// errors but always attempt it so we don't leave a busy mount behind.
-	defer func() {
-		if mounted {
-			exec.Command("sudo", "umount", mnt).Run()
+	if info, err := os.Lstat(artifact); errors.Is(err, os.ErrNotExist) {
+		if err := buildRootfsProgress(ctx, storeDir, artifact, stage, func(w io.Writer) error {
+			return crane.Export(img, w)
+		}); err != nil {
+			return "", err
 		}
-	}()
-
-	fmt.Printf("Exporting docker image %s...\n", imageRef)
-
-	// Fail-fast disk pre-check (statfs × safety margin): the build's peak
-	// usage is base image + layer tar + extracted rootfs; running out mid-
-	// pull leaves a half-populated store the rename-fast-path would trust.
-	if err := checkDiskHeadroom(imgDir, 500<<20); err != nil {
-		cleanup()
-		return err
+	} else if err != nil {
+		return "", err
+	} else if !info.Mode().IsRegular() || info.Size() == 0 {
+		return "", fmt.Errorf("image: invalid cached artifact %s", artifact)
+	} else {
+		stage("cache")
 	}
-
-	img, err := crane.Pull(imageRef, cranePullOptions(imageRef)...)
+	stage("publish")
+	if old, err := os.Readlink(alias); err == nil && old == name {
+		return artifact, nil
+	}
+	tmp, err := os.MkdirTemp(storeDir, ".image-ref-")
 	if err != nil {
-		cleanup()
-		return fmt.Errorf("crane pull failed: %v", err)
+		return "", err
 	}
+	defer os.RemoveAll(tmp)
+	link := filepath.Join(tmp, "image")
+	if err := os.Symlink(name, link); err != nil {
+		return "", err
+	}
+	if err := os.Rename(link, alias); err != nil {
+		return "", err
+	}
+	return artifact, nil
+}
 
-	f, err := os.CreateTemp(imgDir, "temp-"+safeName+"-*.tar")
+func lockImageBuild(ctx context.Context, path string) (func(), error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		cleanup()
-		return fmt.Errorf("failed to create temp tar file: %v", err)
+		return nil, err
 	}
-	tarFile := f.Name()
-	defer os.Remove(tarFile)
-
-	if err := crane.Export(img, f); err != nil {
-		f.Close()
-		cleanup()
-		return fmt.Errorf("crane export failed: %v", err)
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err == nil {
+			return func() { _ = f.Close() }, nil
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EINTR) {
+			_ = f.Close()
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			_ = f.Close()
+			return nil, ctx.Err()
+		case <-tick.C:
+		}
 	}
-	f.Close()
-
-	// Pre-check entry types BEFORE extracting anything: tarutil rejects
-	// device nodes/FIFOs/special members when it reaches them mid-stream, but
-	// by then part of the rootfs has already been written into the mounted
-	// image. Walking the tar up front makes the pull fail before any bytes
-	// land, with one clear error naming the offending entry. (Implemented in
-	// Pull rather than tarutil so the scan precedes the extraction call;
-	// tarutil keeps its per-entry defense-in-depth rejection.)
-	if err := checkTarEntryTypes(tarFile); err != nil {
-		cleanup()
-		return fmt.Errorf("refusing to extract image %q: %v", imageRef, err)
-	}
-
-	// Extract the exported layer tarball with the hardened tarutil extractor
-	// instead of `sudo tar -xf`: traversal/symlink/device-node members are
-	// rejected, special permission bits are stripped, and resource limits bound
-	// a malicious archive. No root helper is involved in extraction.
-	tf, err := os.Open(tarFile)
-	if err != nil {
-		cleanup()
-		return fmt.Errorf("failed to open layer tar: %v", err)
-	}
-	if err := tarutil.Extract(tf, mnt, tarutil.DefaultLimits()); err != nil {
-		tf.Close()
-		cleanup()
-		return fmt.Errorf("failed to extract tar: %v", err)
-	}
-	tf.Close()
-
-	// Atomically publish the finished image. os.Rename is atomic on the same
-	// filesystem (imgDir is the parent of tmpImgPath).
-	if err := os.Rename(tmpImgPath, imgPath); err != nil {
-		cleanup()
-		return fmt.Errorf("failed to publish image: %v", err)
-	}
-
-	return nil
 }
 
 func CreateLayer(containerID string) error {
@@ -299,55 +278,6 @@ func CreateLayer(containerID string) error {
 		return err
 	}
 	return filesystem.SetupOverlayfs(dir)
-}
-
-// unusedTempPath returns a path under dir, shaped prefix+random+suffix, that
-// does not currently exist (os.CreateTemp-style naming). Unlike os.CreateTemp
-// it does NOT create the file: callers that need atomic ownership take the
-// path themselves with O_CREATE|O_EXCL (see filesystem.CreateExt4Image). If
-// the name is taken between the check and that open, the open fails cleanly
-// with EEXIST, so the existence check here is only advisory.
-func unusedTempPath(dir, prefix, suffix string) (string, error) {
-	for i := 0; i < 10000; i++ {
-		cand := filepath.Join(dir, fmt.Sprintf("%s%d%s", prefix, rand.Int63(), suffix))
-		if _, err := os.Lstat(cand); err != nil {
-			if os.IsNotExist(err) {
-				return cand, nil
-			}
-			return "", err
-		}
-	}
-	return "", fmt.Errorf("no unused temporary name under %s after 10000 attempts", dir)
-}
-
-// checkTarEntryTypes walks the tarball at path and rejects any member whose
-// type the extractor does not support: device nodes (char/block), FIFOs, and
-// any other special entry. Regular files, directories, symlinks, hardlinks,
-// and PAX global headers (archive metadata, skipped by tarutil.Extract) pass.
-func checkTarEntryTypes(path string) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return fmt.Errorf("open layer tar for entry-type pre-check: %w", err)
-	}
-	defer f.Close()
-	tr := tar.NewReader(f)
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("read layer tar for entry-type pre-check: %w", err)
-		}
-		switch hdr.Typeflag {
-		case tar.TypeReg, tar.TypeDir, tar.TypeSymlink, tar.TypeLink, tar.TypeXGlobalHeader:
-			// Supported by tarutil.Extract; keep scanning.
-		case tar.TypeChar, tar.TypeBlock, tar.TypeFifo:
-			return fmt.Errorf("entry %q is a device node or FIFO (type %d); device/FIFO members are not supported", hdr.Name, hdr.Typeflag)
-		default:
-			return fmt.Errorf("entry %q has unsupported tar type %d", hdr.Name, hdr.Typeflag)
-		}
-	}
 }
 
 // MountLayer historically mounted a host overlay at <dir>/merged and returned,

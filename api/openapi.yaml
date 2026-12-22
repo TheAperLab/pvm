@@ -18,12 +18,10 @@ externalDocs:
   url: https://github.com/NekoSekaiMoe/pvm/blob/main/deploy/README.md
 
 servers:
-  - url: http://localhost:8080
-    description: API server (agentpvm api)
-  - url: http://localhost:3000
-    description: WebUI server (agentpvm webui; same routes)
-  - url: http://localhost:49983
-    description: envd Connect-JSON compatibility (no auth per E2B semantics)
+  - url: https://{host}:8080
+    description: Management API with TLS. Use HTTP only for a local loopback deployment without TLS.
+    variables:
+      host: { default: localhost }
 
 security:
   - bearerAuth: []
@@ -54,7 +52,7 @@ paths:
     get:
       tags: [observability]
       summary: Liveness probe (no auth)
-      security: []
+      security: [{}]
       responses:
         "200":
           description: Service is up
@@ -71,7 +69,7 @@ paths:
     get:
       tags: [observability]
       summary: Build/version info (no auth)
-      security: []
+      security: [{}]
       responses:
         "200":
           description: Version payload
@@ -413,6 +411,7 @@ paths:
                 audit_hash: { type: string }
                 metadata: { type: object, additionalProperties: { type: string } }
                 filesystem_only: { type: boolean }
+                ttl: { type: string, example: "24h", description: "Retention duration for snapshots without an audit hash" }
       responses:
         "200":
           description: Created snapshot
@@ -1087,9 +1086,19 @@ paths:
     get:
       tags: [templates]
       summary: List templates
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0 } }
       responses:
         "200":
           description: Template list
+          headers:
+            X-Total-Count:
+              description: Total number of templates when pagination is requested
+              schema: { type: integer }
+            X-Next-Offset:
+              description: Offset of the next page, when available
+              schema: { type: integer }
           content:
             application/json:
               schema:
@@ -1116,6 +1125,126 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Template" }
         "400": { $ref: "#/components/responses/BadRequest" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/tasks/{id}/mcp:
+    post:
+      summary: Call the optional read-only task MCP gateway
+      parameters: [{ $ref: "#/components/parameters/IdPath" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [jsonrpc, method]
+              properties:
+                jsonrpc: { type: string, const: "2.0" }
+                id:
+                  type: [string, number, "null"]
+                  description: Omit this field for notifications, which receive HTTP 202.
+                method:
+                  type: string
+                  minLength: 1
+                  description: Requests support initialize, ping, tools/list, and tools/call.
+                params:
+                  type: object
+                  description: tools/call takes a tool name and an optional arguments object.
+                  properties:
+                    name: { type: string, enum: [task_status, list_snapshots, task_metrics] }
+                    arguments: { type: object }
+      responses:
+        "200": { description: JSON-RPC result or error }
+        "202": { description: Notification accepted }
+        "403": { description: Origin denied }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/tasks/{id}/live-volumes:
+    get:
+      summary: List guest-attested live mounts using the master API key
+      parameters: [{ $ref: "#/components/parameters/IdPath" }]
+      responses:
+        "200": { $ref: "#/components/responses/OkJson" }
+
+  /api/tasks/{id}/live-volumes/{volume}:
+    parameters:
+      - { $ref: "#/components/parameters/IdPath" }
+      - { name: volume, in: path, required: true, schema: { type: string } }
+    put:
+      summary: Mount a configured NFSv4 export using the master API key
+      parameters:
+        - { name: readOnly, in: query, schema: { type: boolean, default: true } }
+      responses:
+        "200": { $ref: "#/components/responses/OkJson" }
+        "409": { $ref: "#/components/responses/Conflict" }
+    delete:
+      summary: Unmount the live NFSv4 export using the master API key
+      responses:
+        "200": { $ref: "#/components/responses/OkJson" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/storage/s3/{volume}:
+    get:
+      summary: Issue a five-minute HTTPS object read URL using the master API key
+      parameters:
+        - { name: volume, in: path, required: true, schema: { type: string } }
+        - { name: key, in: query, required: true, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/OkJson" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/cluster:
+    get:
+      summary: List cluster nodes and jobs using the master API key
+      responses:
+        "200": { $ref: "#/components/responses/OkJson" }
+
+  /api/cluster/jobs:
+    post:
+      summary: Queue a sandbox on a compatible worker
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [template, cpu, memoryMB]
+              properties:
+                template: { type: string }
+                cpu: { type: integer, minimum: 1, maximum: 64 }
+                memoryMB: { type: integer, minimum: 64, maximum: 65536 }
+      responses:
+        "202": { description: Job queued }
+        "400": { $ref: "#/components/responses/BadRequest" }
+
+  /api/cluster/jobs/{id}/{action}:
+    post:
+      summary: Request a filesystem checkpoint or manage cluster placement
+      parameters:
+        - { $ref: "#/components/parameters/IdPath" }
+        - name: action
+          in: path
+          required: true
+          schema: { type: string, enum: [backup, park, resume, recover, forget] }
+      responses:
+        "202": { description: Action accepted }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/cluster/nodes/{id}:
+    put:
+      summary: Drain a worker or confirm that an offline worker has been fenced
+      parameters: [{ $ref: "#/components/parameters/IdPath" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                drain: { type: boolean }
+                fenced: { type: boolean }
+      responses:
+        "202": { description: Node disposition updated }
         "409": { $ref: "#/components/responses/Conflict" }
 
   /api/templates/{id}:
@@ -1197,8 +1326,10 @@ paths:
                 task: { type: string }
                 snapshot_id: { type: string, description: empty = the task's newest snapshot }
                 alias: { type: string }
+                shared: { type: boolean, default: false, description: The master API key may make a promoted template available to all tenants. }
       responses:
         "201": { $ref: "#/components/responses/OkJson" }
+        "403": { description: Only the master API key can share a snapshot template. }
         "404": { $ref: "#/components/responses/NotFound" }
         "500": { $ref: "#/components/responses/Error" }
 
@@ -1503,7 +1634,15 @@ paths:
               properties:
                 templateID: { type: string }
                 metadata: { type: object, additionalProperties: true }
-                timeout: { type: integer, description: "three-value idle TTL: -1 never, 0/omitted default, N>0 seconds" }
+                timeout: { type: integer, description: "Omitted or zero uses the default. -1 has no deadline. Positive values are seconds." }
+                cpuCount: { type: integer, minimum: 1 }
+                memoryMB: { type: integer, minimum: 1 }
+                rootfsSize: { type: string, example: "2Gi" }
+                restartPolicy: { type: string, enum: [never, on-failure] }
+                restartLimit: { type: integer, minimum: 0, maximum: 20 }
+                postStart: { type: string }
+                preStop: { type: string }
+                autoPause: { type: boolean }
                 mcp: { type: object, additionalProperties: true, nullable: true, description: "Opaque MCP server config, persisted verbatim for a guest-side gateway launcher" }
       responses:
         "200":
@@ -1512,6 +1651,120 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Sandbox" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /v2/sandboxes:
+    get:
+      tags: [e2b]
+      summary: List a page of sandboxes
+      security: [{ apiKeyAuth: [] }, { bearerAuth: [] }]
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
+        - { name: nextToken, in: query, schema: { type: string } }
+        - { name: state, in: query, schema: { type: string, example: "running,paused" } }
+        - { name: metadata, in: query, schema: { type: string, example: "project=demo" } }
+      responses:
+        "200":
+          description: Sandbox page
+          headers:
+            X-Next-Token:
+              description: Cursor for the next page when available
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Sandbox" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+    post:
+      tags: [e2b]
+      summary: Create a sandbox from a template
+      security: [{ apiKeyAuth: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [templateID]
+              properties:
+                templateID: { type: string }
+                timeout: { type: integer, minimum: 1 }
+                metadata: { type: object, additionalProperties: { type: string } }
+                cpuCount: { type: integer, minimum: 1 }
+                memoryMB: { type: integer, minimum: 1 }
+                rootfsSize: { type: string, example: "2Gi" }
+                restartPolicy: { type: string, enum: [never, on-failure] }
+                restartLimit: { type: integer, minimum: 0, maximum: 20 }
+                postStart: { type: string }
+                preStop: { type: string }
+                autoPause: { type: boolean }
+                autoPauseMemory: { type: boolean, const: true }
+                mcp: { type: object, additionalProperties: true }
+      responses:
+        "201":
+          description: Created sandbox and connection details
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Sandbox" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v2/sandboxes/{sandboxID}/connect:
+    post:
+      tags: [e2b]
+      summary: Connect to a sandbox or resume it from pause
+      security: [{ apiKeyAuth: [] }, { bearerAuth: [] }]
+      parameters:
+        - { name: sandboxID, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                timeout: { type: integer, minimum: 1, description: "Minimum remaining lifetime in seconds" }
+                memory: { type: boolean, const: true }
+      responses:
+        "200":
+          description: Sandbox connection details
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Sandbox" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /sandboxes/{sandboxID}/fork:
+    post:
+      tags: [e2b]
+      summary: Start independent sandboxes from a filesystem copy
+      security: [{ apiKeyAuth: [] }, { bearerAuth: [] }]
+      parameters:
+        - { name: sandboxID, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                count: { type: integer, minimum: 1, maximum: 100, default: 1 }
+                timeout: { type: integer, minimum: 1 }
+                mode: { type: string, enum: [fs-only, filesystem], default: fs-only }
+      responses:
+        "201":
+          description: One result per requested fork
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    sandbox: { $ref: "#/components/schemas/Sandbox" }
+                    error:
+                      type: object
+                      properties:
+                        code: { type: integer }
+                        message: { type: string }
+        "404": { $ref: "#/components/responses/NotFound" }
 
   /sandboxes/{sandboxID}:
     get:
@@ -1592,11 +1845,66 @@ paths:
           description: Sandbox cannot be connected to (terminal state or a failed resume)
 
   # ---------------------------------------------------------------- envd compat
+  /process.Process/SendInput:
+    servers: &envdServers
+      - url: https://{host}:49983
+        description: envd with TLS. For local loopback HTTP deployments, use the local listener.
+        variables:
+          host: { default: localhost }
+    post:
+      tags: [envd]
+      summary: Write input to the sandbox console
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
+      parameters:
+        - { name: X-Task-Id, in: header, schema: { type: string }, description: Required when the host does not identify the sandbox. }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [process, input]
+              properties:
+                process: { $ref: "#/components/schemas/EnvdConsoleProcess" }
+                input: { $ref: "#/components/schemas/EnvdConsoleInput" }
+      responses:
+        "200": { $ref: "#/components/responses/OkJson" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /process.Process/StreamInput:
+    servers: *envdServers
+    post:
+      tags: [envd]
+      summary: Stream input to the sandbox console
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
+      parameters:
+        - { name: X-Task-Id, in: header, schema: { type: string }, description: Required when the host does not identify the sandbox. }
+      requestBody:
+        required: true
+        content:
+          application/connect+json:
+            schema:
+              type: string
+              format: binary
+            description: >-
+              Uncompressed Connect envelopes. Send a start frame containing
+              start.process with pid 1 and no tag, then data frames containing
+              data.input with the SendInput input shape or keepalive frames.
+              Finish with EOF or a Connect end-stream envelope.
+      responses:
+        "200":
+          description: An empty result frame and end-stream trailer, or an error in the end-stream trailer.
+          content:
+            application/connect+json:
+              schema: { type: string, format: binary }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
   /process.Process/Start:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — start a process in the sandbox
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -1619,10 +1927,11 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
 
   /process.Process/Get:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — get process info by handle
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -1637,10 +1946,11 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
 
   /process.Process/Wait:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — wait for process exit
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -1662,10 +1972,11 @@ paths:
                   exited: { type: boolean }
 
   /process.Process/Kill:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — kill a process
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -1679,10 +1990,11 @@ paths:
         "200": { $ref: "#/components/responses/OkJson" }
 
   /process.Process/SendStdin:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — write stdin to a process
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -1697,18 +2009,20 @@ paths:
         "200": { $ref: "#/components/responses/OkJson" }
 
   /process.Process/List:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — list processes
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       responses:
         "200": { $ref: "#/components/responses/OkJson" }
 
   /process.Process/Connect:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — attach to an existing process
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -1722,10 +2036,11 @@ paths:
         "200": { $ref: "#/components/responses/OkJson" }
 
   /filesystem.Filesystem/List:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — list a directory
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -1739,10 +2054,11 @@ paths:
         "200": { $ref: "#/components/responses/OkJson" }
 
   /filesystem.Filesystem/Stat:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — stat a path
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -1757,10 +2073,11 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
 
   /filesystem.Filesystem/Read:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — read a file (base64 body)
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -1774,10 +2091,11 @@ paths:
         "200": { $ref: "#/components/responses/OkJson" }
 
   /filesystem.Filesystem/Write:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — write a file (base64 body)
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -1792,10 +2110,11 @@ paths:
         "200": { $ref: "#/components/responses/OkJson" }
 
   /filesystem.Filesystem/Mkdir:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — create a directory
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -1809,10 +2128,11 @@ paths:
         "200": { $ref: "#/components/responses/OkJson" }
 
   /filesystem.Filesystem/Remove:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — remove a path
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -1827,10 +2147,11 @@ paths:
         "200": { $ref: "#/components/responses/OkJson" }
 
   /filesystem.Filesystem/Rename:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — rename a path
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -1845,9 +2166,11 @@ paths:
         "200": { $ref: "#/components/responses/OkJson" }
 
   /filesystem.Filesystem/WatchDir:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — watch a directory (streamed frames)
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -1867,10 +2190,11 @@ paths:
               schema: { type: string, format: binary }
 
   /files:
+    servers: *envdServers
     get:
       tags: [envd]
       summary: envd compat — raw file download (envd redirect style)
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       parameters:
         - { name: path, in: query, required: true, schema: { type: string } }
         - { name: username, in: query, schema: { type: string } }
@@ -1884,7 +2208,7 @@ paths:
     put:
       tags: [envd]
       summary: envd compat — raw file upload
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       parameters:
         - { name: path, in: query, required: true, schema: { type: string } }
         - { name: username, in: query, schema: { type: string } }
@@ -1899,6 +2223,10 @@ paths:
 # ============================================================================ components
 components:
   securitySchemes:
+    envdAccessToken:
+      type: apiKey
+      in: header
+      name: X-Access-Token
     bearerAuth:
       type: http
       scheme: bearer
@@ -1980,6 +2308,17 @@ components:
             additionalProperties: true
 
   schemas:
+    EnvdConsoleProcess:
+      type: object
+      required: [pid]
+      properties:
+        pid: { type: integer, const: 1 }
+        tag: { type: string, const: "" }
+    EnvdConsoleInput:
+      type: object
+      properties:
+        stdin: { type: string, contentEncoding: base64 }
+        pty: { type: string, contentEncoding: base64, description: Takes precedence over stdin when present. }
     Error:
       type: object
       required: [message]
@@ -2025,6 +2364,8 @@ components:
         id: { type: string }
         task_id: { type: string }
         created_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        memory_parent: { type: string }
         size_bytes: { type: integer, format: int64 }
 
     FileInfo:
@@ -2124,6 +2465,9 @@ components:
     BuildProgress:
       type: object
       properties:
+        build_id: { type: string }
+        started_at: { type: string, format: date-time }
+        failed_phase: { type: string }
         phase: { type: string, enum: [queued, pull, extract, mkfs, copy, done, failed] }
         pct: { type: integer, minimum: 0, maximum: 100 }
         log_tail: { type: string }
@@ -2164,8 +2508,16 @@ components:
     Sandbox:
       type: object
       properties:
+        diskSizeMB: { type: integer }
+        restartAttempts: { type: integer }
+        restartAt: { type: string, format: date-time }
         sandboxID: { type: string }
         templateID: { type: string }
         clientID: { type: string }
-        started_at: { type: string, format: date-time }
-        ends_at: { type: string, format: date-time }
+        startedAt: { type: string, format: date-time }
+        endAt: { type: string, format: date-time }
+        state: { type: string }
+        alias: { type: string }
+        metadata: { type: object, additionalProperties: { type: string } }
+        envdVersion: { type: string }
+        envdAccessToken: { type: string, description: "Returned when creating, connecting to, or forking a sandbox" }

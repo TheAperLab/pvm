@@ -24,6 +24,8 @@ import (
 	"unicode"
 
 	"github.com/BurntSushi/toml"
+
+	"uml-container/internal/cgroup"
 )
 
 // SpecVersion is the TaskSpec schema major version. Bumped on breaking changes
@@ -116,13 +118,15 @@ type RuntimeSpec struct {
 	// Memory is the cgroup v2 memory.max, e.g. "512M", "2G".
 	Memory string `toml:"memory" json:"memory"`
 	// CPUModel pins the UML skas/tt mode; empty = kernel default.
-	CPUModel string `toml:"cpu_model" json:"cpu_model"`
+	CPUModel string          `toml:"cpu_model" json:"cpu_model"`
+	IO       cgroup.IOLimits `toml:"io" json:"io,omitempty"`
 }
 
 // WorkspaceSpec describes the filesystem layout.
 type WorkspaceSpec struct {
 	// BaseImage is the read-only backing image shared by many sandboxes.
-	BaseImage string `toml:"base_image" json:"base_image"`
+	BaseImage    string `toml:"base_image" json:"base_image"`
+	RootfsSizeMB int64  `toml:"rootfs_size_mb" json:"rootfs_size_mb,omitempty"`
 	// Overlay is the per-sandbox qcow2 CoW path. If empty, a path under the
 	// container state dir is synthesized at start time.
 	Overlay string `toml:"overlay" json:"overlay"`
@@ -226,7 +230,8 @@ type NetworkSpec struct {
 	LearnTTL string `toml:"learn_ttl" json:"learn_ttl"`
 	// DNSUpstream is the resolver the DNS proxy forwards to, "IP" or
 	// "IP:port". Empty = the host's first /etc/resolv.conf nameserver.
-	DNSUpstream string `toml:"dns_upstream" json:"dns_upstream"`
+	DNSUpstream        string `toml:"dns_upstream" json:"dns_upstream"`
+	RequirePolicyReady bool   `toml:"require_policy_ready" json:"require_policy_ready,omitempty"`
 	// MaxLearnedEntries bounds the per-task learned IP set (default
 	// DefaultMaxLearnedEntries) so a hostile guest cannot exhaust eBPF map
 	// capacity or host memory by flooding distinct allowlisted lookups.
@@ -502,7 +507,11 @@ type LifecycleSpec struct {
 	DeepPause bool `toml:"deep_pause" json:"deep_pause"`
 	// AutoResume re-arms a Suspended task on the next API activity (any
 	// /exec, /tasks/:id/*).
-	AutoResume bool `toml:"auto_resume" json:"auto_resume"`
+	AutoResume      bool   `toml:"auto_resume" json:"auto_resume"`
+	ReclaimMemoryMB int64  `toml:"reclaim_memory_mb" json:"reclaim_memory_mb,omitempty"`
+	ReclaimAfter    string `toml:"reclaim_after" json:"reclaim_after,omitempty"`
+	PostStart       string `toml:"post_start" json:"post_start,omitempty"`
+	PreStop         string `toml:"pre_stop" json:"pre_stop,omitempty"`
 }
 
 // --- loading & validation ---
@@ -603,6 +612,24 @@ func (s *TaskSpec) Validate() error {
 	}
 	if s.Runtime.CPU > 1024 {
 		errs = append(errs, fmt.Errorf("spec: runtime.cpu must be <= 1024"))
+	}
+	if s.Runtime.IO.Active() && (s.Kernel.UseVhostBlk || s.Workspace.BaseImage == "") {
+		errs = append(errs, errors.New("spec: runtime.io requires a local rootfs served by UML ubd"))
+	}
+	if s.Workspace.RootfsSizeMB < 0 || s.Workspace.RootfsSizeMB > 1<<30 ||
+		(s.Workspace.RootfsSizeMB > 0 && (s.Workspace.Ephemeral || s.Workspace.BaseImage == "")) {
+		errs = append(errs, errors.New("spec: rootfs_size_mb requires a writable base image and a size up to 1 PiB"))
+	}
+	if s.Lifecycle.ReclaimMemoryMB < 0 || s.Lifecycle.ReclaimMemoryMB > 1<<30 {
+		errs = append(errs, errors.New("spec: reclaim_memory_mb must be between 0 and 1048576 GiB"))
+	}
+	if s.Lifecycle.ReclaimAfter != "" {
+		if d, err := time.ParseDuration(s.Lifecycle.ReclaimAfter); err != nil || d <= 0 {
+			errs = append(errs, errors.New("spec: reclaim_after must be a positive duration"))
+		}
+	}
+	if len(s.Lifecycle.PostStart) > 8192 || len(s.Lifecycle.PreStop) > 8192 {
+		errs = append(errs, errors.New("spec: lifecycle hook exceeds 8192 bytes"))
 	}
 	if s.Runtime.Memory != "" {
 		memBytes, err := parseMem(s.Runtime.Memory)

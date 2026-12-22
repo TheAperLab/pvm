@@ -24,6 +24,9 @@ PORT=18055
 API="http://127.0.0.1:$PORT/api"
 AUTH="Authorization: Bearer secret"
 export API_SECRET="secret"
+owner_key=$(openssl rand -hex 16)
+other_key=$(openssl rand -hex 16)
+export PVM_API_KEYS="$owner_key:owner:tenant-a,$other_key:other:tenant-b"
 
 fail() { echo "❌ $1"; exit 1; }
 
@@ -52,7 +55,7 @@ cat > "$SNAPDIR/event.json" <<EOF
 {"id":"snap-1710000000000000000","task_id":"ts-1","disk_overlay":"$SNAPDIR/disk.img","memory_state":"n/a"}
 EOF
 cat > "$PVM_STATE_ROOT/ts-1/state.json" <<'EOF'
-{"id":"ts-1","name":"ts-1","status":"running"}
+{"id":"ts-1","name":"ts-1","status":"running","tenant":"tenant-a"}
 EOF
 
 echo "--- 1. promote snapshot → READY template"
@@ -105,5 +108,28 @@ else
     [ "$CODE" = "503" ] || fail "preview without kernel must 503, got $CODE"
     echo "$BODY" | jq -e '.error | contains("kernel")' >/dev/null || fail "503 must name the kernel: $BODY"
 fi
+
+echo "--- 8. snapshot templates enforce tenant access and explicit sharing"
+OWNER_AUTH="Authorization: Bearer $owner_key"
+OTHER_AUTH="Authorization: Bearer $other_key"
+curl -fsS "$API/templates/$TID/inspect" -H "$OWNER_AUTH" >/dev/null || fail "owner cannot inspect its template"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" "$API/templates/golden" -H "$OTHER_AUTH")
+[ "$CODE" = "404" ] || fail "other tenant can read private template, status $CODE"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "${API%/api}/sandboxes" -H "$OTHER_AUTH" \
+    -H "Content-Type: application/json" -d '{"templateID":"golden"}')
+[ "$CODE" = "404" ] || fail "other tenant can launch from private template, status $CODE"
+curl -fsS "$API/templates" -H "$OTHER_AUTH" | jq -e --arg id "$TID" 'all(.[]; .template_id != $id)' >/dev/null || fail "private template listed for other tenant"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$API/templates/from-snapshot" -H "$OTHER_AUTH" \
+    -H "Content-Type: application/json" -d '{"task":"ts-1"}')
+[ "$CODE" = "404" ] || fail "other tenant can promote private task, status $CODE"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$API/templates/from-snapshot" -H "$OWNER_AUTH" \
+    -H "Content-Type: application/json" -d '{"task":"ts-1","shared":true}')
+[ "$CODE" = "403" ] || fail "tenant can publish a shared template, status $CODE"
+OUT=$(curl -fsS -X POST "$API/templates/from-snapshot" -H "$AUTH" -H "Content-Type: application/json" \
+    -d '{"task":"ts-1","alias":"shared-golden","shared":true}')
+SHARED_ID=$(echo "$OUT" | jq -r .template_id)
+curl -fsS "$API/templates/$SHARED_ID/inspect" -H "$OTHER_AUTH" >/dev/null || fail "shared template unavailable to other tenant"
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE "$API/templates/$SHARED_ID" -H "$OTHER_AUTH")
+[ "$CODE" = "404" ] || fail "other tenant can manage shared template, status $CODE"
 
 echo "✅ 55_test_template_extras.sh passed"

@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,10 +10,49 @@ import (
 	"uml-container/internal/state"
 )
 
-// TestPrepareDelete_GuardsParentOfClones covers the clone→parent reference
+func TestReplaceRootfsWaitsForCloneRemoval(t *testing.T) {
+	oldRoot := state.Root()
+	state.SetRoot(t.TempDir())
+	t.Cleanup(func() { state.SetRoot(oldRoot) })
+	parentDir := filepath.Join(state.Root(), "parent")
+	if err := os.Mkdir(parentDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rootfs, staged := filepath.Join(parentDir, "rootfs.img"), filepath.Join(parentDir, "rootfs.next")
+	for path, content := range map[string]string{rootfs: "original", staged: "grown"} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Clone("parent", "child"); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := ReplaceRootfs(ctx, "parent", staged); !errors.Is(err, ErrHasClones) {
+		t.Fatalf("replace with a dependent clone: %v", err)
+	}
+	if err := CheckDelete("child"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReplaceRootfs(ctx, "parent", staged); !errors.Is(err, ErrHasClones) {
+		t.Fatalf("delete preflight cleared the dependency: %v", err)
+	}
+	if err := RemoveContainer(ctx, "child"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReplaceRootfs(ctx, "parent", staged); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(rootfs)
+	if err != nil || string(data) != "grown" {
+		t.Fatalf("replaced rootfs = %q, %v", data, err)
+	}
+}
+
+// TestRemoveContainer_GuardsParentOfClones covers the clone→parent reference
 // lifecycle: cloning records the parent link, deleting the parent is vetoed
 // while the clone lives, and deleting the clone releases the claim.
-func TestPrepareDelete_GuardsParentOfClones(t *testing.T) {
+func TestRemoveContainer_GuardsParentOfClones(t *testing.T) {
 	oldRoot := state.Root()
 	state.SetRoot(t.TempDir())
 	t.Cleanup(func() { state.SetRoot(oldRoot) })
@@ -40,45 +80,45 @@ func TestPrepareDelete_GuardsParentOfClones(t *testing.T) {
 	}
 
 	// Parent deletion must be vetoed while the clone's backing reaches in.
-	err = PrepareDelete("src-a")
+	err = RemoveContainer(context.Background(), "src-a")
 	if !errors.Is(err, ErrHasClones) {
-		t.Fatalf("PrepareDelete(src-a) = %v, want ErrHasClones", err)
+		t.Fatalf("RemoveContainer(src-a) = %v, want ErrHasClones", err)
 	}
 
 	// Clone-of-clone: the middle container is both parent and clone.
 	if err := Clone("dst-a", "dst-b"); err != nil {
 		t.Fatalf("Clone(dst-a, dst-b): %v", err)
 	}
-	if err := PrepareDelete("dst-a"); !errors.Is(err, ErrHasClones) {
-		t.Fatalf("PrepareDelete(dst-a) = %v, want ErrHasClones", err)
+	if err := RemoveContainer(context.Background(), "dst-a"); !errors.Is(err, ErrHasClones) {
+		t.Fatalf("RemoveContainer(dst-a) = %v, want ErrHasClones", err)
 	}
 
 	// Deleting the leaf releases its claim on dst-a...
-	if err := PrepareDelete("dst-b"); err != nil {
-		t.Fatalf("PrepareDelete(dst-b): %v", err)
+	if err := RemoveContainer(context.Background(), "dst-b"); err != nil {
+		t.Fatalf("RemoveContainer(dst-b): %v", err)
 	}
 	if clones, _ = ClonesOf("dst-a"); len(clones) != 0 {
 		t.Fatalf("ClonesOf(dst-a) = %v after leaf delete, want empty", clones)
 	}
 	// ...which now only holds its own claim on src-a; releasing it empties
 	// the parent's refs.
-	if err := PrepareDelete("dst-a"); err != nil {
-		t.Fatalf("PrepareDelete(dst-a) after leaf gone: %v", err)
+	if err := RemoveContainer(context.Background(), "dst-a"); err != nil {
+		t.Fatalf("RemoveContainer(dst-a) after leaf gone: %v", err)
 	}
 	if clones, _ = ClonesOf("src-a"); len(clones) != 0 {
 		t.Fatalf("ClonesOf(src-a) = %v after clone delete, want empty", clones)
 	}
 
 	// With no live clones the parent is deletable again.
-	if err := PrepareDelete("src-a"); err != nil {
-		t.Fatalf("PrepareDelete(src-a) after clones gone: %v", err)
+	if err := RemoveContainer(context.Background(), "src-a"); err != nil {
+		t.Fatalf("RemoveContainer(src-a) after clones gone: %v", err)
 	}
 }
 
-// TestPrepareDelete_NoStorageDependency covers containers cloned WITHOUT any
+// TestRemoveContainer_NoStorageDependency covers containers cloned WITHOUT any
 // disk dependency (no overlay.qcow2 / rootfs.img in the source): those must
 // not leave a marker — nothing branches from them, so deletion stays free.
-func TestPrepareDelete_NoStorageDependency(t *testing.T) {
+func TestRemoveContainer_NoStorageDependency(t *testing.T) {
 	oldRoot := state.Root()
 	state.SetRoot(t.TempDir())
 	t.Cleanup(func() { state.SetRoot(oldRoot) })
@@ -97,7 +137,7 @@ func TestPrepareDelete_NoStorageDependency(t *testing.T) {
 	if clones, err := ClonesOf("src-b"); err != nil || len(clones) != 0 {
 		t.Fatalf("ClonesOf(src-b) = %v, %v; want no markers", clones, err)
 	}
-	if err := PrepareDelete("src-b"); err != nil {
-		t.Fatalf("PrepareDelete(src-b) should be unguarded, got %v", err)
+	if err := RemoveContainer(context.Background(), "src-b"); err != nil {
+		t.Fatalf("RemoveContainer(src-b) should be unguarded, got %v", err)
 	}
 }

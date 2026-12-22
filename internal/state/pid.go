@@ -16,11 +16,22 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"syscall"
 )
 
 // MetaPIDStart is the ContainerState.Metadata key holding the recorded
 // /proc starttime of the process named by ContainerState.PID.
 const MetaPIDStart = "pid_start"
+
+const MetaPIDBoot = "pid_boot"
+
+func BootID() string {
+	data, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
 
 // ProcStartTime returns field 22 of /proc/<pid>/stat (the process start
 // time in clock ticks since boot) as a string token. The comm field is
@@ -62,8 +73,10 @@ func StampPID(st *ContainerState, pid int) {
 	}
 	if start, err := ProcStartTime(pid); err == nil {
 		st.Metadata[MetaPIDStart] = start
+		st.Metadata[MetaPIDBoot] = BootID()
 	} else {
 		delete(st.Metadata, MetaPIDStart)
+		delete(st.Metadata, MetaPIDBoot)
 	}
 }
 
@@ -76,6 +89,9 @@ func PIDIdentityOK(st *ContainerState) bool {
 	if st == nil || st.PID <= 0 {
 		return false
 	}
+	if boot := st.Metadata[MetaPIDBoot]; boot != "" && boot != BootID() {
+		return false
+	}
 	live, err := ProcStartTime(st.PID)
 	if err != nil {
 		return false // gone (or unreadable): not ours to touch
@@ -85,4 +101,38 @@ func PIDIdentityOK(st *ContainerState) bool {
 		return true // legacy state: existence is all we know
 	}
 	return recorded == live
+}
+
+// VolumeBinding records the external storage a task booted with.
+type VolumeBinding struct {
+	ID        string `json:"id"`
+	Driver    string `json:"driver"`
+	HostPath  string `json:"host_path"`
+	GuestPath string `json:"guest_path"`
+	ReadOnly  bool   `json:"read_only"`
+	Device    uint64 `json:"device"`
+	Inode     uint64 `json:"inode"`
+}
+
+func InspectVolume(id, driver, host, guest string, readonly bool) (VolumeBinding, error) {
+	var stat syscall.Stat_t
+	if err := syscall.Stat(host, &stat); err != nil {
+		return VolumeBinding{}, fmt.Errorf("volume %q: %w", id, err)
+	}
+	return VolumeBinding{ID: id, Driver: driver, HostPath: host, GuestPath: guest,
+		ReadOnly: readonly, Device: uint64(stat.Dev), Inode: stat.Ino}, nil
+}
+
+// VerifyVolumeBindings refuses to restore onto a missing or replaced export.
+func VerifyVolumeBindings(bindings []VolumeBinding) error {
+	for _, b := range bindings {
+		current, err := InspectVolume(b.ID, b.Driver, b.HostPath, b.GuestPath, b.ReadOnly)
+		if err != nil {
+			return err
+		}
+		if current != b {
+			return fmt.Errorf("volume %q has changed identity", b.ID)
+		}
+	}
+	return nil
 }

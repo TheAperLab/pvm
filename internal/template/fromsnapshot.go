@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"uml-container/internal/cow"
+	"uml-container/internal/snapshot"
 	"uml-container/internal/state"
 )
 
@@ -80,6 +81,11 @@ func snapshotDisk(snapDir string) (string, error) {
 // template. The snapshot is left untouched (templates are independent
 // copies).
 func CreateFromSnapshot(ctx context.Context, s *Store, taskID, snapshotID, alias string) (*Record, error) {
+	return CreateSnapshotTemplate(ctx, s, taskID, snapshotID, alias, "", false)
+}
+
+// CreateSnapshotTemplate publishes the image and its access metadata together.
+func CreateSnapshotTemplate(ctx context.Context, s *Store, taskID, snapshotID, alias, tenant string, shared bool) (*Record, error) {
 	if taskID == "" {
 		return nil, fmt.Errorf("template: task id required")
 	}
@@ -92,11 +98,6 @@ func CreateFromSnapshot(ctx context.Context, s *Store, taskID, snapshotID, alias
 		return nil, fmt.Errorf("template: task %s: %w", taskID, err)
 	}
 	snapDir := filepath.Join(cdir, "snapshots", snapshotID)
-	disk, err := snapshotDisk(snapDir)
-	if err != nil {
-		return nil, fmt.Errorf("template: snapshot %s/%s: %w", taskID, snapshotID, err)
-	}
-
 	id := GenerateTemplateID()
 	tplDir, err := s.dir(id)
 	if err != nil {
@@ -110,7 +111,13 @@ func CreateFromSnapshot(ctx context.Context, s *Store, taskID, snapshotID, alias
 	// client that walks away must not leave the conversion running.
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	if err := cow.ConvertToRaw(ctx, disk, dest); err != nil {
+	if err := snapshot.WithSnapshotFiles(ctx, func() error {
+		disk, err := snapshotDisk(snapDir)
+		if err != nil {
+			return fmt.Errorf("template: snapshot %s/%s: %w", taskID, snapshotID, err)
+		}
+		return cow.ConvertToRaw(ctx, disk, dest)
+	}); err != nil {
 		_ = os.RemoveAll(tplDir)
 		return nil, fmt.Errorf("template: flatten snapshot disk: %w", err)
 	}
@@ -122,6 +129,8 @@ func CreateFromSnapshot(ctx context.Context, s *Store, taskID, snapshotID, alias
 		Status:     "READY",
 		ImageRef:   fmt.Sprintf("snapshot:%s/%s", taskID, snapshotID),
 		ImagePath:  dest,
+		Tenant:     tenant,
+		Shared:     shared,
 		CreatedAt:  time.Now().UTC(),
 	}
 	if err := fillImageStats(&rec); err != nil {
@@ -134,6 +143,26 @@ func CreateFromSnapshot(ctx context.Context, s *Store, taskID, snapshotID, alias
 	}
 	out := rec
 	return &out, nil
+}
+
+// ResolveSnapshotImage locates the store-owned image produced by promotion.
+func (s *Store) ResolveSnapshotImage(record *Record) (string, error) {
+	dir, err := s.dir(record.TemplateID)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, "image.raw")
+	if record.ImagePath != path || !strings.HasPrefix(record.ImageRef, "snapshot:") {
+		return "", fmt.Errorf("%w: template image is outside the image store", ErrInvalid)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%w: snapshot image must be a regular file", ErrInvalid)
+	}
+	return path, nil
 }
 
 // fillImageStats records the image's size and SHA-256 into the record.
@@ -166,16 +195,23 @@ func Inspect(s *Store, id string) (*Record, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.FillImageStats(rec)
+	return rec, nil
+}
+
+// FillImageStats reads the image in a record the caller has already authorized.
+func (s *Store) FillImageStats(rec *Record) {
 	if rec.ImageSizeBytes == 0 && rec.ImagePath != "" && rec.Status == "READY" {
 		if err := fillImageStats(rec); err == nil {
-			_ = s.Update(id, func(r *Record) error {
-				r.ImageSizeBytes = rec.ImageSizeBytes
-				r.ImageSHA256 = rec.ImageSHA256
+			_ = s.Update(rec.TemplateID, func(r *Record) error {
+				if r.ImagePath == rec.ImagePath {
+					r.ImageSizeBytes = rec.ImageSizeBytes
+					r.ImageSHA256 = rec.ImageSHA256
+				}
 				return nil
 			})
 		}
 	}
-	return rec, nil
 }
 
 // SnapshotIDs lists a task's snapshots (for the promotion API's callers).

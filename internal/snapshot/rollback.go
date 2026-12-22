@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
 	"uml-container/internal/cow"
+	"uml-container/internal/image"
 	"uml-container/internal/state"
 )
 
@@ -41,6 +43,8 @@ func RollbackWithForce(taskID, snapshotID string, force bool) error {
 
 	rollbackMu.Lock()
 	defer rollbackMu.Unlock()
+	eventSnapshotMu.Lock()
+	defer eventSnapshotMu.Unlock()
 
 	dir, err := state.ContainerDir(taskID)
 	if err != nil {
@@ -80,6 +84,7 @@ func RollbackWithForce(taskID, snapshotID string, force bool) error {
 	// unless the caller explicitly forces the rollback.
 	snapStateBytes, snapStateErr := os.ReadFile(filepath.Join(targetSnapDir, "state.json"))
 	snapSpecFP := ""
+	var snapBindings []state.VolumeBinding
 	switch {
 	case snapStateErr != nil:
 		if !force {
@@ -95,6 +100,7 @@ func RollbackWithForce(taskID, snapshotID string, force bool) error {
 			// Legacy snapshots (predating SpecFP) parse fine but record an
 			// empty fingerprint — only this case skips the guard below.
 			snapSpecFP = probe.SpecFP
+			snapBindings = probe.VolumeBindings
 		}
 	}
 	// The CURRENT state must load too: its load error was previously
@@ -109,6 +115,17 @@ func RollbackWithForce(taskID, snapshotID string, force bool) error {
 		}
 		currentState = nil
 	}
+	// Older snapshots lacked fingerprints. Preserve the bindings already
+	// recorded for the task when rolling back to those snapshots.
+	if len(snapBindings) == 0 && currentState != nil {
+		snapBindings = currentState.VolumeBindings
+	}
+	if err := state.VerifyVolumeBindings(snapBindings); err != nil {
+		return fmt.Errorf("snapshot: restore external volumes: %w", err)
+	}
+	if len(snapBindings) > 0 && currentState != nil && !slices.Equal(snapBindings, currentState.VolumeBindings) {
+		return fmt.Errorf("snapshot: external volume bindings differ from the task")
+	}
 	if !force && snapSpecFP != "" && currentState != nil && currentState.SpecFP != "" && snapSpecFP != currentState.SpecFP {
 		return fmt.Errorf("%w: snapshot spec %q != current spec %q (retry with force)", ErrSpecMismatch, snapSpecFP, currentState.SpecFP)
 	}
@@ -116,6 +133,7 @@ func RollbackWithForce(taskID, snapshotID string, force bool) error {
 	// 2. Restore disk overlay if present in snapshot
 	snapOverlay := filepath.Join(targetSnapDir, "overlay.qcow2")
 	currOverlay := filepath.Join(dir, "overlay.qcow2")
+	var rawRestored bool
 	if _, err := os.Stat(snapOverlay); err == nil {
 		tmpOverlay := filepath.Join(dir, ".tmp-rb-overlay.qcow2")
 		_ = os.Remove(tmpOverlay)
@@ -138,6 +156,30 @@ func RollbackWithForce(taskID, snapshotID string, force bool) error {
 			_ = os.Remove(tmpOverlay)
 			return fmt.Errorf("snapshot: failed to replace overlay: %w", err)
 		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		raw := filepath.Join(targetSnapDir, "rootfs.img")
+		if _, err := os.Stat(raw); err == nil {
+			if currentState != nil && (currentState.Status == state.StatusResuming || state.PIDIdentityOK(currentState)) {
+				return fmt.Errorf("%w: stop the task before restoring its raw rootfs", ErrSnapshotInUse)
+			}
+			tmp, err := os.MkdirTemp(dir, ".rollback-")
+			if err != nil {
+				return err
+			}
+			defer os.RemoveAll(tmp)
+			staged := filepath.Join(tmp, "rootfs.img")
+			if err := image.CloneRootfs(context.Background(), raw, staged); err != nil {
+				return err
+			}
+			if err := os.Rename(staged, filepath.Join(dir, "rootfs.img")); err != nil {
+				return err
+			}
+			rawRestored = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	} else {
+		return err
 	}
 
 	// 3. Restore state machine (currentState was loaded pre-mutation by the
@@ -183,12 +225,19 @@ func RollbackWithForce(taskID, snapshotID string, force bool) error {
 	if targetStatus == "" {
 		targetStatus = state.StatusReady
 	}
+	if rawRestored {
+		targetStatus = state.StatusReady
+		delete(targetState.Metadata, "pause_mode")
+		delete(targetState.Metadata, "pause_memory")
+		targetState.DeepResume = nil
+	}
 
 	now := time.Now().UTC()
+	targetState.VolumeBindings = snapBindings
 	targetState.ID = taskID
 	targetState.Name = taskID
 	targetState.Status = targetStatus
-	targetState.PID = 0 // process is stopped/reset after rollback
+	state.StampPID(targetState, 0)
 
 	// Record rollback in the transition log
 	rollbackTrans := state.Transition{

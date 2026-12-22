@@ -40,7 +40,9 @@ mkfs.ext4 -q -F ${IMG_NAME}
 if [ ! -f "alpine.tar.gz" ]; then
     echo "Downloading Alpine Edge minirootfs..."
 # shellcheck disable=SC2086  # ALPINE_ARCH is a uname -m arch word (x86_64/aarch64), never globs/splits
-    EDGE_TAR=$(curl -s https://dl-cdn.alpinelinux.org/alpine/edge/releases/$ALPINE_ARCH/latest-releases.yaml | grep "file: alpine-minirootfs" | head -n 1 | awk '{print $2}')
+    # awk reads the whole stream and prints only the first match; `head -1`
+    # would exit early and SIGPIPE the curl/grep producers under pipefail.
+    EDGE_TAR=$(curl -s https://dl-cdn.alpinelinux.org/alpine/edge/releases/$ALPINE_ARCH/latest-releases.yaml | grep "file: alpine-minirootfs" | awk 'NR == 1 { print $2 }')
     wget -q "https://dl-cdn.alpinelinux.org/alpine/edge/releases/$ALPINE_ARCH/${EDGE_TAR}" -O alpine.tar.gz
 fi
 

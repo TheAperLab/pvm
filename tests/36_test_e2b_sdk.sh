@@ -32,7 +32,8 @@ trap 'if [ -n "${SRV:-}" ]; then kill "$SRV" 2>/dev/null || true; fi; rm -rf "$T
 export PVM_STATE_ROOT="$TMP/state"
 export PVM_AUDIT_ROOT="$TMP/audit"
 export PVM_CGROUP_ROOT="$TMP/cg"
-mkdir -p "$PVM_STATE_ROOT" "$PVM_AUDIT_ROOT" "$PVM_CGROUP_ROOT"
+export PVM_TEMPLATE_ROOT="$TMP/templates"
+mkdir -p "$PVM_STATE_ROOT" "$PVM_AUDIT_ROOT" "$PVM_CGROUP_ROOT" "$PVM_TEMPLATE_ROOT"
 # The server refuses to start without a secret (no default credential).
 export API_SECRET="secret"
 

@@ -11,12 +11,12 @@
 set -euo pipefail
 
 PREFIX="${PREFIX:-/usr/local/bin}"
-ENV_DIR="/etc/pvm"
+ENV_DIR="${PVM_INSTALL_ENV_DIR:-/etc/pvm}"
 ENV_FILE="$ENV_DIR/pvm.env"
 STATE_ROOT="${PVM_STATE_ROOT:-/var/lib/pvm/state}"
 AUDIT_ROOT="${PVM_AUDIT_ROOT:-/var/lib/pvm/audit}"
 CGROUP_ROOT="${PVM_CGROUP_ROOT:-/var/lib/pvm/cgroup}"
-UNIT_DIR="/etc/systemd/system"
+UNIT_DIR="${PVM_INSTALL_UNIT_DIR:-/etc/systemd/system}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 log()  { printf '\033[1;32m[install]\033[0m %s\n' "$*"; }
@@ -30,7 +30,7 @@ err()  { printf '\033[1;31m[error]\033[0m %s\n' "$*" >&2; }
 load_env_file() {
   [[ -f "$ENV_FILE" ]] || return 0
   local key val
-  while IFS='=' read -r key val; do
+  while IFS='=' read -r key val || [[ -n "$key" ]]; do
     key="${key//[[:space:]]/}"
     val="${val%\"}"; val="${val#\"}"; val="${val%\'}"; val="${val#\'}"
     case "$key" in
@@ -77,20 +77,26 @@ preflight() {
     log "disk space ok ($((avail_kb / 1024)) MiB free on /var/lib)"
   fi
 
-  # ports
-  local port
-  for port in 8080 3000; do
-    if command -v ss >/dev/null 2>&1; then
-      if ss -ltn "sport = :$port" 2>/dev/null | grep -q LISTEN; then
-        warn "port $port already in use — stop the listener or change the unit's -port flag"
-        ok=0
+  if [[ "${1:-install}" != upgrade ]]; then
+    # ports
+    local port
+    for port in 8080 3000; do
+      if command -v ss >/dev/null 2>&1; then
+        # Process substitution keeps the producer's exit status out of the
+        # pipefail verdict: with a plain `ss ... | grep -q`, grep exits after
+        # the first match, ss dies on SIGPIPE and a listening port could be
+        # misreported as free (CubeSandbox 8ca7ed6e class of bug).
+        if grep -q LISTEN <(ss -ltn "sport = :$port" 2>/dev/null); then
+          warn "port $port already in use — stop the listener or change the unit's -port flag"
+          ok=0
+        else
+          log "port $port free"
+        fi
       else
-        log "port $port free"
+        warn "ss not available; skipping port $port check"
       fi
-    else
-      warn "ss not available; skipping port $port check"
-    fi
-  done
+    done
+  fi
 
   # services must not run as root
   if id pvm >/dev/null 2>&1; then
@@ -126,6 +132,32 @@ write_env_file() {
 }
 
 # ------------------------------------------------------------------- install
+write_service_unit() {
+  local name=$1 rwp=$2 line tmp
+  local executable="$PREFIX/agentpvm" env_file="$ENV_FILE"
+  executable="${executable//\\/\\\\}"; executable="${executable//\"/\\\"}"; executable="${executable//%/%%}"
+  env_file="${env_file//%/%%}"
+  if [[ "$executable" != /* || "$env_file" != /* || "$executable$env_file" == *$'\n'* ]]; then
+    err "PREFIX and PVM_INSTALL_ENV_DIR must be absolute paths without newlines for systemd"
+    return 1
+  fi
+  tmp="$(mktemp "$UNIT_DIR/.pvm-unit.XXXXXX")" || return
+  if {
+    while IFS= read -r line; do
+      case "$line" in
+        EnvironmentFile=*) printf 'EnvironmentFile=%s\n' "$env_file" ;;
+        'ExecStart=/usr/local/bin/agentpvm '*) printf 'ExecStart=:"%s"%s\n' "$executable" "${line#ExecStart=/usr/local/bin/agentpvm}" ;;
+        ReadWritePaths=*) printf 'ReadWritePaths=%s\n' "$rwp" ;;
+        *) printf '%s\n' "$line" ;;
+      esac
+    done < "$REPO_ROOT/deploy/systemd/$name"
+  } > "$tmp" && chmod 0644 "$tmp" && mv -fT -- "$tmp" "$UNIT_DIR/$name"; then
+    return 0
+  fi
+  rm -f -- "$tmp"
+  return 1
+}
+
 do_install() {
   need_root
   preflight
@@ -154,9 +186,7 @@ do_install() {
 
   if command -v systemctl >/dev/null 2>&1; then
     log "installing systemd units"
-    install -m 0644 "$REPO_ROOT/deploy/systemd/agentpvm-api.service"   "$UNIT_DIR/"
-    install -m 0644 "$REPO_ROOT/deploy/systemd/agentpvm-webui.service" "$UNIT_DIR/"
-    # patch ReadWritePaths in the installed copies when custom roots live outside /var/lib/pvm
+    # Include custom roots outside the default writable directory.
     local rwp="/var/lib/pvm"
     for d in "$STATE_ROOT" "$AUDIT_ROOT" "$CGROUP_ROOT"; do
       case "$d" in
@@ -164,12 +194,8 @@ do_install() {
         *) rwp="$rwp $d" ;;
       esac
     done
-    if [[ "$rwp" != "/var/lib/pvm" ]]; then
-      for d in "$UNIT_DIR/agentpvm-api.service" "$UNIT_DIR/agentpvm-webui.service"; do
-        sed -i "s|^ReadWritePaths=.*|ReadWritePaths=$rwp|" "$d"
-      done
-      log "patched ReadWritePaths in installed units: $rwp"
-    fi
+    write_service_unit agentpvm-api.service "$rwp"
+    write_service_unit agentpvm-webui.service "$rwp"
     systemctl daemon-reload
     systemctl enable agentpvm-api.service agentpvm-webui.service
     log "enabled agentpvm-api.service agentpvm-webui.service (not started — run: systemctl start agentpvm-api agentpvm-webui)"
@@ -179,6 +205,258 @@ do_install() {
 
   log "install complete: $PREFIX/agentpvm, $PREFIX/umlctl, $ENV_FILE"
 }
+
+# Upgrades stage the new binaries before replacing the installed release.
+# The backup includes the two units and the exact environment in use.
+publish_file() {
+  local source=$1 target=$2 mode=$3 tmp status
+  tmp="$(mktemp "$(dirname "$target")/.pvm-upgrade.XXXXXX")" || return
+  if install -m "$mode" "$source" "$tmp" && mv -fT "$tmp" "$target"; then
+    return 0
+  else
+    status=$?
+  fi
+  rm -f -- "$tmp" || true
+  return "$status"
+}
+
+check_unit_paths() {
+  local unit=$1 load_state command config
+  if ! load_state="$(systemctl show --property=LoadState --value "$unit")"; then
+    [[ ! -f "$UNIT_DIR/$unit" ]]
+    return
+  fi
+  [[ "$load_state" != not-found ]] || return 0
+  command="$(systemctl show --property=ExecStart --value "$unit")" || return
+  config="$(systemctl show --property=EnvironmentFiles --value "$unit")" || return
+  if [[ "$command" != *"path=$PREFIX/agentpvm ; "* || $'\n'"$config"$'\n' != *$'\n'"$ENV_FILE (ignore_errors="*")"$'\n'* ]]; then
+    err "$unit does not load $PREFIX/agentpvm and $ENV_FILE"
+    return 1
+  fi
+}
+
+restart_ready() {
+  local unit=$1 url port command pid attempt
+  case "$unit" in
+    agentpvm-api.service) port=8080; url="${PVM_INSTALL_API_HEALTH_URL:-}" ;;
+    agentpvm-webui.service) port=3000; url="${PVM_INSTALL_WEBUI_HEALTH_URL:-}" ;;
+    *) return 1 ;;
+  esac
+  check_unit_paths "$unit" || return
+  command="$(systemctl show --property=ExecStart --value "$unit")" || return
+  if [[ "$command" =~ [[:space:]]--?port[=[:space:]]([0-9]+) ]]; then
+    port="${BASH_REMATCH[1]}"
+  fi
+  url="${url:-http://127.0.0.1:$port/healthz}"
+  systemctl restart "$unit" || return
+  for attempt in {1..20}; do
+    pid="$(systemctl show --property=MainPID --value "$unit")" || return
+    if [[ "$pid" =~ ^[1-9][0-9]*$ && "/proc/$pid/exe" -ef "$PREFIX/agentpvm" ]] &&
+        curl --noproxy '*' --max-time 1 -fsS -o /dev/null "$url" &&
+        [[ "$pid" == "$(systemctl show --property=MainPID --value "$unit")" ]]; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  err "$unit did not become ready at $url"
+  return 1
+}
+
+check_rollback_state() {
+  # Read the top-level status from state.SaveState's JSON. Consume quoted
+  # strings as whole tokens so nested metadata cannot impersonate that field.
+  awk '
+    { json = json $0 "\n" }
+    END {
+      while (match(json, /"([^"\\]|\\.)*"|[][{}:,]|[^[:space:]]/)) {
+        token = substr(json, RSTART, RLENGTH)
+        json = substr(json, RSTART + RLENGTH)
+        if (depth == 1 && (prev == "{" || prev == ",") && token == "\"status\"") {
+          if (!match(json, /^[[:space:]]*:[[:space:]]*"[a-z_]+"/)) exit 2
+          status = substr(json, RSTART, RLENGTH)
+          if (status ~ /"resuming"$/) exit 1
+        }
+        if (token == "{" || token == "[") depth++
+        if (token == "}" || token == "]") depth--
+        prev = token
+      }
+      if (depth != 0 || status == "") exit 2
+    }
+  ' "$1"
+}
+
+publish_release() {
+  local backup=$1 unit
+  publish_file "$backup/agentpvm" "$PREFIX/agentpvm" 0755 || return
+  publish_file "$backup/umlctl" "$PREFIX/umlctl" 0755 || return
+  publish_file "$backup/pvm.env" "$ENV_FILE" 0600 || return
+  for unit in agentpvm-api.service agentpvm-webui.service; do
+    if [[ -f "$backup/$unit" ]]; then
+      publish_file "$backup/$unit" "$UNIT_DIR/$unit" 0644 || return
+    fi
+  done
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || return
+  fi
+}
+
+restore_release() {
+  local backup=$1 unit pid entry state_root state_file failed=0
+  local -a stopped=() state_roots=("$STATE_ROOT")
+  local -A restarted=()
+  # A running compatible server owns any in-flight restore. Close the
+  # writers before checking the persisted state and before swapping binaries.
+  if command -v systemctl >/dev/null 2>&1; then
+    for unit in agentpvm-api.service agentpvm-webui.service; do
+      if ! systemctl is-active --quiet "$unit"; then
+        continue
+      fi
+      pid="$(systemctl show --property=MainPID --value "$unit")" || pid=
+      if [[ "$pid" =~ ^[1-9][0-9]*$ && -r "/proc/$pid/environ" ]]; then
+        state_root=/var/lib/uml-container/containers
+        while IFS= read -r -d '' entry; do
+          case "$entry" in
+            PVM_STATE_ROOT=?*) state_root="${entry#PVM_STATE_ROOT=}" ;;
+          esac
+        done < "/proc/$pid/environ"
+        state_roots+=("$state_root")
+      fi
+      stopped+=("$unit")
+      if systemctl stop "$unit"; then
+        continue
+      else
+        failed=$?
+        break
+      fi
+    done
+  fi
+  if (( failed == 0 )); then
+    for state_root in "${state_roots[@]}"; do
+      for state_file in "$state_root"/*/state.json; do
+        [[ -f "$state_file" ]] || continue
+        if ! check_rollback_state "$state_file"; then
+          err "cannot roll back with an unverified or in-progress restore in $state_file"
+          failed=1
+          break 2
+        fi
+      done
+    done
+  fi
+  if (( failed == 0 )); then
+    publish_release "$backup" || failed=$?
+  fi
+  if (( failed != 0 )); then
+    for unit in "${stopped[@]}"; do
+      systemctl start "$unit" || err "failed to restart $unit after rollback error"
+    done
+    return "$failed"
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    while IFS= read -r unit; do
+      case "$unit" in
+        agentpvm-api.service|agentpvm-webui.service)
+          if [[ -z "${restarted[$unit]+set}" ]]; then
+            restarted[$unit]=1
+            restart_ready "$unit" || failed=1
+          fi
+          ;;
+      esac
+    done < <(cat "$backup/active-units"; printf '%s\n' "${stopped[@]}")
+  fi
+  return "$failed"
+}
+
+do_upgrade() (
+  need_root
+  for path in "$PREFIX/agentpvm" "$PREFIX/umlctl" "$ENV_FILE"; do
+    [[ -f "$path" ]] || { err "missing installed file $path"; exit 1; }
+  done
+  command -v go >/dev/null 2>&1 || { err "upgrade requires a Go toolchain to build the replacement binaries"; exit 1; }
+  if command -v systemctl >/dev/null 2>&1; then
+    for unit in agentpvm-api.service agentpvm-webui.service; do
+      check_unit_paths "$unit"
+    done
+  fi
+  umask 077
+  mkdir -p "$ENV_DIR/upgrades"
+  exec 9>"$ENV_DIR/upgrades/.lock"
+  flock -n 9 || { err "another PVM upgrade or rollback is active"; exit 1; }
+  load_env_file
+  preflight upgrade
+  local backup stage unit
+  backup="$(mktemp -d "$ENV_DIR/upgrades/$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")"
+  stage="$(mktemp -d)"
+  trap 'rm -rf -- "$stage"' EXIT
+  (cd "$REPO_ROOT" && CGO_ENABLED=0 go build -trimpath -o "$stage/" ./cmd/agentpvm ./cmd/umlctl)
+
+  cp -p -- "$PREFIX/agentpvm" "$PREFIX/umlctl" "$ENV_FILE" "$backup/"
+  : > "$backup/active-units"
+  for unit in agentpvm-api.service agentpvm-webui.service; do
+    if [[ -f "$UNIT_DIR/$unit" ]]; then
+      cp -p -- "$UNIT_DIR/$unit" "$backup/"
+    fi
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$unit"; then
+      command -v curl >/dev/null 2>&1 || { err "upgrade requires curl to check active services"; exit 1; }
+      echo "$unit" >> "$backup/active-units"
+    fi
+  done
+
+  # Preserve locally edited values and add defaults for newly available keys.
+  awk -F= '
+    FILENAME == ARGV[1] {
+      key=$1
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+      if (NF > 1 && key ~ /^[A-Z_][A-Z0-9_]*$/) present[key]=1
+      print
+      next
+    }
+    /^[A-Z_][A-Z0-9_]*=/ && !present[$1] && $1 != "API_SECRET" && $2 != "__GENERATE_ME__" { print }
+  ' "$ENV_FILE" "$REPO_ROOT/deploy/pvm.env.example" > "$stage/pvm.env"
+
+  # Preserve the original failure even if the rollback needs operator repair.
+  set -E
+  trap 'code=$?; trap - ERR; if restore_release "$backup"; then err "upgrade failed; previous release restored"; else err "upgrade failed; backup is at $backup"; fi; exit "$code"' ERR
+  publish_file "$stage/agentpvm" "$PREFIX/agentpvm" 0755
+  publish_file "$stage/umlctl" "$PREFIX/umlctl" 0755
+  publish_file "$stage/pvm.env" "$ENV_FILE" 0600
+  if command -v systemctl >/dev/null 2>&1; then
+    while IFS= read -r unit; do
+      restart_ready "$unit"
+    done < "$backup/active-units"
+  fi
+  trap - ERR
+  log "upgrade complete; rollback backup: $backup"
+)
+
+do_rollback() (
+  need_root
+  local backup
+  backup="$(realpath -e -- "${1:?backup directory required}")"
+  case "$backup" in
+    "$ENV_DIR/upgrades/"*) ;;
+    *) err "choose a backup under $ENV_DIR/upgrades"; exit 1 ;;
+  esac
+  exec 9>"$ENV_DIR/upgrades/.lock"
+  flock -n 9 || { err "another PVM upgrade or rollback is active"; exit 1; }
+  local file unit
+  for file in agentpvm umlctl pvm.env active-units; do
+    [[ -f "$backup/$file" ]] || { err "incomplete backup $backup"; exit 1; }
+  done
+  if command -v systemctl >/dev/null 2>&1; then
+    while IFS= read -r unit; do
+      case "$unit" in
+        agentpvm-api.service|agentpvm-webui.service)
+          command -v curl >/dev/null 2>&1 || { err "rollback requires curl to check active services"; exit 1; }
+          check_unit_paths "$unit"
+          ;;
+      esac
+    done < "$backup/active-units"
+  fi
+  load_env_file
+  restore_release "$backup"
+  log "restored release from $backup"
+)
+
 
 # ----------------------------------------------------------------- uninstall
 do_uninstall() {
@@ -222,11 +500,15 @@ Usage:
   PREFIX=/opt/pvm ./deploy/install.sh # custom install prefix
   ./deploy/install.sh --uninstall     # remove binaries and units (keeps /etc/pvm/pvm.env and state data)
   ./deploy/install.sh --docker        # print docker compose instructions
+  ./deploy/install.sh --upgrade       # stage, back up and restart active services
+  ./deploy/install.sh --rollback DIR  # restore a backup from the upgrade directory
   ./deploy/install.sh --help          # show this help
 EOF
 }
 
 case "${1:-}" in
+  --upgrade)   do_upgrade ;;
+  --rollback)  do_rollback "${2:-}" ;;
   --uninstall) do_uninstall ;;
   --docker)    do_docker ;;
   "")          do_install ;;

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -66,10 +67,12 @@ func NewE2BServer() (*echo.Echo, error) {
 	// without waiting for the next lifecycleActivity request. The idle
 	// window restarts at its full duration (persisting the exact deadline
 	// across restarts is not tracked).
-	rearmAllAutopause(autoMgr)
 
 	e.Use(middleware.Logger())
 	e.Use(middleware.Recover())
+	if err := registerHTTPTracing(e); err != nil {
+		return nil, err
+	}
 	// Whole-API request body cap: per-endpoint LimitReaders exist on the
 	// envd plane, but the control-plane handlers bind JSON bodies directly
 	// — an authenticated client must not be able to OOM the process with a
@@ -78,7 +81,8 @@ func NewE2BServer() (*echo.Echo, error) {
 	// legitimate payload (specs, templates, approval params).
 	e.Use(middleware.BodyLimit("4M"))
 	e.Use(middleware.CORSWithConfig(middleware.CORSConfig{
-		AllowOrigins: []string{"http://localhost:3000", "http://127.0.0.1:3000"},
+		AllowOrigins:  []string{"http://localhost:3000", "http://127.0.0.1:3000"},
+		ExposeHeaders: []string{"X-Total-Count", "X-Next-Offset", "X-Next-Token"},
 	}))
 
 	// API Group
@@ -97,10 +101,16 @@ func NewE2BServer() (*echo.Echo, error) {
 	// authenticator (fail-closed). See auth.go.
 	reg := LoadKeyRegistry()
 	api.Use(keyAuthMiddleware(reg))
+	registerMCP(api)
+	registerLiveVolumes(api)
 
 	// E2B SDK-compatible surface (see e2b_compat.go): root-level
 	// /sandboxes routes so official E2B SDKs can drive PVM.
-	registerE2BCompat(e, reg, autoMgr)
+	tmplStore := template.NewStore("")
+	registerE2BCompat(e, reg, autoMgr, tmplStore)
+	if err := registerDiskCluster(api, autoMgr, tmplStore); err != nil {
+		return nil, err
+	}
 
 	// Observability: /healthz, /version, /metrics (+opt-in pprof).
 	registerObservability(e, reg)
@@ -119,16 +129,17 @@ func NewE2BServer() (*echo.Echo, error) {
 
 	// Warm pool persistence + real (state-recorded) factory.
 	initPoolRuntime()
+	rearmAllAutopause(autoMgr)
 
 	// Deadline executor: refresh deadlines, lifecycle TTL, network budget.
-	startWatchdog()
+	startWatchdog(autoMgr)
 
 	// Per-task metrics view (net bytes, limits, deadlines).
 	registerWatchdogAPI(api)
 
 	// envd-compatible data plane (:49982 ws + :49983 Connect-JSON).
 	if os.Getenv("PVM_ENVD_ENABLED") == "1" {
-		if err := StartEnvdListeners(); err != nil {
+		if err := startEnvdListeners(autoMgr); err != nil {
 			return nil, err
 		}
 	}
@@ -182,6 +193,9 @@ func NewE2BServer() (*echo.Echo, error) {
 		if err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 		}
+		if contextString(c, "tenant") != "" && tmplStore.OwnsImagePath(resolvedRootfs) {
+			return echo.ErrNotFound
+		}
 		req.Rootfs = resolvedRootfs
 
 		mgr := container.NewManager(nil)
@@ -213,7 +227,13 @@ func NewE2BServer() (*echo.Echo, error) {
 			Ephemeral: req.Ephemeral,
 		}
 
-		if err := mgr.Start(context.Background(), cfg); err != nil {
+		unlock := taskLock(cfg.ID)
+		booted, err := mgr.Boot(context.Background(), cfg)
+		unlock()
+		if err == nil {
+			err = mgr.WaitExit(cfg.ID, booted)
+		}
+		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
 
@@ -283,10 +303,13 @@ func NewE2BServer() (*echo.Echo, error) {
 
 		// 终止进程：不能仅凭持久化的 PID 直接 kill，PID 可能已被复用。
 		// 校验进程仍在容器 cgroup 内才终止，并传播 kill 错误。
+		release := taskLock(id)
+		defer release()
 		st, err := state.LoadState(id)
 		if err == nil && st.PID > 0 {
 			if proc, err := os.FindProcess(st.PID); err == nil {
-				if belongs, _ := ProcBelongsToContainer(st.PID, id); belongs {
+				if belongs, _ := ProcBelongsToContainer(st.PID, id); belongs && state.PIDIdentityOK(st) {
+					runPreStop(c.Request().Context(), st)
 					if killErr := proc.Kill(); killErr != nil && killErr.Error() != "os: process already finished" {
 						return c.JSON(http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("failed to kill process %d: %v", st.PID, killErr)})
 					}
@@ -300,18 +323,26 @@ func NewE2BServer() (*echo.Echo, error) {
 		}
 		// A clone's overlay backing reaches INTO this container's directory
 		// (absolute backing path recorded in the qcow2 header). Refuse to
-		// delete while live clones branch from it; PrepareDelete also drops
-		// this container's own marker from its parent when it IS a clone.
-		if err := snapshot.PrepareDelete(id); err != nil {
+		// delete while live clones branch from it. RemoveContainer drops the
+		// clone's parent reference after removing its storage.
+		if err := snapshot.CheckDelete(id); err != nil {
 			if errors.Is(err, snapshot.ErrHasClones) {
 				return c.JSON(http.StatusConflict, map[string]string{"error": err.Error()})
 			}
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
-		if err := os.RemoveAll(dir); err != nil {
+		if err := preserveLifecycleTransitions(st, dir); err != nil {
+			return echo.NewHTTPError(http.StatusInternalServerError, "failed to preserve lifecycle events").SetInternal(err)
+		}
+		if err := snapshot.RemoveContainer(c.Request().Context(), id); err != nil {
+			if errors.Is(err, snapshot.ErrHasClones) {
+				return echo.NewHTTPError(http.StatusConflict, err.Error())
+			}
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("failed to remove container dir: %v", err)})
 		}
 
+		taskActivity.Delete(id)
+		queueLifecycleDeletion(id, st)
 		return c.String(http.StatusOK, "Deleted")
 	})
 
@@ -388,7 +419,7 @@ func NewE2BServer() (*echo.Echo, error) {
 		release := taskLock(id)
 		defer release()
 		if err := snapshot.RollbackWithForce(id, req.SnapshotID, req.Force); err != nil {
-			if errors.Is(err, snapshot.ErrSpecMismatch) {
+			if errors.Is(err, snapshot.ErrSpecMismatch) || errors.Is(err, snapshot.ErrSnapshotInUse) {
 				return c.JSON(http.StatusConflict, map[string]string{"error": err.Error()})
 			}
 			if strings.Contains(err.Error(), "not found") {
@@ -453,6 +484,15 @@ func NewE2BServer() (*echo.Echo, error) {
 		}
 		if taskID == "" {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "task id required (?task= or X-Task-Id)"})
+		}
+		// Refuse to execute against a dead task BEFORE applying lifecycle
+		// policy (default-deny discipline, CubeSandbox 28301e32/cbaf1212).
+		// Suspended tasks keep their existing behavior (auto-resume when
+		// configured); only terminal/failed/quarantined tasks are rejected.
+		if st, serr := state.LoadState(taskID); serr == nil && taskUnusableForExec(st) {
+			return c.JSON(http.StatusConflict, map[string]string{
+				"error": fmt.Sprintf("task is %s and cannot execute commands", st.Status),
+			})
 		}
 		// API activity counts for lifecycle policy: bump the idle timer of a
 		// Running task, or auto-resume a Suspended one when its config allows.
@@ -633,6 +673,7 @@ func NewE2BServer() (*echo.Echo, error) {
 			AuditHash      string            `json:"audit_hash"`
 			Metadata       map[string]string `json:"metadata"`
 			FilesystemOnly bool              `json:"filesystem_only"`
+			TTL            string            `json:"ttl"`
 		}
 		if err := c.Bind(&req); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "bad request: " + err.Error()})
@@ -640,8 +681,18 @@ func NewE2BServer() (*echo.Echo, error) {
 		if v := c.QueryParam("filesystem_only"); v == "1" || v == "true" {
 			req.FilesystemOnly = true
 		}
+		var ttl time.Duration
+		if req.TTL != "" {
+			var err error
+			ttl, err = time.ParseDuration(req.TTL)
+			if err != nil || ttl <= 0 || req.AuditHash != "" {
+				return c.JSON(http.StatusBadRequest, map[string]string{"error": "ttl requires a positive duration and a snapshot without an audit reference"})
+			}
+		}
+		release := taskLock(id)
+		defer release()
 		snap, err := snapshot.CreateEventSnapshotWithOptions(id, req.EventID, req.AuditHash, req.Metadata,
-			snapshot.SnapshotOptions{FilesystemOnly: req.FilesystemOnly})
+			snapshot.SnapshotOptions{FilesystemOnly: req.FilesystemOnly, TTL: ttl})
 		if err != nil {
 			if strings.Contains(err.Error(), "not found") {
 				return c.JSON(http.StatusNotFound, map[string]string{"error": err.Error()})
@@ -937,14 +988,14 @@ func NewE2BServer() (*echo.Echo, error) {
 		}
 		keyFp, _ := c.Get("key_fp").(string)
 		t := approval.Ticket{
-			TaskID:          body.TaskID,
-			Target:          body.Target,
-			Tool:            body.Tool,
-			Params:          body.Params,
-			Evidence:        body.Evidence,
-			Why:             body.Why,
-			Rollback:        body.Rollback,
-			CreatedBy:       actor,
+			TaskID:         body.TaskID,
+			Target:         body.Target,
+			Tool:           body.Tool,
+			Params:         body.Params,
+			Evidence:       body.Evidence,
+			Why:            body.Why,
+			Rollback:       body.Rollback,
+			CreatedBy:      actor,
 			CreatedByKeyFp: keyFp,
 		}
 		if body.Deadline != "" {
@@ -1540,7 +1591,6 @@ func NewE2BServer() (*echo.Echo, error) {
 	})
 
 	// --- Templates (E2B-compatible surface: /templates) ---
-	tmplStore := template.NewStore("")
 	// Snapshot promotion / inspection / preview share the SAME store so
 	// alias updates are visible to every route.
 	registerTemplateExtras(api, tmplStore)
@@ -1555,11 +1605,19 @@ func NewE2BServer() (*echo.Echo, error) {
 		if req.ImageRef == "" {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "image_ref required"})
 		}
+		tenant := contextString(c, "tenant")
+		if tenant != "" && (filepath.IsAbs(req.ImageRef) || strings.HasPrefix(req.ImageRef, "./") || strings.HasPrefix(req.ImageRef, "../")) {
+			resolved, err := tmplStore.ResolveTenantImagePath(req.ImageRef)
+			if err != nil {
+				return c.JSON(http.StatusBadRequest, map[string]string{"error": "image_ref must refer to an approved image file"})
+			}
+			req.ImageRef = resolved
+		}
 		// Creation starts a template's lifecycle in PENDING: a record becomes
 		// READY (and may claim an alias — see Store.SetAlias/Create) only after
 		// its image build completes, so a freshly registered template must not
 		// be handed to sandbox launches yet.
-		rec := template.Record{TemplateID: template.GenerateTemplateID(), Alias: req.Alias, ImageRef: req.ImageRef, Status: "PENDING", Kind: "template"}
+		rec := template.Record{TemplateID: template.GenerateTemplateID(), Alias: req.Alias, ImageRef: req.ImageRef, Tenant: tenant, Status: "PENDING", Kind: "template"}
 		if err := tmplStore.Create(rec); err != nil {
 			switch {
 			case errors.Is(err, template.ErrInvalid):
@@ -1588,12 +1646,33 @@ func NewE2BServer() (*echo.Echo, error) {
 		return c.JSON(http.StatusCreated, got)
 	})
 	api.GET("/templates", func(c echo.Context) error {
+		limit, offset, err := templatePage(c.QueryParam("limit"), c.QueryParam("offset"))
+		if err != nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+		}
 		list, err := tmplStore.List()
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
 		if list == nil {
 			list = []template.Record{}
+		}
+		visible := list[:0]
+		tenant := contextString(c, "tenant")
+		for _, rec := range list {
+			if view, err := templateForTenant(tmplStore, &rec, tenant, false); err == nil {
+				visible = append(visible, *view)
+			}
+		}
+		list = visible
+		if limit != 0 {
+			c.Response().Header().Set("X-Total-Count", strconv.Itoa(len(list)))
+			start := min(offset, len(list))
+			end := start + min(limit, len(list)-start)
+			if end < len(list) {
+				c.Response().Header().Set("X-Next-Offset", strconv.Itoa(end))
+			}
+			list = list[start:end]
 		}
 		return c.JSON(http.StatusOK, list)
 	})
@@ -1610,7 +1689,7 @@ func NewE2BServer() (*echo.Echo, error) {
 				return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			}
 		}
-		rec, err := tmplStore.Get(resolved)
+		rec, err := getAuthorizedTemplate(tmplStore, resolved, contextString(c, "tenant"), false)
 		if err != nil {
 			switch {
 			case errors.Is(err, template.ErrInvalid):
@@ -1645,6 +1724,9 @@ func NewE2BServer() (*echo.Echo, error) {
 				return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			}
 		}
+		if _, err := getAuthorizedTemplate(tmplStore, resolved, contextString(c, "tenant"), true); err != nil {
+			return templateReadError(c, err)
+		}
 		if err := tmplStore.SetAlias(resolved, req.Alias); err != nil {
 			switch {
 			case errors.Is(err, template.ErrInvalid):
@@ -1668,10 +1750,10 @@ func NewE2BServer() (*echo.Echo, error) {
 	api.GET("/templates/:id/build", func(c echo.Context) error {
 		resolved, err := tmplStore.ResolveIdentifier(c.Param("id"))
 		if err != nil {
-			if errors.Is(err, template.ErrNotFound) {
-				return c.JSON(http.StatusNotFound, map[string]string{"error": err.Error()})
-			}
-			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return templateReadError(c, err)
+		}
+		if _, err := getAuthorizedTemplate(tmplStore, resolved, contextString(c, "tenant"), false); err != nil {
+			return templateReadError(c, err)
 		}
 		b := template.DefaultBuilder()
 		var st *template.BuildStatus
@@ -1694,14 +1776,11 @@ func NewE2BServer() (*echo.Echo, error) {
 	api.POST("/templates/:id/rebuild", func(c echo.Context) error {
 		resolved, err := tmplStore.ResolveIdentifier(c.Param("id"))
 		if err != nil {
-			if errors.Is(err, template.ErrNotFound) {
-				return c.JSON(http.StatusNotFound, map[string]string{"error": err.Error()})
-			}
-			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return templateReadError(c, err)
 		}
-		rec, err := tmplStore.Get(resolved)
+		rec, err := getAuthorizedTemplate(tmplStore, resolved, contextString(c, "tenant"), true)
 		if err != nil {
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return templateReadError(c, err)
 		}
 		if rec.Status == "READY" {
 			return c.JSON(http.StatusConflict, map[string]string{"error": "template is READY; nothing to rebuild"})
@@ -1729,6 +1808,9 @@ func NewE2BServer() (*echo.Echo, error) {
 			default:
 				return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			}
+		}
+		if _, err := getAuthorizedTemplate(tmplStore, resolved, contextString(c, "tenant"), true); err != nil {
+			return templateReadError(c, err)
 		}
 		if err := tmplStore.Delete(resolved); err != nil {
 			switch {
@@ -1847,8 +1929,14 @@ func NewE2BServer() (*echo.Echo, error) {
 		return c.JSON(http.StatusOK, st)
 	})
 
-	// Serve the embedded Nuxt UI for all other routes
+	// Serve the embedded Nuxt UI while preserving API errors.
 	e.Use(middleware.StaticWithConfig(middleware.StaticConfig{
+		Skipper: func(c echo.Context) bool {
+			path := c.Request().URL.Path
+			return path == "/api" || strings.HasPrefix(path, "/api/") ||
+				path == "/sandboxes" || strings.HasPrefix(path, "/sandboxes/") ||
+				path == "/v2/sandboxes" || strings.HasPrefix(path, "/v2/sandboxes/")
+		},
 		Root:       ".",
 		Filesystem: webui.GetPublicFS(),
 		HTML5:      true,
@@ -1857,14 +1945,47 @@ func NewE2BServer() (*echo.Echo, error) {
 	return e, nil
 }
 
+func templatePage(rawLimit, rawOffset string) (int, int, error) {
+	if rawLimit == "" && rawOffset == "" {
+		return 0, 0, nil
+	}
+	limit, offset := 100, 0
+	var err error
+	if rawLimit != "" {
+		limit, err = strconv.Atoi(rawLimit)
+		if err != nil || limit < 1 || limit > 1000 {
+			return 0, 0, errors.New("limit must be between 1 and 1000")
+		}
+	}
+	if rawOffset != "" {
+		offset, err = strconv.Atoi(rawOffset)
+		if err != nil || offset < 0 {
+			return 0, 0, errors.New("offset must be a nonnegative integer")
+		}
+	}
+	return limit, offset, nil
+}
+
 // StartE2BServer starts a REST API compatible with E2B SDK and serves the WebUI on the given port.
 func StartE2BServer(port int) error {
+	tlsConfig, err := serverTLSConfig()
+	if err != nil {
+		return err
+	}
 	e, err := NewE2BServer()
 	if err != nil {
 		return err
 	}
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	host := os.Getenv("PVM_API_ADDR")
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	fmt.Printf("E2B-compatible API & WebUI Server listening on %s\n", addr)
+	if tlsConfig != nil {
+		e.TLSServer.Addr, e.TLSServer.TLSConfig = addr, tlsConfig
+		return e.TLSServer.ListenAndServeTLS("", "")
+	}
 	return e.Start(addr)
 }
 
@@ -1878,6 +1999,15 @@ func rearmAllAutopause(autoMgr *lifecycle.Manager) {
 		return
 	}
 	for _, st := range sts {
+		if s := loadTaskSpec(st.ID); s != nil {
+			autoMgr.SetDeepPause(st.ID, s.Lifecycle.DeepPause)
+		}
+		if st.Status == state.StatusResuming {
+			if err := autoMgr.ReconcileResume(st.ID); err != nil {
+				log.Printf("lifecycle: reconcile %s: %v", st.ID, err)
+			}
+			continue
+		}
 		if st.Status != state.StatusRunning || st.IdleTimeout == "" {
 			continue
 		}
@@ -1892,12 +2022,23 @@ func rearmAllAutopause(autoMgr *lifecycle.Manager) {
 // configured. It takes state the caller has already loaded (e.g. /transition)
 // so a request pays one synchronous disk read, not two.
 func bumpIdleTimer(st *state.ContainerState, autoMgr *lifecycle.Manager) {
+	if st.Status == state.StatusRunning {
+		taskActivity.Store(st.ID, time.Now())
+	}
 	if st.Status != state.StatusRunning || st.IdleTimeout == "" {
 		return
 	}
 	if d, derr := time.ParseDuration(st.IdleTimeout); derr == nil && d > 0 {
 		autoMgr.Reset(st.ID, d)
 	}
+}
+
+// taskUnusableForExec reports whether running further commands against the
+// task is meaningless or unsafe: a terminal FSM state (destroy/stopped/
+// exited), a failed task, or a quarantined one. Booting/review/completed
+// states keep their historical behavior.
+func taskUnusableForExec(st *state.ContainerState) bool {
+	return st.Status.Terminal() || st.Status == state.StatusFailed || st.Status == state.StatusQuarantined
 }
 
 // lifecycleActivity applies the task's lifecycle policy on API activity:
@@ -2137,46 +2278,7 @@ func redactionPolicyView() map[string]interface{} {
 // an injection primitive (extra kernel parameters, another task's disk, ...).
 // It returns the symlink-RESOLVED trusted path for the caller to use.
 func validateAPIRootfs(rootfs string) (string, error) {
-	return validateRootfsUnder(rootfs, image.DefaultDir)
-}
-
-// validateRootfsUnder is validateAPIRootfs with an injectable root, so the
-// symlink-resolution semantics are testable without the (root-owned)
-// production image dir. Error messages name the given root.
-func validateRootfsUnder(rootfs, root string) (string, error) {
-	if rootfs == "" {
-		return "", errors.New("rootfs is required")
-	}
-	if strings.ContainsAny(rootfs, " \t\n\r,") || strings.Contains(rootfs, ":") {
-		return "", errors.New("rootfs must not contain whitespace, comma, or colon")
-	}
-	if !filepath.IsAbs(rootfs) {
-		return "", errors.New("rootfs must be an absolute path")
-	}
-	clean := filepath.Clean(rootfs)
-	for _, part := range strings.Split(clean, string(filepath.Separator)) {
-		if part == ".." {
-			return "", errors.New("rootfs must not contain '..'")
-		}
-	}
-	// Resolve symlinks on BOTH sides BEFORE the containment check and return
-	// the resolved path. A raw-string prefix check would accept a symlinked
-	// rootfs name that later re-resolves elsewhere (symlink-swap window
-	// between validation and use); handing the caller the resolved trusted
-	// path closes that window — buildLegacyArgs/validateRootfs operate on
-	// exactly what was checked.
-	resolved, err := filepath.EvalSymlinks(clean)
-	if err != nil {
-		return "", fmt.Errorf("rootfs %s does not resolve: %w", clean, err)
-	}
-	resolvedRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return "", fmt.Errorf("image dir %s does not resolve: %w", root, err)
-	}
-	if resolved != resolvedRoot && !strings.HasPrefix(resolved, resolvedRoot+string(filepath.Separator)) {
-		return "", fmt.Errorf("rootfs must live under %s", root)
-	}
-	return resolved, nil
+	return image.ResolveRootfsUnder(rootfs, image.DefaultDir)
 }
 
 // taskTransitionMu gives per-task mutual exclusion for the /transition
@@ -2201,6 +2303,10 @@ type taskLockEntry struct {
 // release function. The outer mutex is held only briefly to look up / create
 // the entry and bump its holder count; the last releaser deletes the entry.
 func taskLock(id string) (release func()) {
+	return takeTaskLock(id, false)
+}
+
+func takeTaskLock(id string, try bool) (release func()) {
 	taskTransitionMu.Lock()
 	entry, ok := taskTransitionLocks[id]
 	if !ok {
@@ -2209,17 +2315,27 @@ func taskLock(id string) (release func()) {
 	}
 	entry.holders++
 	taskTransitionMu.Unlock()
-	entry.mu.Lock()
+	dropRef := func() {
+		taskTransitionMu.Lock()
+		entry.holders--
+		if entry.holders == 0 {
+			delete(taskTransitionLocks, id)
+		}
+		taskTransitionMu.Unlock()
+	}
+	if try {
+		if !entry.mu.TryLock() {
+			dropRef()
+			return nil
+		}
+	} else {
+		entry.mu.Lock()
+	}
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			entry.mu.Unlock()
-			taskTransitionMu.Lock()
-			entry.holders--
-			if entry.holders == 0 {
-				delete(taskTransitionLocks, id)
-			}
-			taskTransitionMu.Unlock()
+			dropRef()
 		})
 	}
 }
