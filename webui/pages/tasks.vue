@@ -148,50 +148,88 @@
       </div>
     </div>
 
-    <!-- Snapshot modal -->
-    <div v-if="snapModalTask" ref="snapModalBackdrop" class="modal-backdrop" tabindex="-1" role="dialog" aria-modal="true" aria-labelledby="snap-modal-title" @keydown.esc="snapModalTask = null">
-      <div class="modal-box">
-        <h3 id="snap-modal-title">{{ t('pages.tasks.snapTitle', { id: snapModalTask.id }) }}</h3>
+    <div v-if="snapshotDialog" ref="snapModalBackdrop" class="modal-backdrop" tabindex="-1"
+      role="dialog" aria-modal="true" aria-labelledby="snap-modal-title" @keydown.esc="snapshotDialog = null">
+      <div class="modal-box snapshot-modal">
+        <h3 id="snap-modal-title">{{ t('pages.tasks.snapTitle', { id: snapshotDialog.taskId }) }}</h3>
 
-        <!-- Take Snapshot -->
-        <div class="input-group" style="margin-top:1rem;margin-bottom:1.5rem;">
-          <input v-model="snapEventId" :placeholder="t('pages.tasks.snapEventPh')" style="flex:0.6;" />
-          <button class="btn btn-primary" @click="takeSnapshot(snapModalTask.id)">{{ t('pages.tasks.btnTakeSnap') }}</button>
-        </div>
+        <form class="snapshot-form" @submit.prevent="takeSnapshot">
+          <label>
+            {{ t('pages.tasks.snapColEvent') }}
+            <input v-model="snapshotDialog.eventId" :placeholder="t('pages.tasks.snapEventPh')" />
+          </label>
+          <label>
+            {{ t('pages.tasks.snapRetention') }}
+            <input v-model="snapshotDialog.ttl" :placeholder="t('pages.tasks.snapRetentionPh')" />
+          </label>
+          <label class="snap-filesystem">
+            <input v-model="snapshotDialog.filesystemOnly" type="checkbox" />
+            {{ t('pages.tasks.snapFilesystemOnly') }}
+          </label>
+          <button type="submit" class="btn btn-primary" :disabled="snapshotDialog.busy || snapshotDialog.loading">
+            {{ t('pages.tasks.btnTakeSnap') }}
+          </button>
+          <button type="button" class="btn btn-secondary" :disabled="snapshotDialog.busy || snapshotDialog.loading"
+            @click="loadSnapshots(snapshotDialog)">
+            {{ t('common.refresh') }}
+          </button>
+        </form>
 
-        <!-- Snapshots List -->
-        <div class="table-container" style="max-height:250px;overflow-y:auto;">
+        <div class="table-container snapshot-results" :aria-busy="snapshotDialog.loading">
           <table>
             <thead>
               <tr>
                 <th>{{ t('pages.tasks.snapColId') }}</th>
                 <th>{{ t('pages.tasks.snapColEvent') }}</th>
+                <th>{{ t('pages.tasks.snapColMemory') }}</th>
                 <th>{{ t('pages.tasks.snapColCreated') }}</th>
+                <th>{{ t('pages.tasks.snapColExpires') }}</th>
                 <th>{{ t('pages.tasks.snapColAction') }}</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="s in taskSnapshots" :key="s.id">
-                <td class="mono" style="font-size:0.8rem;">{{ s.id }}</td>
-                <td>{{ s.event_id }}</td>
-                <td class="timeline-meta">{{ fmt(s.created_at) }}</td>
+              <tr v-for="snap in snapshotDialog.items" :key="snap.id">
+                <td class="mono">{{ snap.id }}</td>
+                <td>{{ snap.event_id }}</td>
                 <td>
-                  <button class="btn btn-primary" style="font-size:0.75rem;padding:0.2rem 0.5rem;background:var(--accent);" @click="rollbackToSnap(snapModalTask.id, s.id)">
-                    {{ t('pages.tasks.btnRollback') }}
-                  </button>
+                  <span>{{ snapshotMemory(snap) }}</span>
+                  <small v-if="snap.memory_parent" class="snap-parent mono">
+                    {{ t('pages.tasks.snapParent', { id: snap.memory_parent }) }}
+                  </small>
+                  <small v-if="snap.metadata?.memory_error" class="snap-parent muted">
+                    {{ snap.metadata.memory_error }}
+                  </small>
+                </td>
+                <td class="timeline-meta">{{ fmt(snap.created_at) }}</td>
+                <td class="timeline-meta">{{ snap.expires_at ? fmt(snap.expires_at) : t('pages.tasks.snapNoExpiry') }}</td>
+                <td>
+                  <div class="snap-actions">
+                    <button type="button" class="btn btn-primary" :disabled="snapshotDialog.busy || snapshotDialog.loading"
+                      @click="rollbackToSnap(snap.id)">
+                      {{ t('pages.tasks.btnRollback') }}
+                    </button>
+                    <button type="button" class="btn btn-danger" :disabled="snapshotDialog.busy || snapshotDialog.loading"
+                      @click="deleteSnapshot(snap.id)">
+                      {{ t('common.delete') }}
+                    </button>
+                  </div>
                 </td>
               </tr>
-              <tr v-if="taskSnapshots.length === 0">
-                <td colspan="4" class="muted" style="text-align:center;padding:1rem;">{{ t('pages.tasks.snapEmpty') }}</td>
+              <tr v-if="snapshotDialog.loading && !snapshotDialog.items.length">
+                <td colspan="6" class="muted">{{ t('pages.tasks.snapLoading') }}</td>
+              </tr>
+              <tr v-else-if="!snapshotDialog.items.length && !snapshotDialog.error">
+                <td colspan="6" class="muted">{{ t('pages.tasks.snapEmpty') }}</td>
               </tr>
             </tbody>
           </table>
         </div>
 
-        <div v-if="snapError" class="callout err" style="margin-top:1rem;">{{ snapError }}</div>
+        <div v-if="snapshotDialog.error" class="callout err" role="alert">{{ snapshotDialog.error }}</div>
+        <div v-if="snapshotDialog.notice" class="callout ok" role="status">{{ snapshotDialog.notice }}</div>
 
-        <div style="display:flex;justify-content:flex-end;margin-top:1.5rem;">
-          <button class="btn btn-danger" @click="snapModalTask = null">{{ t('common.close') }}</button>
+        <div class="snapshot-footer">
+          <button type="button" class="btn btn-secondary" @click="snapshotDialog = null">{{ t('common.close') }}</button>
         </div>
       </div>
     </div>
@@ -324,59 +362,106 @@ const cloneTaskPrompt = async (id) => {
   }
 }
 
-// Snapshots & Rollback
-const snapModalTask = ref(null)
-const taskSnapshots = ref([])
-const snapEventId = ref('')
-const snapError = ref('')
-
+const snapshotDialog = ref(null)
 const snapModalBackdrop = ref(null)
 
+const snapshotPath = (taskId) => `/api/tasks/${encodeURIComponent(taskId)}/snapshots`
+
 const openSnapshotModal = async (task) => {
-  snapModalTask.value = task
-  snapError.value = ''
-  snapEventId.value = `step_${Date.now().toString().slice(-4)}`
+  snapshotDialog.value = {
+    taskId: task.id,
+    items: [],
+    eventId: `step_${Date.now().toString().slice(-4)}`,
+    ttl: '',
+    filesystemOnly: false,
+    error: '',
+    notice: '',
+    loading: false,
+    busy: false
+  }
+  const dialog = snapshotDialog.value
   await nextTick()
-  if (snapModalBackdrop.value) {
-    snapModalBackdrop.value.focus()
+  if (snapshotDialog.value === dialog) {
+    snapModalBackdrop.value?.focus()
+    await loadSnapshots(dialog)
   }
-  await loadSnapshots(task.id)
 }
 
-const loadSnapshots = async (id) => {
+const loadSnapshots = async (dialog) => {
+  dialog.loading = true
+  dialog.error = ''
   try {
-    taskSnapshots.value = await apiFetch(`/api/tasks/${encodeURIComponent(id)}/snapshots`) || []
+    const items = await apiFetch(snapshotPath(dialog.taskId))
+    dialog.items = (items || []).slice().reverse()
   } catch (e) {
-    snapError.value = e.message
+    dialog.error = e.message
+  } finally {
+    dialog.loading = false
   }
 }
 
-const takeSnapshot = async (id) => {
-  snapError.value = ''
+const snapshotMemory = (snap) => {
+  if (snap.metadata?.snapshot_scope === 'filesystem') return t('pages.tasks.snapFilesystemOnly')
+  switch (snap.metadata?.memory_state) {
+    case 'full': return t('pages.tasks.snapMemoryCaptured')
+    case 'degraded': return t('pages.tasks.snapMemoryDegraded')
+    case 'n/a': return t('pages.tasks.snapMemorySkipped')
+    default: return '—'
+  }
+}
+
+const updateSnapshot = async (dialog, action) => {
+  if (dialog.busy || dialog.loading) return
+  dialog.busy = true
+  dialog.error = ''
+  dialog.notice = ''
   try {
-    await apiFetch(`/api/tasks/${encodeURIComponent(id)}/snapshots`, {
+    await action()
+  } catch (e) {
+    dialog.error = e.message
+  } finally {
+    dialog.busy = false
+  }
+}
+
+const takeSnapshot = () => {
+  const dialog = snapshotDialog.value
+  return updateSnapshot(dialog, async () => {
+    const snap = await apiFetch(snapshotPath(dialog.taskId), {
       method: 'POST',
-      body: { event_id: snapEventId.value || 'manual' }
+      body: {
+        event_id: dialog.eventId.trim() || 'manual',
+        filesystem_only: dialog.filesystemOnly,
+        ttl: dialog.ttl.trim()
+      }
     })
-    await loadSnapshots(id)
-  } catch (e) {
-    snapError.value = e.message
-  }
+    dialog.notice = t('pages.tasks.snapCreated', { id: snap.id })
+    await loadSnapshots(dialog)
+  })
 }
 
-const rollbackToSnap = async (id, snapId) => {
+const rollbackToSnap = (snapId) => {
+  const dialog = snapshotDialog.value
+  const id = dialog.taskId
   if (!confirm(t('pages.tasks.confirmRollback', { id, snapId }))) return
-  snapError.value = ''
-  try {
+  return updateSnapshot(dialog, async () => {
     await apiFetch(`/api/tasks/${encodeURIComponent(id)}/rollback`, {
       method: 'POST',
       body: { snapshot_id: snapId }
     })
+    dialog.notice = t('pages.tasks.rollbackOk', { snapId })
     refresh()
-    alert(t('pages.tasks.rollbackOk', { snapId }))
-  } catch (e) {
-    snapError.value = e.message
-  }
+  })
+}
+
+const deleteSnapshot = (id) => {
+  const dialog = snapshotDialog.value
+  if (!confirm(t('pages.tasks.confirmSnapDelete', { id }))) return
+  return updateSnapshot(dialog, async () => {
+    await apiFetch(`${snapshotPath(dialog.taskId)}/${encodeURIComponent(id)}`, { method: 'DELETE' })
+    dialog.notice = t('pages.tasks.snapDeleted', { id })
+    await loadSnapshots(dialog)
+  })
 }
 
 // FSM inspection
@@ -415,3 +500,49 @@ const seccompTip = (task) => {
   return t('pages.tasks.seccompTipOff')
 }
 </script>
+
+
+<style scoped>
+.snapshot-modal {
+  max-width: 62rem;
+}
+
+.snapshot-form,
+.snap-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.6rem;
+}
+
+.snapshot-form label {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.snapshot-form .snap-filesystem {
+  display: flex;
+  align-items: center;
+  align-self: center;
+}
+
+.snap-filesystem input {
+  flex: none;
+}
+
+.snapshot-results {
+  max-height: 45vh;
+  margin-block: 1rem;
+}
+
+.snap-parent {
+  display: block;
+  margin-top: 0.3rem;
+}
+
+.snapshot-footer {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 1rem;
+}
+</style>

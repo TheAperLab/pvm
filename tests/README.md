@@ -63,10 +63,21 @@ This directory contains shell-based integration and end-to-end (E2E) suites vali
 | `59_test_gate_real_enforcement.sh` | No | Gate real assertions (companion to 46): FAIL leaves gate:fail audit + incident, no gate:pass before PASS, chain verifies |
 | `60_test_policy_real_enforcement.sh` | No (no PVM_EXEC_SIM) | Policy real assertions (companion to 14/45): deny 403 + no exec:ok, approve 202 pre-ticket, Allow-once after ticket |
 | `61_test_egress_real_enforcement.sh` | No (needs python3) | Egress real assertions (companion to 02/34/35): non-allowlisted rejected + unlearned, whitelist fail-closed without pinned map, per-task isolation |
+| `62_test_native_vhost_snapshot.sh` | Yes | Boot a writable vhost guest, verify its snapshot bytes independently, boot the rolled-back overlay, and observe snapshot TTL expiry |
+| `63_test_native_cluster_webui.sh` | Yes | Run both service commands, register one worker, and drive queueing, drain, offline park and restore through the WebUI service's HTTP routes |
+| `64_test_native_deadline_freezer.sh` | Yes | Boot a sandbox, expire it, confirm the host freezer stopped its output, then resume the same runtime |
 
 ---
 
 ## Running the Suites
+
+Suites 62–64 use real UML guests. The native CI loop runs them after the kernel
+and Alpine filesystem fixtures are available. On a Linux test host, run them as
+root with a writable cgroup v2 mount, `cgroup.freeze`, and `cgroup.kill`. The
+defaults are `bin/linux` and `alpine.tar.gz` in the repository root. Set
+`PVM_TEST_UML_KERNEL` and `PVM_TEST_ALPINE_TAR` to use other native fixtures, and
+`AGENTPVM_BIN` to reuse a binary with the generated WebUI embedded. The suites
+report an explicit skip when the host prerequisites are missing.
 
 ```bash
 # Run all unprivileged CI-safe suites (fails fast on first error)

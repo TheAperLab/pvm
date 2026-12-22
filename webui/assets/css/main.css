@@ -104,6 +104,10 @@ body {
 .btn-primary { background: var(--primary); }
 .btn-primary:hover { background: var(--primary-hover); }
 
+.btn-secondary { background: var(--glass-bg); border: 1px solid var(--glass-border); }
+.btn-secondary:hover:not(:disabled) { background: rgba(255, 255, 255, 0.1); }
+.btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
 .btn-danger { background: var(--danger); }
 .btn-danger:hover { background: var(--danger-hover); }
 

@@ -141,6 +141,8 @@ deploy/
 
 跨节点恢复会返回新 worker 和新 sandbox ID。客户端在新 worker 的地址上重新连接。内存和外部卷随同节点恢复使用原运行时。共享磁盘按摘要保存，worker 首次读取后保留校验过的本地副本。
 
+WebUI 的「集群」页提供节点心跳和调度状态、作业与恢复点查询、作业提交以及备份、停放和恢复入口，需要主 API 密钥。「任务」页的快照对话框可选择仅捕获文件系统、设置保留时长，并查看内存捕获结果和父快照。
+
 `deploy/helm/picovm` 包含 API Deployment 和可选的 UML worker StatefulSet。安装时提供镜像、API Secret、控制面数据 PVC 和 `tls.existingSecret` 指定的 TLS Secret。启用 worker 时另外提供 RWX 共享 PVC、本机内核路径和 cgroup v2。证书须覆盖客户端使用的控制面 Service 和各 worker Pod DNS 名称，客户端须信任签发 CA。管理 API 和 envd RPC 使用 HTTPS，envd 版本端口使用 WSS。裸机可用 `PVM_TLS_CERT_FILE` 和 `PVM_TLS_KEY_FILE` 配置同样的传输保护。Go SDK 连接启用了 TLS 的本机 envd 时，可调用 `NewEnvdClient(host, task).WithHTTPS()`。
 
 Helm worker 使用 Pod UID 作为逻辑名称，每次 worker 进程重启都会获得新的节点注册。`/api/cluster` 的节点记录通过 `worker` 给出逻辑名称，通过 `address` 给出 DNS 地址。处理故障任务时，用旧任务记录中的节点 ID 执行隔离和恢复。用 `workers.partition` 控制发布到哪些 ordinal。升级 worker 前通过 API 排空，停驻需要保留的任务后再降低 partition。

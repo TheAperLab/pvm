@@ -85,7 +85,7 @@ export async function apiFetch(path, opts = {}) {
   }
   if (!res.ok && res.status !== 202) {
     let msg = res.statusText
-    try { const j = await res.json(); msg = j.error || msg } catch (e) {}
+    try { const j = await res.json(); msg = j.error || j.message || msg } catch (e) {}
     const err = new Error(msg)
     err.status = res.status
     throw err
