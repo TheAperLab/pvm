@@ -1,14 +1,60 @@
 package vhost
 
 import (
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"uml-container/internal/state"
 )
+
+func TestQuiesceDiskWaitsForWriter(t *testing.T) {
+	useTempState(t)
+	t.Setenv("PVM_VHOST_BACKEND", "")
+	img := filepath.Join(t.TempDir(), "base.img")
+	if err := os.WriteFile(img, make([]byte, 512), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, backend, err := StartBlk("task", img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	if !SupportsLiveSnapshot(backend) {
+		t.Fatal("Go backend did not advertise the I/O barrier")
+	}
+	writer := backend.(*goBackend).gate
+	if err := flockDisk(writer, syscall.LOCK_SH); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if release, err := QuiesceDisk(ctx, "task"); !errors.Is(err, context.DeadlineExceeded) {
+		if release != nil {
+			release()
+		}
+		t.Fatalf("snapshot with an in-flight batch returned %v", err)
+	}
+	if err := flockDisk(writer, syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	release, err := QuiesceDisk(ctx, "task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if err := flockDisk(writer, syscall.LOCK_SH|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
+		t.Fatalf("writer acquired disk during snapshot: %v", err)
+	}
+}
 
 func useTempState(t *testing.T) {
 	t.Helper()

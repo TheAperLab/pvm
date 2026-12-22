@@ -20,7 +20,6 @@ import (
 	"io"
 	"os"
 
-	"strings"
 	"sync"
 	"time"
 )
@@ -69,8 +68,9 @@ type Session struct {
 	// (monotonic), so ring wrap-around cannot alias positions.
 	total int64
 
-	stdinMu sync.Mutex
-	stdin   io.WriteCloser
+	stdinMu  sync.Mutex
+	stdin    io.WriteCloser
+	stdinSem chan struct{}
 
 	// execSem serializes Exec calls on one session: concurrent Execs would
 	// interleave two marker scripts in the same stdin stream and attribute
@@ -91,7 +91,8 @@ func newSession(id string, ringSize int) *Session {
 	}
 	s := &Session{
 		id: id, ring: make([]byte, ringSize), maxLen: ringSize,
-		execSem: make(chan struct{}, 1),
+		execSem:  make(chan struct{}, 1),
+		stdinSem: make(chan struct{}, 1),
 	}
 	s.cond = sync.NewCond(&s.mu)
 	return s
@@ -159,11 +160,51 @@ func (s *Session) SetStdin(w io.WriteCloser) {
 	s.stdinMu.Unlock()
 }
 
-// Stdin returns the current stdin writer (nil when absent).
+// Stdin returns a serialized writer to the current stdin pipe (nil when absent).
 func (s *Session) Stdin() io.WriteCloser {
+	w := s.stdinWriter()
+	if w.writer == nil {
+		return nil
+	}
+	return w
+}
+
+func (s *Session) stdinWriter() sessionStdin {
 	s.stdinMu.Lock()
 	defer s.stdinMu.Unlock()
-	return s.stdin
+	return sessionStdin{session: s, writer: s.stdin}
+}
+
+type sessionStdin struct {
+	session *Session
+	writer  io.WriteCloser
+}
+
+func (w sessionStdin) Write(p []byte) (int, error) {
+	return w.write(context.Background(), p, time.Time{})
+}
+
+func (w sessionStdin) Close() error { return w.writer.Close() }
+
+func (w sessionStdin) write(ctx context.Context, p []byte, deadline time.Time) (int, error) {
+	select {
+	case w.session.stdinSem <- struct{}{}:
+		defer func() { <-w.session.stdinSem }()
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if !deadline.IsZero() {
+		if pipe, ok := w.writer.(interface{ SetWriteDeadline(time.Time) error }); ok {
+			if err := pipe.SetWriteDeadline(deadline); err != nil {
+				return 0, fmt.Errorf("set write deadline: %w", err)
+			}
+			defer pipe.SetWriteDeadline(time.Time{})
+		}
+	}
+	return w.writer.Write(p)
 }
 
 // Close marks the session dead and wakes all waiters.
@@ -406,8 +447,8 @@ func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, e
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	w := s.Stdin()
-	if w == nil {
+	w := s.stdinWriter()
+	if w.writer == nil {
 		return nil, ErrNoStdin
 	}
 
@@ -425,19 +466,10 @@ func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, e
 	// Newlines before/after keep markers on their own lines even when the
 	// console echo interleaves with a pending prompt.
 	script := fmt.Sprintf("\necho %q\n%s\necho \"__PVM_E_%s__:$?\"\n", begin, cmd, token)
-	if pipe, ok := w.(interface{ SetWriteDeadline(time.Time) error }); ok {
-		deadline := started.Add(timeout)
-		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-			deadline = ctxDeadline
-		}
-		if err := pipe.SetWriteDeadline(deadline); err != nil {
-			return nil, fmt.Errorf("console: stdin deadline: %w", err)
-		}
-		_, err = w.Write([]byte(script))
-		_ = pipe.SetWriteDeadline(time.Time{})
-	} else {
-		_, err = w.Write([]byte(script))
-	}
+	writeCtx, cancel := context.WithTimeout(ctx, timeout)
+	deadline, _ := writeCtx.Deadline()
+	_, err = w.write(writeCtx, []byte(script), deadline)
+	cancel()
 	if err != nil {
 		return nil, fmt.Errorf("console: stdin write: %w", err)
 	}
@@ -446,7 +478,7 @@ func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, e
 	begun, emitted := false, false
 	endPrefix := []byte("__PVM_E_" + token + "__:")
 	off := int64(startOff)
-	deadline := time.Now().Add(timeout)
+	deadline = time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		// No fixed pre-sleep: waitTailSince blocks (bounded, ctx-aware)
 		// until new bytes land or the deadline passes. The old shape slept
@@ -462,26 +494,29 @@ func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, e
 			break
 		}
 		if next-int64(len(chunk)) > off {
-			return nil, ErrOutputLost
+			if begun || bytes.Contains(collected, begin) || !bytes.Contains(chunk, begin) {
+				return nil, ErrOutputLost
+			}
+			collected = nil
 		}
 		off = next
 		collected = append(collected, chunk...)
-		if emit != nil {
-			if !begun {
-				start := bytes.Index(collected, begin)
-				if start < 0 {
-					collected = append([]byte(nil), tailN(collected, len(begin)-1)...)
-					continue
-				}
-				lf := bytes.IndexByte(collected[start:], '\n')
-				if lf < 0 {
-					collected = collected[start:]
-					continue
-				}
-				begun = true
-				collected = collected[start+lf+1:]
+		if !begun {
+			start := bytes.Index(collected, begin)
+			if start < 0 {
+				collected = append([]byte(nil), tailN(collected, len(begin)-1)...)
+				continue
 			}
-			end, _, exit := findMarkerEnd(collected, token)
+			lf := bytes.IndexByte(collected[start:], '\n')
+			if lf < 0 {
+				collected = collected[start:]
+				continue
+			}
+			begun = true
+			collected = collected[start+lf+1:]
+		}
+		end, _, exit := findMarkerEnd(collected, token)
+		if emit != nil {
 			n := end
 			if n < 0 {
 				n = consoleOutputLength(collected, endPrefix)
@@ -502,9 +537,9 @@ func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, e
 			collected = append([]byte(nil), collected[n:]...)
 			continue
 		}
-		if ms, me, exit := findMarkerEnd(collected, token); ms >= 0 {
-			out := extractBetween(collected, begin, collected[ms:me])
-			return &Result{Stdout: out, ExitCode: exit, Duration: time.Since(started)}, nil
+		if end >= 0 {
+			out := bytes.TrimLeft(collected[:end], "\r\n")
+			return &Result{Stdout: string(out), ExitCode: exit, Duration: time.Since(started)}, nil
 		}
 	}
 	return nil, fmt.Errorf("console: exec timed out after %s (no END marker; guest may not be at a shell prompt); collected tail: %q", timeout, tailN(collected, 300))
@@ -533,28 +568,6 @@ func tailN(buf []byte, n int) []byte {
 		return buf
 	}
 	return buf[len(buf)-n:]
-}
-
-// extractBetween trims everything up to the end of the BEGIN marker line and
-// everything from the END marker line, returning the captured output.
-func extractBetween(buf []byte, begin, end []byte) string {
-	s := string(buf)
-	bi := strings.Index(s, string(begin))
-	if bi >= 0 {
-		if nl := strings.IndexByte(s[bi:], '\n'); nl >= 0 {
-			s = s[bi+nl+1:]
-		} else {
-			s = ""
-		}
-	}
-	ei := strings.Index(s, string(end))
-	if ei >= 0 {
-		s = s[:ei]
-	}
-	// Drop the echoed command line when the console echoes input: the first
-	// line after BEGIN is usually the echo of the command itself only when
-	// it exactly matches; keep output verbatim otherwise.
-	return strings.TrimLeft(s, "\r\n")
 }
 
 func randomToken() (string, error) {

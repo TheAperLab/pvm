@@ -430,22 +430,31 @@ func (s *session) pump() {
 			return
 		}
 		for {
-			// Phase 1 (locked): pop a bounded batch of requests and resolve
-			// their descriptor chains into guest-memory SG slices.
-			batch := s.popBatch()
-			if len(batch) == 0 {
-				break
-			}
-			if s.runBatch(batch) {
+			count, closed := s.pumpBatch()
+			if closed {
 				return // session closed mid-batch; stop pumping
 			}
 			// A full batch means more work may be pending; otherwise the
 			// queue is drained and we go back to waiting for a kick.
-			if len(batch) < pumpMaxBatch {
+			if count < pumpMaxBatch {
 				break
 			}
 		}
 	}
+}
+
+func (s *session) pumpBatch() (int, bool) {
+	if s.dev.lockBatch != nil {
+		unlock, err := s.dev.lockBatch()
+		if err != nil {
+			log.Printf("vu: lock block request batch: %v", err)
+			return 0, true
+		}
+		defer unlock()
+	}
+	// Phase 1 (locked): pop a bounded batch and resolve guest-memory buffers.
+	batch := s.popBatch()
+	return len(batch), len(batch) != 0 && s.runBatch(batch)
 }
 
 // runBatch drives one popped batch through Phase 2 (unlocked device IO)
@@ -466,7 +475,6 @@ func (s *session) runBatch(batch []*elem) (sessionClosed bool) {
 		s.pumpIdle.Broadcast()
 		s.mu.Unlock()
 	}()
-
 	// Phase 2 (unlocked): pure device IO — read/write/fsync.
 	type result struct {
 		e       *elem

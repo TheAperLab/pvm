@@ -295,7 +295,9 @@ func TestEventSnapshotCapturesWritableVhostOverlay(t *testing.T) {
 			if err := fsjson.Write(filepath.Join(dir, "spec.json"), task); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(base, make([]byte, 1<<20), 0o600); err != nil {
+			backing := make([]byte, 1<<20)
+			copy(backing[1<<19:], "original backing")
+			if err := os.WriteFile(base, backing, 0o600); err != nil {
 				t.Fatal(err)
 			}
 			if err := cow.CreateOverlay(context.Background(), base, live); err != nil {
@@ -312,7 +314,7 @@ func TestEventSnapshotCapturesWritableVhostOverlay(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			read := func(path, want string) {
+			read := func(path string, offset int64, want string) {
 				t.Helper()
 				disk, err := cow.OpenReadOnly(path)
 				if err != nil {
@@ -320,7 +322,7 @@ func TestEventSnapshotCapturesWritableVhostOverlay(t *testing.T) {
 				}
 				defer disk.Close()
 				out := make([]byte, len(want))
-				if _, err := disk.ReadAt(out, 0); err != nil || string(out) != want {
+				if _, err := disk.ReadAt(out, offset); err != nil || string(out) != want {
 					t.Fatalf("read %s = %q, %v; want %q", path, out, err, want)
 				}
 			}
@@ -331,14 +333,101 @@ func TestEventSnapshotCapturesWritableVhostOverlay(t *testing.T) {
 				t.Fatal(err)
 			}
 			write("new data")
-			read(snap.DiskOverlay, "captured")
+			copy(backing[1<<19:], "replaced backing")
+			staged := filepath.Join(dir, "new-rootfs.img")
+			if err := os.WriteFile(staged, backing, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := ReplaceRootfs(context.Background(), name, staged); err != nil {
+				t.Fatal(err)
+			}
+			read(snap.DiskOverlay, 0, "captured")
+			read(snap.DiskOverlay, 1<<19, "original backing")
+			release, err := state.ClaimRuntime(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = Rollback(name, snap.ID)
+			release()
+			if !errors.Is(err, ErrSnapshotInUse) {
+				t.Fatalf("rollback during task startup returned %v", err)
+			}
 			if err := Rollback(name, snap.ID); err != nil {
 				t.Fatal(err)
 			}
-			read(live, "captured")
+			read(live, 0, "captured")
+			read(live, 1<<19, "original backing")
 			rolledBack, err := state.LoadState(name)
 			if err != nil || rolledBack.ActiveOverlay != live || !rolledBack.ReuseOverlay {
 				t.Fatalf("restored overlay state = %+v, %v", rolledBack, err)
+			}
+			if err := CheckRestoredOverlay(rolledBack, &task, live); err != nil {
+				t.Fatal(err)
+			}
+			task.Workspace.BaseImage = staged
+			if err := CheckRestoredOverlay(rolledBack, &task, live); !errors.Is(err, ErrSpecMismatch) {
+				t.Fatalf("changed base with the same overlay returned %v", err)
+			}
+		})
+	}
+}
+
+func TestCompleteOverlayRestoreAfterInterruptedRollback(t *testing.T) {
+	old := state.Root()
+	state.SetRoot(t.TempDir())
+	t.Cleanup(func() { state.SetRoot(old) })
+	for _, tc := range []struct {
+		name    string
+		renamed bool
+	}{
+		{"before_disk_rename", false},
+		{"after_disk_rename", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, err := state.ContainerDir(tc.name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			staged := filepath.Join(dir, ".rollback-test", "overlay.qcow2")
+			target := filepath.Join(dir, "active.qcow2")
+			if err := os.MkdirAll(filepath.Dir(staged), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(staged, []byte("restored"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(target, []byte("previous"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			dev, ino, err := overlayInode(staged)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st := &state.ContainerState{ID: tc.name, Status: state.StatusReady, ActiveOverlay: target, ReuseOverlay: true,
+				OverlayRestore: &state.OverlayRestore{Device: dev, Inode: ino, StagedPath: staged}}
+			if err := state.SaveState(st.ID, st); err != nil {
+				t.Fatal(err)
+			}
+			if tc.renamed {
+				if err := os.Rename(staged, target); err != nil {
+					t.Fatal(err)
+				}
+			}
+			st, err = state.LoadState(st.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := CompleteOverlayRestore(context.Background(), st); err != nil {
+					t.Fatal(err)
+				}
+			}
+			saved, err := state.LoadState(st.ID)
+			if err != nil || saved.OverlayRestore == nil || saved.OverlayRestore.StagedPath != "" || !saved.ReuseOverlay {
+				t.Fatalf("state after recovery = %+v, %v", saved, err)
+			}
+			if contents, err := os.ReadFile(target); err != nil || string(contents) != "restored" {
+				t.Fatalf("active overlay = %q, %v", contents, err)
 			}
 		})
 	}

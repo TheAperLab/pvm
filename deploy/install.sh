@@ -158,25 +158,17 @@ write_service_unit() {
   return 1
 }
 
-ensure_build_assets() {
-  if [[ ! -f "$REPO_ROOT/webui/.output/public/index.html" ]]; then
-    log "generating embedded WebUI"
-    if command -v pnpm >/dev/null 2>&1; then
-      (cd "$REPO_ROOT/webui" && pnpm install --frozen-lockfile && pnpm run generate) || return
-    elif command -v npm >/dev/null 2>&1; then
-      (cd "$REPO_ROOT/webui" && npm install --no-package-lock && npm run generate) || return
-    else
-      err "generating the WebUI requires Node.js with pnpm or npm"
-      return 1
-    fi
+check_build_assets() {
+  if [[ ! -s "$REPO_ROOT/webui/.output/public/index.html" ]]; then
+    err "missing WebUI build; as a regular user, run: cd webui && pnpm install --frozen-lockfile && pnpm run generate"
+    return 1
   fi
   local name arch
   for name in bpf tapdp; do
     for arch in bpfel bpfeb; do
       if [[ ! -s "$REPO_ROOT/internal/network/${name}_${arch}.o" || ! -s "$REPO_ROOT/internal/network/${name}_${arch}.go" ]]; then
-        log "generating eBPF bytecode (requires clang, llvm and libbpf headers)"
-        (cd "$REPO_ROOT" && go generate ./internal/network)
-        return
+        err "missing eBPF build; as a regular user, run: go generate ./internal/network"
+        return 1
       fi
     done
   done
@@ -184,6 +176,9 @@ ensure_build_assets() {
 
 do_install() {
   need_root
+  if command -v go >/dev/null 2>&1; then
+    check_build_assets
+  fi
   preflight
   load_env_file
   write_env_file
@@ -202,7 +197,6 @@ do_install() {
 
   if command -v go >/dev/null 2>&1; then
     log "building agentpvm + umlctl from $REPO_ROOT"
-    ensure_build_assets
     mkdir -p "$PREFIX"
     (cd "$REPO_ROOT" && CGO_ENABLED=0 go build -trimpath -o "$PREFIX/agentpvm" ./cmd/agentpvm)
     (cd "$REPO_ROOT" && CGO_ENABLED=0 go build -trimpath -o "$PREFIX/umlctl" ./cmd/umlctl)
@@ -442,6 +436,7 @@ do_upgrade() (
     [[ -f "$path" ]] || { err "missing installed file $path"; exit 1; }
   done
   command -v go >/dev/null 2>&1 || { err "upgrade requires a Go toolchain to build the replacement binaries"; exit 1; }
+  check_build_assets
   if command -v systemctl >/dev/null 2>&1; then
     for unit in agentpvm-api.service agentpvm-webui.service; do
       check_unit_paths "$unit"
@@ -457,7 +452,6 @@ do_upgrade() (
   backup="$(mktemp -d "$ENV_DIR/upgrades/$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")"
   stage="$(mktemp -d)"
   trap 'rm -rf -- "$stage"' EXIT
-  ensure_build_assets
   (cd "$REPO_ROOT" && CGO_ENABLED=0 go build -trimpath -o "$stage/" ./cmd/agentpvm ./cmd/umlctl)
 
   cp -p -- "$PREFIX/agentpvm" "$PREFIX/umlctl" "$ENV_FILE" "$backup/"
@@ -491,9 +485,17 @@ do_upgrade() (
     :
   else
     code=$?
-    if (( !release_consistent )) && command -v systemctl >/dev/null 2>&1; then
+    if command -v systemctl >/dev/null 2>&1; then
+      local pid
       while IFS= read -r unit; do
-        systemctl stop "$unit" || err "could not stop $unit after publication failed"
+        if (( !release_consistent )); then
+          systemctl stop "$unit" || err "could not stop $unit after publication failed"
+        else
+          pid="$(systemctl show --property=MainPID --value "$unit")" || pid=
+          if [[ ! "$pid" =~ ^[1-9][0-9]*$ || ! "/proc/$pid/exe" -ef "$PREFIX/agentpvm" ]]; then
+            restart_ready "$unit" || err "could not restore $unit after publication failed"
+          fi
+        fi
       done < "$backup/active-units"
     fi
     err "upgrade publication failed; backup is at $backup"

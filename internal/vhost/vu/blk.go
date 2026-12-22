@@ -41,10 +41,14 @@ type Backend interface {
 
 // BlkDev is a virtio-blk device bound to a Backend.
 type BlkDev struct {
-	be  Backend
-	ro  bool
-	cfg [blkConfigSize]byte
+	be        Backend
+	ro        bool
+	cfg       [blkConfigSize]byte
+	lockBatch func() (func(), error)
 }
+
+// SetBatchLock installs an I/O barrier before the device is served.
+func (d *BlkDev) SetBatchLock(lock func() (func(), error)) { d.lockBatch = lock }
 
 // NewBlkDev builds the device: fills the virtio_blk_config from the backend.
 func NewBlkDev(be Backend, readOnly bool) (*BlkDev, error) {

@@ -63,16 +63,44 @@ e2e_setup() {
 }
 
 e2e_cleanup() {
-    local result=$? pid dir log
+    local result=$? pid dir log task deadline populated=0
+    local -a jails=()
     # The cgroup is unique to this suite; the kill covers jailed descendants
     # and also guests frozen when an assertion failed.
     if [[ -n "$e2e_cgroup" && -w "$e2e_cgroup/cgroup.kill" ]]; then
         printf 1 > "$e2e_cgroup/cgroup.kill" || true
+        deadline=$((SECONDS + 5))
+        until grep -qx 'populated 0' "$e2e_cgroup/cgroup.events"; do
+            if (( SECONDS >= deadline )); then
+                populated=1
+                break
+            fi
+            sleep 0.25
+        done
+    fi
+    for dir in "$e2e_tmp/state/"*/; do
+        [[ -d "$dir" ]] || continue
+        task="${dir%/}"
+        task="${task##*/}"
+        [[ "$task" =~ ^[a-zA-Z0-9_-]+$ ]] && jails+=("/tmp/pvm-jails/$task")
+    done
+    if (( !populated )); then
+        deadline=$((SECONDS + 5))
+        for dir in "${jails[@]}"; do
+            while [[ -d "$dir" ]] && (( SECONDS < deadline )); do
+                sleep 0.25
+            done
+        done
     fi
     for pid in "${e2e_pids[@]}"; do
         kill "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
     done
+    if (( !populated )); then
+        for dir in "${jails[@]}"; do
+            [[ ! -d "$dir" ]] || rm -rf --one-file-system -- "$dir"
+        done
+    fi
     if (( result != 0 )); then
         for log in "$e2e_tmp/"*.log "$e2e_tmp/state/"*/logs/console.log; do
             [[ -f "$log" ]] || continue

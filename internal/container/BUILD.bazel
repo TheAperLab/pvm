@@ -46,7 +46,9 @@ go_test(
     deps = [
         "//internal/audit",
         "//internal/config",
+        "//internal/cow",
         "//internal/jail",
+        "//internal/snapshot",
         "//internal/spec",
         "//internal/state",
         "//internal/uml",

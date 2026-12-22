@@ -107,15 +107,7 @@ if [[ "$1" == version ]]; then
     echo 'go version go1.23.12 linux/arm64'
     exit 0
 fi
-if [[ "$1" == generate ]]; then
-    for name in bpf tapdp; do
-        for arch in bpfel bpfeb; do
-            printf 'generated\n' > "internal/network/${name}_${arch}.o"
-            printf 'generated\n' > "internal/network/${name}_${arch}.go"
-        done
-    done
-    exit 0
-fi
+test "$1" = build
 test -s webui/.output/public/index.html
 test -s internal/network/bpf_bpfel.o
 while [[ "$1" != -o ]]; do shift; done
@@ -180,16 +172,8 @@ exec "$PVM_TEST_REAL_MV" "$@"
 EOF
     cat >"$stage/tools/pnpm" <<'EOF'
 #!/usr/bin/env bash
-set -eu
-case "$1" in
-    install) test "$2" = --frozen-lockfile ;;
-    run)
-        test "$2" = generate
-        mkdir -p .output/public
-        printf 'generated\n' > .output/public/index.html
-        ;;
-    *) exit 1 ;;
-esac
+touch "$PVM_TEST_PUBLISH_FAILURE.pnpm"
+exit 17
 EOF
     cat >"$stage/tools/curl" <<'EOF'
 #!/usr/bin/env bash
@@ -203,11 +187,25 @@ EOF
     chmod +x "$stage/tools/"*
     systemctl start agentpvm-api.service
     systemctl start agentpvm-webui.service
-    mkdir -p "$stage/checkout/"{deploy,webui,internal/network}
+    mkdir -p "$stage/checkout/"{deploy,webui/.output/public,internal/network}
     cp deploy/install.sh deploy/pvm.env.example "$stage/checkout/deploy/"
+    if bash "$stage/checkout/deploy/install.sh" --upgrade > "$stage/missing.log" 2>&1; then
+        fail "upgrade accepted missing WebUI assets"
+    fi
+    grep -q 'missing WebUI build' "$stage/missing.log"
+    test ! -e "$PVM_TEST_PUBLISH_FAILURE.pnpm"
+    printf 'generated\n' > "$stage/checkout/webui/.output/public/index.html"
+    if bash "$stage/checkout/deploy/install.sh" --upgrade > "$stage/missing.log" 2>&1; then
+        fail "upgrade accepted missing eBPF assets"
+    fi
+    grep -q 'missing eBPF build' "$stage/missing.log"
+    for name in bpf tapdp; do
+        for arch in bpfel bpfeb; do
+            printf 'generated\n' > "$stage/checkout/internal/network/${name}_${arch}.o"
+            printf 'generated\n' > "$stage/checkout/internal/network/${name}_${arch}.go"
+        done
+    done
     bash "$stage/checkout/deploy/install.sh" --upgrade
-    test -s "$stage/checkout/webui/.output/public/index.html"
-    test -s "$stage/checkout/internal/network/tapdp_bpfeb.o"
     LC_ALL=C grep -aqx new-agentpvm "$PREFIX/agentpvm"
     grep -qx API_SECRET=keep-test-key "$PVM_INSTALL_ENV_DIR/pvm.env"
     grep -Fxq "  PVM_STATE_ROOT=$stage/state" "$PVM_INSTALL_ENV_DIR/pvm.env"
@@ -249,12 +247,12 @@ EOF
     bash deploy/install.sh --rollback "${backups[0]}"
     LC_ALL=C grep -aqx old-agentpvm "$PREFIX/agentpvm"
     touch "$PVM_TEST_RESTART_FAILURE"
-    if bash deploy/install.sh --upgrade; then
+    if bash "$stage/checkout/deploy/install.sh" --upgrade; then
         fail "failed service restart must fail the upgrade"
     fi
     LC_ALL=C grep -aqx old-agentpvm "$PREFIX/agentpvm"
     touch "$PVM_TEST_UNREADY"
-    if bash deploy/install.sh --upgrade; then
+    if bash "$stage/checkout/deploy/install.sh" --upgrade; then
         fail "a running service without a healthy API must fail the upgrade"
     fi
     LC_ALL=C grep -aqx old-agentpvm "$PREFIX/agentpvm"

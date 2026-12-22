@@ -427,52 +427,130 @@ func TestExecSplitMarkerWaitsForLineEnd(t *testing.T) {
 	}
 }
 
-func TestExecStreamReportsRingOverrun(t *testing.T) {
-	sess := newSession("overrun", 128)
-	var end string
-	sess.SetStdin(execTestStdin(func(p []byte) (int, error) {
-		lines := strings.Split(string(p), "\n")
-		begin := strings.Trim(strings.TrimPrefix(lines[1], "echo "), `"`)
-		end = strings.Trim(strings.TrimPrefix(lines[3], "echo "), `"`)
-		_, err := sess.Write([]byte(begin + "\nfirst chunk\n"))
-		return len(p), err
-	}))
-
-	sent := false
-	_, err := sess.ExecStream(context.Background(), "test", time.Second, func([]byte) error {
-		if !sent {
-			sent = true
-			sess.Write([]byte(strings.Repeat("x", 256) + "\n" + strings.Replace(end, "$?", "0", 1) + "\n"))
-		}
-		return nil
-	})
-	if !sent || !errors.Is(err, ErrOutputLost) {
-		t.Fatalf("stream started = %v, error = %v, want output loss", sent, err)
+func TestExecRingOverrun(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		stream, losesOutput bool
+	}{
+		{name: "batch recovers after boot logs"},
+		{name: "stream recovers after boot logs", stream: true},
+		{name: "stream reports loss after BEGIN", stream: true, losesOutput: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := newSession("overrun", 128)
+			bootLogs := strings.Repeat("x", 256) + "\n"
+			var end string
+			sess.SetStdin(execTestStdin(func(p []byte) (int, error) {
+				lines := strings.Split(string(p), "\n")
+				begin := strings.Trim(strings.TrimPrefix(lines[1], "echo "), `"`)
+				end = strings.Replace(strings.Trim(strings.TrimPrefix(lines[3], "echo "), `"`), "$?", "0", 1) + "\n"
+				if tc.losesOutput {
+					_, err := sess.Write([]byte(begin + "\nfirst chunk\n"))
+					return len(p), err
+				}
+				_, err := sess.Write([]byte(bootLogs + begin + "\nfirst chunk\n" + end))
+				return len(p), err
+			}))
+			var streamed strings.Builder
+			var result *Result
+			var err error
+			if tc.stream {
+				result, err = sess.ExecStream(context.Background(), "test", time.Second, func(p []byte) error {
+					streamed.Write(p)
+					if tc.losesOutput {
+						sess.Write([]byte(bootLogs + end))
+					}
+					return nil
+				})
+			} else {
+				result, err = sess.Exec(context.Background(), "test", time.Second)
+			}
+			if tc.losesOutput {
+				if !errors.Is(err, ErrOutputLost) || streamed.String() != "first chunk\n" {
+					t.Fatalf("output = %q, error = %v, want partial output and output loss", streamed.String(), err)
+				}
+				return
+			}
+			if err != nil || result.ExitCode != 0 {
+				t.Fatalf("result = %+v, error = %v", result, err)
+			}
+			output := result.Stdout
+			if tc.stream {
+				output = streamed.String()
+			}
+			if output != "first chunk\n" {
+				t.Fatalf("output = %q", output)
+			}
+		})
 	}
 }
 
 func TestExecBoundsBlockedGuestStdin(t *testing.T) {
-	sess := newSession("blocked-stdin", 128)
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Close()
-	defer w.Close()
-	sess.SetStdin(w)
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		_, err := sess.Exec(ctx, strings.Repeat("x", 1<<20), time.Second)
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		if !errors.Is(err, os.ErrDeadlineExceeded) {
-			t.Fatalf("blocked write returned %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("console stdin ignored the deadline")
+	for _, tc := range []struct {
+		name       string
+		otherInput bool
+		want       error
+	}{
+		{"blocked command write", false, os.ErrDeadlineExceeded},
+		{"blocked PTY input", true, context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := newSession("blocked-stdin", 128)
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			defer w.Close()
+			sess.SetStdin(w)
+			inputDone := make(chan error, 1)
+			if tc.otherInput {
+				go func() { inputDone <- sess.OpenPTY("test").Send(make([]byte, 1<<20)) }()
+				synced := make(chan error, 1)
+				go func() {
+					_, err := io.ReadFull(r, make([]byte, 1))
+					synced <- err
+				}()
+				select {
+				case err := <-synced:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("PTY writer did not start")
+				}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := sess.Exec(ctx, strings.Repeat("x", 1<<20), time.Second)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("blocked exec returned %v, want %v", err, tc.want)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("console stdin ignored the deadline")
+			}
+			if tc.otherInput {
+				select {
+				case err := <-inputDone:
+					t.Fatalf("exec deadline interrupted PTY input: %v", err)
+				default:
+				}
+				if err := r.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := io.CopyN(io.Discard, r, (1<<20)-1); err != nil {
+					t.Fatal(err)
+				}
+				if err := <-inputDone; err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
 	}
 }

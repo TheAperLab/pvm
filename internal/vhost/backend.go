@@ -10,6 +10,8 @@
 package vhost
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -75,17 +77,35 @@ func startGoServer(containerID string, imagePath string, readOnly bool) (string,
 		be.Close()
 		return "", nil, fmt.Errorf("vhost: blk device: %w", err)
 	}
+	var gate *os.File
+	if !readOnly {
+		gate, err = openDiskGate(containerID)
+		if err != nil {
+			be.Close()
+			return "", nil, fmt.Errorf("vhost: open disk gate: %w", err)
+		}
+		dev.SetBatchLock(func() (func(), error) {
+			if err := flockDisk(gate, syscall.LOCK_SH); err != nil {
+				return nil, err
+			}
+			return func() { _ = flockDisk(gate, syscall.LOCK_UN) }, nil
+		})
+	}
 	srv, err := vu.Serve(socketPath, dev)
 	if err != nil {
+		if gate != nil {
+			_ = gate.Close()
+		}
 		be.Close()
 		return "", nil, fmt.Errorf("vhost: serve: %w", err)
 	}
-	return socketPath, &goBackend{srv: srv, be: be}, nil
+	return socketPath, &goBackend{srv: srv, be: be, gate: gate}, nil
 }
 
 type goBackend struct {
-	srv *vu.Server
-	be  cow.WritableBackend
+	srv  *vu.Server
+	be   cow.WritableBackend
+	gate *os.File
 }
 
 func (g *goBackend) Close() error {
@@ -93,7 +113,63 @@ func (g *goBackend) Close() error {
 	if berr := g.be.Close(); err == nil {
 		err = berr
 	}
+	if g.gate != nil {
+		err = errors.Join(err, g.gate.Close())
+	}
 	return err
+}
+
+// SupportsLiveSnapshot reports whether the writable backend coordinates with
+// snapshot readers in another process.
+func SupportsLiveSnapshot(backend io.Closer) bool {
+	g, ok := backend.(*goBackend)
+	return ok && g.gate != nil
+}
+
+// QuiesceDisk waits for the current request batch and excludes further I/O
+// until the caller releases the gate. The caller must verify the live
+// backend supports this protocol before acquiring it.
+func QuiesceDisk(ctx context.Context, taskID string) (func(), error) {
+	gate, err := openDiskGate(taskID)
+	if err != nil {
+		return nil, err
+	}
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			_ = gate.Close()
+			return nil, err
+		}
+		err := flockDisk(gate, syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() { _ = gate.Close() }, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			_ = gate.Close()
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+		case <-tick.C:
+		}
+	}
+}
+
+func openDiskGate(taskID string) (*os.File, error) {
+	dir, err := state.ContainerDir(taskID)
+	if err != nil {
+		return nil, err
+	}
+	return os.OpenFile(filepath.Join(dir, ".vhost-disk.lock"), os.O_RDWR|os.O_CREATE, 0o600)
+}
+
+func flockDisk(file *os.File, operation int) error {
+	for {
+		if err := syscall.Flock(int(file.Fd()), operation); err != syscall.EINTR {
+			return err
+		}
+	}
 }
 
 // prepareSocket creates the container state dir and returns the socket path.
@@ -166,6 +242,7 @@ func startQemuDaemon(containerID string, imagePath string, readOnly bool) (strin
 		"--blockdev", fmt.Sprintf("driver=%s,node-name=format0,file=disk0", formatDriver),
 		"--export", fmt.Sprintf("type=vhost-user-blk,id=export0,node-name=format0,addr.type=unix,addr.path=%s,writable=%s", socketPath, writable),
 	)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 
 	if err := cmd.Start(); err != nil {
 		return "", nil, fmt.Errorf("failed to start qemu-storage-daemon: %v", err)

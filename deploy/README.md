@@ -29,7 +29,12 @@ sudo systemctl enable --now agentpvm-api agentpvm-webui
 
 `API_SECRET` 未设置时 API 服务器拒绝启动。其余变量见 `pvm.env.example` 内注释。
 
-前置要求：Linux + Go 1.23+（`go.mod` 最低版本）；UML 内核由控制器自行管理。源码缺少生成产物时，安装和升级会调用 Node.js 及 pnpm 或 npm 构建 WebUI，并使用 clang、LLVM 和 libbpf 头文件编译 eBPF。
+源码安装和升级需要 Linux、Go 1.23+（`go.mod` 最低版本）及预生成的 WebUI 和 eBPF 产物。UML 内核由控制器自行管理。先在仓库根目录以普通用户运行以下命令，再执行安装或升级。WebUI 构建需要 Node.js 和 pnpm，eBPF 构建需要 clang、LLVM 和 libbpf 头文件。
+
+```bash
+(cd webui && pnpm install --frozen-lockfile && pnpm run generate)
+go generate ./internal/network
+```
 
 其他子命令：
 

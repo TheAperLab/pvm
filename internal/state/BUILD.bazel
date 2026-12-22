@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "manager.go",
         "pid.go",
+        "runtime_lock.go",
     ],
     importpath = "uml-container/internal/state",
     visibility = ["//:__subpackages__"],

@@ -358,6 +358,7 @@ func runCmd(args []string) {
 	// Shared lifecycle manager so StartTask can arm autopause timers from the
 	// spec's lifecycle.idle_timeout.
 	mgr.Autopause = lifecycle.New(cgroup.NewManager())
+	mgr.Autopause.Volumes = volMgr
 	// Register the task's policy gateway with the API's /exec dispatcher.
 	// Without this, /api/exec always returns 403 even though /api/policy/:task
 	// shows the rules (the two used to read from different registries).

@@ -62,6 +62,11 @@ func newE2BServer(runClusterWorker bool) (*echo.Echo, error) {
 	// pause/resume and activity endpoints below instead of separate instances.
 	cgMgr := cgroup.NewManager()
 	autoMgr := lifecycle.New(cgMgr)
+	// The builtin driver has the same registration in agentpvm run. Legacy
+	// bindings for other drivers have no host-path retention guarantee.
+	autoMgr.Volumes = volume.NewManager("")
+	autoMgr.Volumes.MustRegister(context.Background(),
+		volume.PluginConfig{Name: "builtin", Type: volume.PluginTypeBuiltin}, volume.NewBuiltin("builtin"))
 	// Wire the warm pool's memory accounting onto pause/resume: a paused task
 	// releases its tenant's memory reservation, and resuming re-reserves it.
 	autoMgr.SetQuotaHooks(poolQuotaHooks{})
@@ -698,6 +703,9 @@ func newE2BServer(runClusterWorker bool) (*echo.Echo, error) {
 		snap, err := snapshot.CreateEventSnapshotWithOptions(id, req.EventID, req.AuditHash, req.Metadata,
 			snapshot.SnapshotOptions{FilesystemOnly: req.FilesystemOnly, TTL: ttl})
 		if err != nil {
+			if errors.Is(err, snapshot.ErrSnapshotInUse) {
+				return c.JSON(http.StatusConflict, map[string]string{"error": err.Error()})
+			}
 			if strings.Contains(err.Error(), "not found") {
 				return c.JSON(http.StatusNotFound, map[string]string{"error": err.Error()})
 			}
@@ -1854,6 +1862,15 @@ func newE2BServer(runClusterWorker bool) (*echo.Echo, error) {
 				return c.JSON(http.StatusConflict, map[string]string{"error": "deep pause failed (is criu installed?): " + derr.Error()})
 			}
 			return c.NoContent(http.StatusNoContent)
+		}
+		unlock, err := state.LockLifecycle(id)
+		if err != nil {
+			return c.JSON(http.StatusConflict, map[string]string{"error": err.Error()})
+		}
+		defer unlock()
+		st, err = state.LoadState(id)
+		if err != nil || st.Status != state.StatusRunning {
+			return c.JSON(http.StatusConflict, map[string]string{"error": "task is no longer running"})
 		}
 		if err := cgMgr.Freeze(id); err != nil {
 			// A missing cgroup means the runtime is gone (the task exited); do

@@ -10,6 +10,7 @@ go_library(
         "//internal/console",
         "//internal/snapshot",
         "//internal/state",
+        "//internal/volume",
     ],
 )
 
@@ -19,6 +20,7 @@ go_test(
         "autopause_test.go",
         "balloon_test.go",
         "deeppause_test.go",
+        "deeppause_test.go",
         "epoch_test.go",
         "quota_test.go",
     ],
@@ -26,5 +28,6 @@ go_test(
     deps = [
         "//internal/cgroup",
         "//internal/state",
+        "//internal/volume",
     ],
 )

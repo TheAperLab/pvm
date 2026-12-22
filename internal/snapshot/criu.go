@@ -92,6 +92,10 @@ func DumpMemoryStopped(pid int, dir string) error {
 }
 
 func runMemoryDump(pid int, dir, prevImagesDir string, leaveRunning, trackMemory, leaveStopped bool) error {
+	return runMemoryDumpContext(context.Background(), pid, dir, prevImagesDir, leaveRunning, trackMemory, leaveStopped)
+}
+
+func runMemoryDumpContext(ctx context.Context, pid int, dir, prevImagesDir string, leaveRunning, trackMemory, leaveStopped bool) error {
 	bin := CRIUBin()
 	if bin == "" {
 		return ErrCRIUUnavailable
@@ -106,7 +110,7 @@ func runMemoryDump(pid int, dir, prevImagesDir string, leaveRunning, trackMemory
 	if leaveStopped {
 		args = append(args, "--leave-stopped", "--manage-cgroups")
 	}
-	cmd := exec.Command(bin, args...)
+	cmd := exec.CommandContext(ctx, bin, args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("snapshot: criu dump: %v: %s", err, lastN(string(out), 400))

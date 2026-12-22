@@ -1,12 +1,14 @@
 package lifecycle
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"uml-container/internal/state"
+	"uml-container/internal/volume"
 )
 
 func TestDeepPauseModeBookkeeping(t *testing.T) {
@@ -143,23 +145,44 @@ func TestDeepPauseRequiresVolumesThatSurviveDetach(t *testing.T) {
 	oldRoot := state.Root()
 	state.SetRoot(t.TempDir())
 	t.Cleanup(func() { state.SetRoot(oldRoot) })
-	st := &state.ContainerState{
-		ID: "mounted", Status: state.StatusRunning, VolumeBindings: []state.VolumeBinding{{ID: "export", Driver: "s3"}},
-	}
 	m := New(nil)
+	m.Volumes = volume.NewManager(t.TempDir())
+	m.Volumes.MustRegister(context.Background(),
+		volume.PluginConfig{Name: "builtin", Type: volume.PluginTypeBuiltin}, volume.NewBuiltin("builtin"))
+	host := t.TempDir()
+	yes, no := true, false
 	for _, tc := range []struct {
-		survives bool
+		name     string
+		driver   string
+		survives *bool
 		wantErr  string
 	}{
-		{false, "external volume attachments cannot be retained"},
-		{true, "no live PID recorded"},
+		{"explicitly unsupported", "builtin", &no, "external volume attachments cannot be retained"},
+		{"explicitly supported", "builtin", &yes, "no live PID recorded"},
+		{"legacy builtin", "builtin", nil, "no live PID recorded"},
+		{"legacy unknown driver", "s3", nil, "external volume attachments cannot be retained"},
 	} {
-		st.VolumesSurviveDetach = tc.survives
-		if err := state.SaveState(st.ID, st); err != nil {
-			t.Fatal(err)
-		}
-		if err := m.DeepPause(st.ID); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-			t.Fatalf("DeepPause with survives=%v returned %v, want %q", tc.survives, err, tc.wantErr)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			binding, err := state.InspectVolume("export", tc.driver, host, "/mnt", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st := &state.ContainerState{
+				ID: "mounted", Status: state.StatusRunning, VolumeBindings: []state.VolumeBinding{binding},
+				VolumesSurviveDetach: tc.survives,
+			}
+			if err := state.SaveState(st.ID, st); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.DeepPause(st.ID); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("DeepPause returned %v, want %q", err, tc.wantErr)
+			}
+			if tc.name == "legacy builtin" {
+				got, err := state.LoadState(st.ID)
+				if err != nil || got.VolumesSurviveDetach == nil || !*got.VolumesSurviveDetach {
+					t.Fatalf("legacy capability was not recorded: %v, %v", got, err)
+				}
+			}
+		})
 	}
 }
