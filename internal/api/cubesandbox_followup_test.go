@@ -278,6 +278,26 @@ func TestDeadlineRunsWhenHookSlotsAreBusy(t *testing.T) {
 	}
 }
 
+func TestFreezerWorkRetriesWhenSlotsAreBusy(t *testing.T) {
+	slots := make(chan struct{}, 1)
+	slots <- struct{}{}
+	ran := make(chan struct{}, 1)
+	work := func() { ran <- struct{}{} }
+	queueTaskWork(slots, "slow-freezer", work)
+	select {
+	case <-ran:
+		t.Fatal("freezer ran on the sweep while the worker pool was full")
+	default:
+	}
+	<-slots
+	queueTaskWork(slots, "slow-freezer", work)
+	select {
+	case <-ran:
+	case <-time.After(time.Second):
+		t.Fatal("retry did not run after a worker slot became available")
+	}
+}
+
 func TestReconcileOnlineCheckpointFreeze(t *testing.T) {
 	for _, tt := range []struct {
 		name       string

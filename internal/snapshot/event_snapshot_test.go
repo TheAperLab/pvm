@@ -399,12 +399,51 @@ func TestEventRawDiskSnapshotRetainsCapturedBytes(t *testing.T) {
 	if err != nil || string(got) != "before" {
 		t.Fatalf("snapshot data = %q, err = %v", got, err)
 	}
+	unlock, err := state.LockLifecycle(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = Rollback(task, snap.ID)
+	unlock()
+	if !errors.Is(err, ErrSnapshotInUse) {
+		t.Fatalf("rollback while the lifecycle is locked: %v", err)
+	}
+	if got, err := os.ReadFile(live); err != nil || string(got) != "after!" {
+		t.Fatalf("blocked rollback changed the disk to %q: %v", got, err)
+	}
 	if err := Rollback(task, snap.ID); err != nil {
 		t.Fatal(err)
 	}
 	got, err = os.ReadFile(live)
 	if err != nil || string(got) != "before" {
 		t.Fatalf("rollback data = %q, err = %v", got, err)
+	}
+}
+
+func TestLiveRawSnapshotRequiresVerifiedFreezer(t *testing.T) {
+	old := state.Root()
+	state.SetRoot(t.TempDir())
+	t.Cleanup(func() { state.SetRoot(old) })
+	t.Setenv("PVM_CGROUP_ROOT", t.TempDir())
+	pid, _ := startSleepChild(t)
+	st := &state.ContainerState{ID: "live-raw", Status: state.StatusRunning, StartedAt: time.Now()}
+	state.StampPID(st, pid)
+	if err := state.SaveState(st.ID, st); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := state.ContainerDir(st.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "rootfs.img"), []byte("live disk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CreateEventSnapshotWithOptions(st.ID, "disk", "", nil, SnapshotOptions{FilesystemOnly: true}); !errors.Is(err, ErrSnapshotInUse) {
+		t.Fatalf("live raw capture without a verified cgroup: %v", err)
+	}
+	snaps, err := ListEventSnapshots(st.ID)
+	if err != nil || len(snaps) != 0 {
+		t.Fatalf("unsafe capture published a snapshot: %v, %v", snaps, err)
 	}
 }
 

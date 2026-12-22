@@ -67,6 +67,14 @@ func RollbackForTenant(taskID, snapshotID string, force bool, tenant string) err
 		return err
 	}
 	defer unlock()
+	unlockLifecycle, err := state.LockLifecycle(taskID)
+	if err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return fmt.Errorf("%w: task lifecycle is active", ErrSnapshotInUse)
+		}
+		return err
+	}
+	defer unlockLifecycle()
 
 	dir, err := state.ContainerDir(taskID)
 	if err != nil {

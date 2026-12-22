@@ -372,18 +372,41 @@ func (m *Manager) FreezeAndWait(ctx context.Context, containerID string) error {
 	if err := writeControl(filepath.Join(dir, "cgroup.freeze"), "1"); err != nil {
 		return err
 	}
-	events := filepath.Join(dir, "cgroup.events")
+	return m.WaitFrozen(ctx, containerID)
+}
+
+// FreezeRequested reports the local freezer setting, which excludes inherited
+// freezes. A temporary freezer user must preserve a preexisting request.
+func (m *Manager) FreezeRequested(containerID string) (bool, error) {
+	if !validContainerID.MatchString(containerID) {
+		return false, fmt.Errorf("invalid container ID")
+	}
+	data, err := os.ReadFile(filepath.Join(m.CgroupRoot, containerID, "cgroup.freeze"))
+	return strings.TrimSpace(string(data)) == "1", err
+}
+
+// Frozen reports whether the kernel has frozen the entire task subtree.
+func (m *Manager) Frozen(containerID string) (bool, error) {
+	if !validContainerID.MatchString(containerID) {
+		return false, fmt.Errorf("invalid container ID")
+	}
+	data, err := os.ReadFile(filepath.Join(m.CgroupRoot, containerID, "cgroup.events"))
+	for _, line := range strings.Split(string(data), "\n") {
+		if line == "frozen 1" {
+			return true, err
+		}
+	}
+	return false, err
+}
+
+// WaitFrozen confirms an existing freeze request without changing its owner.
+func (m *Manager) WaitFrozen(ctx context.Context, containerID string) error {
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
 	for {
-		data, err := os.ReadFile(events)
-		if err != nil {
+		frozen, err := m.Frozen(containerID)
+		if err != nil || frozen {
 			return err
-		}
-		for _, line := range strings.Split(string(data), "\n") {
-			if line == "frozen 1" {
-				return nil
-			}
 		}
 		select {
 		case <-ctx.Done():

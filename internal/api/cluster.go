@@ -668,6 +668,11 @@ func reconcileClusterFreeze(auto *lifecycle.Manager, id string) {
 }
 
 func finishClusterFreeze(auto *lifecycle.Manager, id, intent string) error {
+	unlock, err := state.LockLifecycle(id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	raw, err := os.ReadFile(intent)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

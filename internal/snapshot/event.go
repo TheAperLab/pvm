@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"uml-container/internal/cgroup"
 	"uml-container/internal/cow"
 	"uml-container/internal/fsjson"
 	"uml-container/internal/image"
@@ -260,6 +261,11 @@ func CreateEventSnapshot(taskID, eventID, auditHash string, metadata map[string]
 // CreateEventSnapshotWithOptions is CreateEventSnapshot with an explicit
 // capture mode (e.g. filesystem-only, no memory image).
 func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata map[string]string, opts SnapshotOptions) (*EventSnapshot, error) {
+	return CreateEventSnapshotContext(context.Background(), taskID, eventID, auditHash, metadata, opts)
+}
+
+// CreateEventSnapshotContext cancels disk capture when the caller is done.
+func CreateEventSnapshotContext(ctx context.Context, taskID, eventID, auditHash string, metadata map[string]string, opts SnapshotOptions) (_ *EventSnapshot, retErr error) {
 	if !validContainerID.MatchString(taskID) {
 		return nil, fmt.Errorf("snapshot: invalid task id %q", taskID)
 	}
@@ -288,11 +294,17 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 		defer releaseRuntime()
 	}
 
-	unlock, err := lockSnapshotFiles(context.Background())
+	unlock, err := lockSnapshotFiles(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
+
+	unlockLifecycle, err := state.LockLifecycle(taskID)
+	if err != nil {
+		return nil, fmt.Errorf("%w: lock task lifecycle: %w", ErrSnapshotInUse, err)
+	}
+	defer unlockLifecycle()
 
 	st, err := state.LoadState(taskID)
 	if authErr := checkTaskTenant(st, opts.Tenant); authErr != nil {
@@ -325,12 +337,46 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 		}
 		return nil, err
 	}
-	vhostLive := activeVhost && state.PIDIdentityOK(st)
+	live := state.PIDIdentityOK(st)
+	vhostLive := activeVhost && live
 	if activeVhost && runtimeBusy && !vhostLive {
 		return nil, fmt.Errorf("%w: task runtime is starting or cleaning up", ErrSnapshotInUse)
 	}
-	if opts.Tenant != "" && runtimeBusy && !state.PIDIdentityOK(st) {
+	if opts.Tenant != "" && runtimeBusy && !live {
 		return nil, fmt.Errorf("%w: task runtime is starting or cleaning up", ErrSnapshotInUse)
+	}
+	var raw string
+	if !activeVhost {
+		if _, err := os.Stat(overlaySrc); errors.Is(err, os.ErrNotExist) {
+			path := filepath.Join(dir, "rootfs.img")
+			if _, err := os.Stat(path); err == nil {
+				raw = path
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+		} else if err != nil {
+			return nil, err
+		}
+	}
+	var rawFreezer *cgroup.Manager
+	var thawRaw func() error
+	if raw != "" {
+		if runtimeBusy && !live {
+			return nil, fmt.Errorf("%w: task runtime is starting or cleaning up", ErrSnapshotInUse)
+		}
+		if live {
+			cg, thaw, err := freezeRawGuest(ctx, st)
+			if err != nil {
+				return nil, err
+			}
+			rawFreezer = cg
+			thawRaw = thaw
+			defer func() {
+				if thawRaw != nil {
+					retErr = errors.Join(retErr, thawRaw())
+				}
+			}()
+		}
 	}
 	var releaseIO func()
 	if vhostLive {
@@ -338,24 +384,11 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 			(st.Status != state.StatusRunning && st.Status != state.StatusSuspended) {
 			return nil, fmt.Errorf("%w: live vhost backend cannot capture safely; stop the task first", ErrSnapshotInUse)
 		}
-		unlockLifecycle, err := state.LockLifecycle(taskID)
-		if err != nil {
-			return nil, fmt.Errorf("%w: lock task lifecycle: %v", ErrSnapshotInUse, err)
-		}
-		defer unlockLifecycle()
-		current, err := state.LoadState(taskID)
-		if authErr := checkTaskTenant(current, opts.Tenant); authErr != nil {
-			return nil, authErr
-		}
-		if err != nil || current.PID != st.PID || current.Status != st.Status ||
-			current.ActiveOverlay != st.ActiveOverlay || !state.PIDIdentityOK(st) {
-			return nil, fmt.Errorf("%w: vhost runtime changed before snapshot", ErrSnapshotInUse)
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		wait, cancel := context.WithTimeout(ctx, 5*time.Second)
 		// Every disk request goes through the backend gate. Its lock is
 		// released by the kernel if the snapshot process exits, and acquiring
 		// it leaves any existing incident or lifecycle freeze in place.
-		releaseIO, err = vhost.QuiesceDisk(ctx, taskID)
+		releaseIO, err = vhost.QuiesceDisk(wait, taskID)
 		cancel()
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) {
@@ -409,7 +442,7 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 	// point-in-time image.
 	frozen := false
 	var freeze *freezeHandle
-	if liveGuest && !vhostLive {
+	if liveGuest && !vhostLive && raw == "" {
 		// Pin the validated PID with a pidfd BEFORE signaling: see
 		// freezeHandle. stop() failing (guest just died) leaves frozen=false
 		// and no thaw is attempted, as before.
@@ -473,22 +506,49 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 
 	// 2. Snapshot disk overlay (if qcow2 overlay exists)
 	overlayDst := ""
-	if activeVhost {
+	if vhostLive {
+		overlayDst = filepath.Join(targetDir, "overlay.qcow2")
+		view, size, err := vhost.OpenDiskSnapshot(ctx, taskID)
+		captureErr := err
+		if captureErr == nil && !state.PIDIdentityOK(st) {
+			captureErr = errors.New("task exited before vhost disk capture")
+		}
+		releaseIO()
+		releaseIO = nil
+		if view != nil {
+			defer view.Close()
+		}
+		if captureErr != nil {
+			_ = os.RemoveAll(targetDir)
+			return nil, fmt.Errorf("%w: open stable vhost disk view: %w", ErrSnapshotInUse, captureErr)
+		}
+		if err := cow.ConvertStreamToQcow2(ctx, view, size, 0o600, overlayDst); err != nil {
+			_ = os.RemoveAll(targetDir)
+			return nil, fmt.Errorf("snapshot: materialize vhost disk view: %w", err)
+		}
+	} else if activeVhost {
 		overlayDst = filepath.Join(targetDir, "overlay.qcow2")
 		// Materialize all layers so replacing a task's backing image cannot
 		// change an already-published snapshot or a template exported from it.
-		if err := cow.ConvertToQcow2(context.Background(), overlaySrc, overlayDst, cow.ConvertDefaultOpt); err != nil {
+		if err := cow.ConvertToQcow2(ctx, overlaySrc, overlayDst, cow.ConvertDefaultOpt); err != nil {
 			_ = os.RemoveAll(targetDir)
 			return nil, fmt.Errorf("snapshot: capture active overlay: %w", err)
 		}
-		if vhostLive && !state.PIDIdentityOK(st) {
+	} else if raw != "" {
+		overlayDst = filepath.Join(targetDir, "rootfs.img")
+		err := copyFrozenRootfs(ctx, rawFreezer, st, raw, overlayDst)
+		if thawRaw != nil {
+			err = errors.Join(err, thawRaw())
+			thawRaw = nil
+		}
+		if err != nil {
 			_ = os.RemoveAll(targetDir)
-			return nil, fmt.Errorf("%w: task exited during vhost disk capture", ErrSnapshotInUse)
+			return nil, fmt.Errorf("snapshot: capture raw rootfs: %w", err)
 		}
 	} else if _, err := os.Stat(overlaySrc); err == nil {
 		overlayDst = filepath.Join(targetDir, "overlay.qcow2")
 		// Create a new overlay branching from the current overlay (instant copy)
-		if err := cow.CreateOverlay(context.Background(), overlaySrc, overlayDst); err != nil {
+		if err := cow.CreateOverlay(ctx, overlaySrc, overlayDst); err != nil {
 			// Fallback: stream-copy the file — a disk overlay can be far
 			// larger than memory, so never buffer it whole via ReadFile. When
 			// the fallback ALSO fails, abort the snapshot: recording a
@@ -499,30 +559,18 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 				return nil, fmt.Errorf("snapshot: capture overlay: overlay branch: %v; fallback copy: %w", err, cerr)
 			}
 		}
-	} else if errors.Is(err, os.ErrNotExist) {
-		raw := filepath.Join(dir, "rootfs.img")
-		if _, err := os.Stat(raw); err == nil {
-			overlayDst = filepath.Join(targetDir, "rootfs.img")
-			if err := image.CloneRootfs(context.Background(), raw, overlayDst); err != nil {
-				_ = os.RemoveAll(targetDir)
-				return nil, fmt.Errorf("snapshot: capture raw rootfs: %w", err)
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			_ = os.RemoveAll(targetDir)
-			return nil, err
-		}
-	} else {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		_ = os.RemoveAll(targetDir)
 		return nil, err
 	}
-	// Release the legacy process stop or vhost I/O gate before publication.
+	// Release the legacy process stop before publication.
 	if frozen {
 		frozen = false
 		freeze.cont()
 	}
-	if releaseIO != nil {
-		releaseIO()
-		releaseIO = nil
+	if err := ctx.Err(); err != nil {
+		_ = os.RemoveAll(targetDir)
+		return nil, err
 	}
 	if opts.Tenant != "" && runtimeBusy {
 		current, err := state.LoadState(taskID)
@@ -563,6 +611,78 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 	}
 
 	return snap, nil
+}
+
+func freezeRawGuest(ctx context.Context, st *state.ContainerState) (*cgroup.Manager, func() error, error) {
+	conflict := func(err error) error {
+		return fmt.Errorf("%w: cannot freeze the live raw disk guest; stop the task first: %w", ErrSnapshotInUse, err)
+	}
+	if st.Metadata[state.MetaPIDStart] == "" ||
+		(st.Status != state.StatusRunning && st.Status != state.StatusSuspended) {
+		return nil, nil, conflict(errors.New("guest runtime identity is unconfirmed"))
+	}
+	cg := cgroup.NewManager()
+	if err := cg.VerifyV2(st.ID); err != nil {
+		return nil, nil, conflict(err)
+	}
+	member, err := cg.ContainsPID(st.ID, st.PID)
+	if err != nil {
+		return nil, nil, conflict(err)
+	}
+	if !member || !state.PIDIdentityOK(st) {
+		return nil, nil, conflict(errors.New("original launcher is outside its task cgroup"))
+	}
+	self, err := cg.ContainsPID(st.ID, os.Getpid())
+	if err != nil {
+		return nil, nil, conflict(err)
+	}
+	if self {
+		return nil, nil, conflict(errors.New("snapshot worker is in the guest cgroup"))
+	}
+	requested, err := cg.FreezeRequested(st.ID)
+	if err != nil {
+		return nil, nil, conflict(err)
+	}
+	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if requested {
+		if err := cg.WaitFrozen(wait, st.ID); err != nil {
+			return nil, nil, conflict(err)
+		}
+		return cg, nil, nil
+	}
+	thaw := func() error { return cg.Thaw(st.ID) }
+	if err := cg.FreezeAndWait(wait, st.ID); err != nil {
+		return nil, nil, conflict(errors.Join(err, thaw()))
+	}
+	return cg, thaw, nil
+}
+
+func copyFrozenRootfs(ctx context.Context, cg *cgroup.Manager, st *state.ContainerState, src, dst string) error {
+	verify := func() error {
+		if cg == nil {
+			return nil // runtime and lifecycle locks exclude writers to a stopped disk
+		}
+		frozen, err := cg.Frozen(st.ID)
+		if err != nil {
+			return err
+		}
+		member, err := cg.ContainsPID(st.ID, st.PID)
+		if err != nil {
+			return err
+		}
+		if !frozen || !member || !state.PIDIdentityOK(st) {
+			return fmt.Errorf("%w: guest freezer or process changed during raw disk capture", ErrSnapshotInUse)
+		}
+		return nil
+	}
+	if err := verify(); err != nil {
+		return err
+	}
+	if err := image.CloneRootfs(ctx, src, dst); err != nil {
+		return err
+	}
+	return verify()
 }
 
 // ListEventSnapshots lists all event snapshots recorded for a task.

@@ -175,6 +175,22 @@ func (s *Session) Stdin() io.WriteCloser {
 	return w
 }
 
+// WriteStdin bounds both the wait for the console and the pipe write.
+func (s *Session) WriteStdin(ctx context.Context, p []byte, timeout time.Duration) error {
+	w := s.stdinWriter()
+	if w == nil {
+		return ErrNoStdin
+	}
+	if _, ok := w.writer.(interface{ SetWriteDeadline(time.Time) error }); !ok {
+		return errors.ErrUnsupported
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	_, err := w.write(ctx, p, deadline, false)
+	return err
+}
+
 func (s *Session) stdinWriter() *sessionStdin {
 	s.stdinMu.Lock()
 	defer s.stdinMu.Unlock()
@@ -188,12 +204,12 @@ type sessionStdin struct {
 }
 
 func (w *sessionStdin) Write(p []byte) (int, error) {
-	return w.write(context.Background(), p, time.Time{})
+	return w.write(context.Background(), p, time.Time{}, false)
 }
 
 func (w *sessionStdin) Close() error { return w.writer.Close() }
 
-func (w *sessionStdin) write(ctx context.Context, p []byte, deadline time.Time) (int, error) {
+func (w *sessionStdin) write(ctx context.Context, p []byte, deadline time.Time, markerScript bool) (int, error) {
 	select {
 	case w.session.stdinSem <- struct{}{}:
 		defer func() { <-w.session.stdinSem }()
@@ -211,7 +227,19 @@ func (w *sessionStdin) write(ctx context.Context, p []byte, deadline time.Time) 
 			if err := pipe.SetWriteDeadline(deadline); err != nil {
 				return 0, fmt.Errorf("set write deadline: %w", err)
 			}
-			defer pipe.SetWriteDeadline(time.Time{})
+			interrupted := make(chan struct{})
+			stop := context.AfterFunc(ctx, func() {
+				_ = pipe.SetWriteDeadline(time.Now())
+				close(interrupted)
+			})
+			defer func() {
+				// Synchronize with cancellation before resetting the deadline
+				// and handing the pipe to the next writer.
+				if !stop() {
+					<-interrupted
+				}
+				_ = pipe.SetWriteDeadline(time.Time{})
+			}()
 		}
 	}
 	n, err := w.writer.Write(p)
@@ -219,7 +247,10 @@ func (w *sessionStdin) write(ctx context.Context, p []byte, deadline time.Time) 
 		if err == nil {
 			err = io.ErrShortWrite
 		}
-		if n > 0 {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		if markerScript && n > 0 {
 			w.desynchronized = true
 			err = errors.Join(err, ErrStdinDesynchronized)
 		}
@@ -488,7 +519,7 @@ func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, e
 	script := fmt.Sprintf("\necho %q\n%s\necho \"__PVM_E_%s__:$?\"\n", begin, cmd, token)
 	writeCtx, cancel := context.WithTimeout(ctx, timeout)
 	deadline, _ := writeCtx.Deadline()
-	_, err = w.write(writeCtx, []byte(script), deadline)
+	_, err = w.write(writeCtx, []byte(script), deadline, true)
 	cancel()
 	if err != nil {
 		return nil, fmt.Errorf("console: stdin write: %w", err)

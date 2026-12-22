@@ -152,11 +152,37 @@ func ConvertToQcow2(ctx context.Context, srcPath, destPath string, opt OverlayOp
 	if err := checkNotInChain(src, absSrc, absDst); err != nil {
 		return err
 	}
-	virtualSize := src.Size()
-	if virtualSize == 0 {
+	if src.Size() == 0 {
 		return fmt.Errorf("cow: convert: source %s has zero size", absSrc)
 	}
+	size := int64(src.Size())
+	return writeQcow2(ctx, io.NewSectionReader(src, 0, size), size, srcMode, absDst, opt)
+}
 
+// ConvertStreamToQcow2 materializes exactly size bytes of a stable guest disk
+// stream as a standalone qcow2 image. A truncated stream leaves dest untouched.
+func ConvertStreamToQcow2(ctx context.Context, src io.Reader, size int64, mode os.FileMode, dest string) error {
+	if size <= 0 {
+		return fmt.Errorf("cow: convert: invalid stream size %d", size)
+	}
+	if err := validatePath(dest); err != nil {
+		return err
+	}
+	absDst, err := filepath.Abs(dest)
+	if err != nil {
+		return fmt.Errorf("cow: resolve dest: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(absDst), 0755); err != nil {
+		return fmt.Errorf("cow: create dest dir: %w", err)
+	}
+	return writeQcow2(ctx, src, size, mode, absDst, ConvertDefaultOpt)
+}
+
+func writeQcow2(ctx context.Context, src io.Reader, size int64, srcMode os.FileMode, absDst string, opt OverlayOpt) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	virtualSize := uint64(size)
 	if opt.ClusterBits == 0 {
 		opt.ClusterBits = clusterBits
 	}
@@ -232,34 +258,12 @@ func ConvertToQcow2(ctx context.Context, srcPath, destPath string, opt OverlayOp
 		if rem := virtualSize - off; rem < n {
 			n = rem
 		}
-		// Round n UP to a cluster so the last partial cluster still writes as a
-		// full cluster when the virtual size allows it (data beyond virtualSize
-		// is never read; padding with zeros preserves the tail cluster's
-		// in-range bytes).
-		if r := n % cs; r != 0 {
-			pad := cs - r
-			// Zero the padding region explicitly so stale buf bytes don't leak.
-			clear(buf[n : n+pad])
-			n += pad
-		}
-		// Never write past the DEST virtual size: WriteAt rejects guest
-		// offsets beyond hdr.size, so a non-cluster-aligned RAW source (e.g.
-		// 3*cs + 100 bytes) would otherwise fail on its final cluster. The
-		// tail cluster is written only up to the virtual-size boundary; the
-		// partial write takes the CoW path, which zero-fills the remainder
-		// (standalone dest has no backing).
+		// Only write up to the virtual-size boundary of a partial tail cluster.
 		end := off + n
-		if end > virtualSize {
-			end = virtualSize
-		}
 		chunk := buf[:n]
-		m, err := src.ReadAt(chunk, int64(off))
-		if err != nil && err != io.EOF {
+		if _, err := io.ReadFull(src, chunk); err != nil {
 			closeAndCleanup()
 			return fmt.Errorf("cow: convert: read src at %#x: %w", off, err)
-		}
-		if uint64(m) < n {
-			clear(chunk[m:])
 		}
 		// Write cluster-by-cluster, skipping all-zero clusters.
 		for c := off; c < end; c += cs {

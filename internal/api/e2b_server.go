@@ -710,7 +710,7 @@ func newE2BServer(runClusterWorker bool) (*echo.Echo, error) {
 		}
 		release := taskLock(id)
 		defer release()
-		snap, err := snapshot.CreateEventSnapshotWithOptions(id, req.EventID, req.AuditHash, req.Metadata,
+		snap, err := snapshot.CreateEventSnapshotContext(c.Request().Context(), id, req.EventID, req.AuditHash, req.Metadata,
 			snapshot.SnapshotOptions{FilesystemOnly: req.FilesystemOnly, TTL: ttl, Tenant: contextString(c, "tenant")})
 		if err != nil {
 			if errors.Is(err, snapshot.ErrSnapshotInUse) {

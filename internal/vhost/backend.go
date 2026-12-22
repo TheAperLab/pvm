@@ -64,10 +64,15 @@ func startGoServer(containerID string, imagePath string, readOnly bool) (string,
 		return "", nil, err
 	}
 	var be cow.WritableBackend
+	var writable *snapshotBackend
 	if readOnly {
 		be, err = cow.OpenReadOnly(imagePath)
 	} else {
 		be, err = cow.OpenWritable(imagePath)
+		if err == nil {
+			writable = &snapshotBackend{WritableBackend: be}
+			be = writable
+		}
 	}
 	if err != nil {
 		return "", nil, fmt.Errorf("vhost: open image: %w", err)
@@ -78,11 +83,18 @@ func startGoServer(containerID string, imagePath string, readOnly bool) (string,
 		return "", nil, fmt.Errorf("vhost: blk device: %w", err)
 	}
 	var gate *os.File
+	var closeSnapshots func()
 	if !readOnly {
 		gate, err = openDiskGate(containerID)
 		if err != nil {
 			be.Close()
 			return "", nil, fmt.Errorf("vhost: open disk gate: %w", err)
+		}
+		closeSnapshots, err = serveDiskSnapshots(filepath.Dir(socketPath), writable)
+		if err != nil {
+			_ = gate.Close()
+			be.Close()
+			return "", nil, fmt.Errorf("vhost: serve disk snapshots: %w", err)
 		}
 		dev.SetBatchLock(func() (func(), error) {
 			if err := flockDisk(gate, syscall.LOCK_SH); err != nil {
@@ -94,21 +106,26 @@ func startGoServer(containerID string, imagePath string, readOnly bool) (string,
 	srv, err := vu.Serve(socketPath, dev)
 	if err != nil {
 		if gate != nil {
+			closeSnapshots()
 			_ = gate.Close()
 		}
 		be.Close()
 		return "", nil, fmt.Errorf("vhost: serve: %w", err)
 	}
-	return socketPath, &goBackend{srv: srv, be: be, gate: gate}, nil
+	return socketPath, &goBackend{srv: srv, be: be, gate: gate, closeSnapshots: closeSnapshots}, nil
 }
 
 type goBackend struct {
-	srv  *vu.Server
-	be   cow.WritableBackend
-	gate *os.File
+	srv            *vu.Server
+	be             cow.WritableBackend
+	gate           *os.File
+	closeSnapshots func()
 }
 
 func (g *goBackend) Close() error {
+	if g.closeSnapshots != nil {
+		g.closeSnapshots()
+	}
 	err := g.srv.Close()
 	if berr := g.be.Close(); err == nil {
 		err = berr
@@ -123,7 +140,7 @@ func (g *goBackend) Close() error {
 // snapshot readers in another process.
 func SupportsLiveSnapshot(backend io.Closer) bool {
 	g, ok := backend.(*goBackend)
-	return ok && g.gate != nil
+	return ok && g.closeSnapshots != nil
 }
 
 // QuiesceDisk waits for the current request batch and excludes further I/O

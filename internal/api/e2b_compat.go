@@ -980,6 +980,11 @@ func forkE2BSandbox(autoMgr *lifecycle.Manager) echo.HandlerFunc {
 		}
 		release := taskLock(id)
 		defer release()
+		unlockLifecycle, err := state.LockLifecycle(id)
+		if err != nil {
+			return e2bError(c, http.StatusConflict, err)
+		}
+		defer unlockLifecycle()
 		st, err := state.LoadState(id)
 		tenant := contextString(c, "tenant")
 		if err != nil || (tenant != "" && tenant != st.Tenant) {
@@ -1059,6 +1064,7 @@ func forkE2BSandbox(autoMgr *lifecycle.Manager) echo.HandlerFunc {
 			return e2bError(c, http.StatusInternalServerError, err)
 		}
 		defer checkpoint.Close()
+		unlockLifecycle()
 		release()
 		base = fmt.Sprintf("/proc/self/fd/%d", checkpoint.Fd())
 		results := make([]result, 0, count)

@@ -1915,40 +1915,43 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 	if d, err := time.ParseDuration(s.Budget.MaxWallTime); err == nil {
 		st.Deadline = time.Now().Add(d)
 	}
-	restore := st.OverlayRestore
-	st.ReuseOverlay = false
-	st.OverlayRestore = nil
-	_ = st.Transition(state.StatusRunning, state.ActorController, "agent loop started")
-	if err := state.SaveState(taskID, st); err != nil {
+	failStartup := func(err error) error {
 		if p != nil && p.Cmd != nil && p.Cmd.Process != nil {
 			_ = p.Cmd.Process.Kill()
 			_ = m.Launcher.Wait(p)
 		}
 		cleanupVolumes()
-		st.ReuseOverlay = reuseOverlay
-		st.OverlayRestore = restore
-		_ = st.Transition(state.StatusFailed, state.ActorController, "persist running state: "+err.Error())
-		_ = state.SaveState(taskID, st)
-		return fmt.Errorf("container: persist running state: %w", err)
+		_ = st.Transition(state.StatusFailed, state.ActorController, err.Error())
+		return errors.Join(err, state.SaveState(taskID, st))
+	}
+	if !reuseOverlay {
+		_ = st.Transition(state.StatusRunning, state.ActorController, "agent loop started")
+	}
+	if err := state.SaveState(taskID, st); err != nil {
+		return failStartup(fmt.Errorf("container: persist launched task state: %w", err))
 	}
 	// Stage 2 inherits the verified cgroup and starts after state and audit publication.
 	jailEnv.SignalReady()
 	if s.Budget.MaxWallTime != "" && !st.Deadline.IsZero() {
 		go m.watchDeadline(ctx, taskID, st.Deadline)
 	}
-	// The task is now authoritatively Running with its task:start evidence
-	// on disk: the overlay is a live task artifact, not half-provisioned
-	// state — the deferred removal above must leave it alone from here on.
+	// The booted guest owns the overlay from here on, including on hook failure.
 	overlayCommitted = true
 	if err := RunPostStartHook(ctx, taskID, s.Lifecycle.PostStart); err != nil {
-		_ = st.Transition(state.StatusFailed, state.ActorController, "post_start hook failed: "+err.Error())
-		_ = state.SaveState(taskID, st)
-		if p != nil && p.Cmd != nil && p.Cmd.Process != nil {
-			_ = p.Cmd.Process.Kill()
-			_ = m.Launcher.Wait(p)
+		return failStartup(fmt.Errorf("post_start hook failed: %w", err))
+	}
+	if reuseOverlay {
+		// Publish Running together with consumption of the handoff. A failed
+		// startup or state write leaves the restored disk available for retry.
+		restore := st.OverlayRestore
+		st.ReuseOverlay = false
+		st.OverlayRestore = nil
+		_ = st.Transition(state.StatusRunning, state.ActorController, "agent loop started")
+		if err := state.SaveState(taskID, st); err != nil {
+			st.ReuseOverlay = true
+			st.OverlayRestore = restore
+			return failStartup(fmt.Errorf("container: persist running state: %w", err))
 		}
-		cleanupVolumes()
-		return err
 	}
 
 	if m.OnProvisioned != nil {

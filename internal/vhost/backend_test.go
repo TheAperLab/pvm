@@ -1,8 +1,10 @@
 package vhost
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +15,55 @@ import (
 
 	"uml-container/internal/state"
 )
+
+func TestDiskSnapshotRetainsUnsentBlocksAfterGateRelease(t *testing.T) {
+	useTempState(t)
+	t.Setenv("PVM_VHOST_BACKEND", "")
+	img := filepath.Join(t.TempDir(), "base.img")
+	original := bytes.Repeat([]byte{0x41}, 4<<20)
+	if err := os.WriteFile(img, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, backend, err := StartBlk("task", img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	release, err := QuiesceDisk(ctx, "task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, size, err := OpenDiskSnapshot(ctx, "task")
+	release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close()
+	g := backend.(*goBackend)
+	if err := flockDisk(g.gate, syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		t.Fatalf("guest could not acquire the gate during capture: %v", err)
+	}
+	// Overwrite an unread chunk twice, including a write spanning its boundary.
+	off := int64(len(original) - snapshotChunk - 1)
+	for _, p := range [][]byte{[]byte("changed"), []byte("rewritten")} {
+		if _, err := g.be.WriteAt(p, off); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := flockDisk(g.gate, syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(view)
+	if err != nil || size != int64(len(original)) || !bytes.Equal(got, original) {
+		t.Fatalf("snapshot changed during guest writes: received %d/%d bytes, error %v", len(got), size, err)
+	}
+	live := make([]byte, len("rewritten"))
+	if _, err := g.be.ReadAt(live, off); err != nil || string(live) != "rewritten" {
+		t.Fatalf("live disk contains %q: %v", live, err)
+	}
+}
 
 func TestQuiesceDiskWaitsForWriter(t *testing.T) {
 	useTempState(t)

@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/labstack/echo/v4"
@@ -49,6 +50,8 @@ var pendingRestarts sync.Map
 var restartSlots = make(chan struct{}, 2)
 var maintenanceSlots = make(chan struct{}, 4)
 var deadlineSlots = make(chan struct{}, 8)
+var freezerSlots = make(chan struct{}, 4)
+var freezerCursor atomic.Uint64
 var pendingBudgetIncidents sync.Map
 var budgetIncidentSlots = make(chan struct{}, 4)
 
@@ -158,11 +161,16 @@ var (
 // sweepDeadlines applies every expiry rule once.
 func sweepDeadlines(autoMgr *lifecycle.Manager) {
 	states, err := state.ListAll()
-	if err != nil {
+	if err != nil || len(states) == 0 {
 		return
 	}
 	now := time.Now().UTC()
-	for _, st := range states {
+	// Resume after the last queued freezer job so repeatedly slow tasks
+	// cannot take the first slots on every sweep.
+	start := int(freezerCursor.Load() % uint64(len(states)))
+	for offset := range states {
+		i := (start + offset) % len(states)
+		st := states[i]
 		if st == nil {
 			continue
 		}
@@ -173,7 +181,9 @@ func sweepDeadlines(autoMgr *lifecycle.Manager) {
 		}
 		checkNetworkBudget(st, budgetMB)
 		if st.E2BSandbox && clusterFreezePending(st.ID) {
-			queueDeadlineWork(st.ID, func(bool) { reconcileClusterFreeze(autoMgr, st.ID) })
+			if queueTaskWork(freezerSlots, st.ID, func() { reconcileClusterFreeze(autoMgr, st.ID) }) {
+				freezerCursor.Store(uint64(i + 1))
+			}
 			continue
 		}
 		if st.Status == state.StatusResuming {
@@ -191,7 +201,17 @@ func sweepDeadlines(autoMgr *lifecycle.Manager) {
 			continue
 		}
 		if !st.Deadline.IsZero() && now.After(st.Deadline) {
-			queueDeadlineWork(st.ID, func(hook bool) { applySandboxDeadline(autoMgr, st.ID, now, hook) })
+			if st.E2BAutoPause {
+				if st.Status == state.StatusRunning && state.PIDIdentityOK(st) {
+					if queueTaskWork(freezerSlots, st.ID, func() {
+						applySandboxDeadline(autoMgr, st.ID, now, true, false)
+					}) {
+						freezerCursor.Store(uint64(i + 1))
+					}
+				}
+			} else {
+				queueDeadlineWork(st.ID, func(hook bool) { applySandboxDeadline(autoMgr, st.ID, now, false, hook) })
+			}
 			continue
 		}
 		if s != nil && st.Status == state.StatusRunning {
@@ -315,22 +335,29 @@ func queueDeadlineWork(id string, work func(runHook bool)) {
 }
 
 func queueMaintenance(id string, work func()) {
+	queueTaskWork(maintenanceSlots, id, work)
+}
+
+// queueTaskWork leaves work for the next sweep when all slots are busy.
+func queueTaskWork(slots chan struct{}, id string, work func()) bool {
 	release := takeTaskLock(id, true)
 	if release == nil {
-		return
+		return false
 	}
 	root := state.Root()
 	select {
-	case maintenanceSlots <- struct{}{}:
+	case slots <- struct{}{}:
 		go func() {
 			defer release()
-			defer func() { <-maintenanceSlots }()
+			defer func() { <-slots }()
 			if state.Root() == root {
 				work()
 			}
 		}()
+		return true
 	default:
 		release()
+		return false
 	}
 }
 
@@ -470,12 +497,19 @@ func runPreStop(ctx context.Context, st *state.ContainerState) {
 	}
 }
 
-func applySandboxDeadline(autoMgr *lifecycle.Manager, id string, now time.Time, runHook bool) {
+func applySandboxDeadline(autoMgr *lifecycle.Manager, id string, now time.Time, autoPause, runHook bool) {
+	if autoPause {
+		unlock, err := state.LockLifecycle(id)
+		if err != nil {
+			return
+		}
+		defer unlock()
+	}
 	st, err := state.LoadState(id)
 	if err != nil || st.Status.Terminal() || st.Deadline.IsZero() || !now.After(st.Deadline) {
 		return
 	}
-	if st.Status == state.StatusResuming {
+	if st.Status == state.StatusResuming || st.E2BAutoPause != autoPause {
 		return
 	}
 	if err := expireSandbox(autoMgr, st, runHook, false); err != nil {

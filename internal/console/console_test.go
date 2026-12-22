@@ -12,6 +12,41 @@ import (
 	"time"
 )
 
+func TestWriteStdinCancellationReleasesBlockedPipe(t *testing.T) {
+	sess := newSession("blocked-input", defaultRingSize)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	sess.SetStdin(w)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- sess.WriteStdin(ctx, make([]byte, 1<<20), 10*time.Second) }()
+	// Seeing the first byte proves the write is in progress. Leave the rest
+	// unread so cancellation must interrupt the blocked write itself.
+	if err := r.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(r, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("blocked write returned %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancellation did not release the blocked write")
+	}
+	if len(sess.stdinSem) != 0 {
+		t.Fatal("canceled request still owns stdin")
+	}
+}
+
 func TestExecMarkerProtocol(t *testing.T) {
 	m := &Manager{sessions: map[string]*Session{}}
 	sess := m.Attach("t-1")

@@ -648,13 +648,12 @@ type envdProcessSelector struct {
 	Tag string `json:"tag"`
 }
 
-func (input envdInput) writeTo(w io.Writer) error {
+func (input envdInput) writeTo(ctx context.Context, sess *console.Session) error {
 	data := input.Stdin
 	if input.PTY != nil {
 		data = input.PTY
 	}
-	_, err := w.Write(data)
-	return err
+	return sess.WriteStdin(ctx, data, envdWriteTimeout)
 }
 
 func envdSendInput(w http.ResponseWriter, r *http.Request, task string) {
@@ -671,7 +670,7 @@ func envdSendInput(w http.ResponseWriter, r *http.Request, task string) {
 		envdError(w, http.StatusNotFound, "console process not found")
 		return
 	}
-	if err := req.Input.writeTo(sess.Stdin()); err != nil {
+	if err := req.Input.writeTo(r.Context(), sess); err != nil {
 		envdError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -684,7 +683,6 @@ func envdStreamInput(w http.ResponseWriter, r *http.Request, task string) {
 		envdError(w, http.StatusNotFound, "console process not found")
 		return
 	}
-	stdin := sess.Stdin()
 	response := http.NewResponseController(w)
 	_ = response.EnableFullDuplex()
 	prepareEnvdStream(w)
@@ -725,7 +723,7 @@ func envdStreamInput(w http.ResponseWriter, r *http.Request, task string) {
 		case !started && event.Start != nil && event.Start.Process.PID == 1 && event.Start.Process.Tag == "" && event.Data == nil:
 			started = true
 		case started && event.Start == nil && event.Data != nil:
-			if err := event.Data.Input.writeTo(stdin); err != nil {
+			if err := event.Data.Input.writeTo(r.Context(), sess); err != nil {
 				end("unavailable", err.Error())
 				return
 			}
@@ -758,7 +756,7 @@ func envdProcessStdin(w http.ResponseWriter, r *http.Request, task string) {
 	if err != nil {
 		raw = []byte(req.Data) // tolerate literal input
 	}
-	if _, werr := sess.Stdin().Write(raw); werr != nil {
+	if werr := sess.WriteStdin(r.Context(), raw, envdWriteTimeout); werr != nil {
 		envdError(w, http.StatusInternalServerError, werr.Error())
 		return
 	}

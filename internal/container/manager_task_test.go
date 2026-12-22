@@ -29,6 +29,8 @@ func TestStartTaskUsesAndCompactsAuthorizedRestoredOverlay(t *testing.T) {
 	s := minimalSpec(base)
 	s.Kernel.UseVhostBlk = true
 	s.Workspace.CompactOnExit = true
+	s.Lifecycle.PostStart = "true"
+	launcher.postStart = &postStartConsole{}
 	id := s.Runtime.Name
 	if err := mgr.StartTask(ctx, id, s); err != nil {
 		t.Fatal(err)
@@ -59,8 +61,21 @@ func TestStartTaskUsesAndCompactsAuthorizedRestoredOverlay(t *testing.T) {
 	if err := mgr.StartTask(ctx, id, &different); !errors.Is(err, snapshot.ErrSpecMismatch) || launcher.kernel != "" {
 		t.Fatalf("launch with changed base reached %q, error %v", launcher.kernel, err)
 	}
+	launcher.postStart.fail = true
+	if err := mgr.StartTask(ctx, id, s); err == nil || !strings.Contains(err.Error(), "post_start hook failed") {
+		t.Fatalf("launch with failing post-start hook returned %v", err)
+	}
+	st, err := state.LoadState(id)
+	if err != nil || st.Status != state.StatusFailed || !st.ReuseOverlay || st.OverlayRestore == nil {
+		t.Fatalf("failed launch lost the restored-disk handoff: %+v, %v", st, err)
+	}
+	launcher.postStart.fail = false
 	if err := mgr.StartTask(ctx, id, s); err != nil {
 		t.Fatal(err)
+	}
+	st, err = state.LoadState(id)
+	if err != nil || st.ReuseOverlay || st.OverlayRestore != nil {
+		t.Fatalf("successful launch did not consume the restored-disk handoff: %+v, %v", st, err)
 	}
 	restored, err := cow.OpenReadOnly(overlay)
 	if err != nil {
@@ -93,17 +108,48 @@ func TestStartTaskUsesAndCompactsAuthorizedRestoredOverlay(t *testing.T) {
 
 // trackingLauncher records the kernel/args it was started with and never blocks.
 type trackingLauncher struct {
-	kernel string
-	args   []string
-	pid    int
+	kernel    string
+	args      []string
+	pid       int
+	postStart *postStartConsole
 }
 
 func (t *trackingLauncher) Start(ctx context.Context, kernel string, args []string, logFile io.Writer) (int, *uml.Process, error) {
 	t.kernel = kernel
 	t.args = args
-	return t.pid, &uml.Process{}, nil
+	p := &uml.Process{}
+	if t.postStart != nil {
+		t.postStart.out, _ = ctx.Value(uml.KeyConsoleTee).(io.Writer)
+		p.Stdin = t.postStart
+	}
+	return t.pid, p, nil
 }
 func (t *trackingLauncher) Wait(*uml.Process) error { return nil }
+
+type postStartConsole struct {
+	out  io.Writer
+	fail bool
+}
+
+func (c *postStartConsole) Write(p []byte) (int, error) {
+	if c.out == nil {
+		return 0, io.ErrClosedPipe
+	}
+	lines := strings.Split(string(p), "\n")
+	if len(lines) != 5 {
+		return 0, io.ErrUnexpectedEOF
+	}
+	status := "0"
+	if c.fail && lines[2] == "true" {
+		status = "1"
+	}
+	marker := func(line string) string { return strings.Trim(strings.TrimPrefix(line, "echo "), `"`) }
+	output := marker(lines[1]) + "\n" + strings.Replace(marker(lines[3]), "$?", status, 1) + "\n"
+	_, err := io.WriteString(c.out, output)
+	return len(p), err
+}
+
+func (c *postStartConsole) Close() error { return nil }
 
 func newTestManager(t *testing.T) (*Manager, *trackingLauncher) {
 	t.Helper()
