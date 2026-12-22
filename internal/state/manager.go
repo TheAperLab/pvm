@@ -170,10 +170,14 @@ type ContainerState struct {
 	Deadline    time.Time    `json:"deadline,omitempty"`
 
 	// runtime linkage (filled during provisioning)
-	VolumeBindings []VolumeBinding `json:"volume_bindings,omitempty"`
-	NetworkTap     string          `json:"network_tap,omitempty"`
-	Bridge         string          `json:"bridge,omitempty"`
-	GatewayIP      string          `json:"gateway_ip,omitempty"`
+	ActiveOverlay string `json:"active_overlay,omitempty"`
+	// ReuseOverlay keeps a restored vhost overlay through the next launch.
+	ReuseOverlay         bool            `json:"reuse_overlay,omitempty"`
+	VolumeBindings       []VolumeBinding `json:"volume_bindings,omitempty"`
+	VolumesSurviveDetach bool            `json:"volumes_survive_detach,omitempty"`
+	NetworkTap           string          `json:"network_tap,omitempty"`
+	Bridge               string          `json:"bridge,omitempty"`
+	GatewayIP            string          `json:"gateway_ip,omitempty"`
 
 	mu sync.Mutex `json:"-"`
 }
@@ -347,6 +351,10 @@ func (s *ContainerState) snapshotLocked() *ContainerState {
 		NetworkTap:      s.NetworkTap,
 		Bridge:          s.Bridge,
 		GatewayIP:       s.GatewayIP,
+
+		ActiveOverlay:        s.ActiveOverlay,
+		ReuseOverlay:         s.ReuseOverlay,
+		VolumesSurviveDetach: s.VolumesSurviveDetach,
 	}
 	if len(s.Metadata) > 0 {
 		cp.Metadata = make(map[string]string, len(s.Metadata))

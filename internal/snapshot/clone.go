@@ -50,11 +50,9 @@ func Clone(sourceID, newID string) error {
 
 	cloneMu.Lock()
 	defer cloneMu.Unlock()
-	eventSnapshotMu.Lock()
-	defer eventSnapshotMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	unlock, err := lockCloneFiles(ctx)
+	unlock, err := lockSnapshotFiles(ctx)
 	if err != nil {
 		return err
 	}

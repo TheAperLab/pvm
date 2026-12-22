@@ -1,12 +1,17 @@
 package snapshot
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
+	"uml-container/internal/cow"
+	"uml-container/internal/fsjson"
+	"uml-container/internal/spec"
 	"uml-container/internal/state"
 )
 
@@ -254,5 +259,140 @@ func TestEventRawDiskSnapshotRetainsCapturedBytes(t *testing.T) {
 	got, err = os.ReadFile(live)
 	if err != nil || string(got) != "before" {
 		t.Fatalf("rollback data = %q, err = %v", got, err)
+	}
+}
+
+func TestEventSnapshotCapturesWritableVhostOverlay(t *testing.T) {
+	old := state.Root()
+	state.SetRoot(t.TempDir())
+	t.Cleanup(func() { state.SetRoot(old) })
+
+	for _, custom := range []bool{false, true} {
+		name := "default"
+		if custom {
+			name = "custom"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir, err := state.ContainerDir(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			base := filepath.Join(dir, "rootfs.img")
+			live := filepath.Join(dir, "rootfs.qcow2")
+			task := spec.TaskSpec{}
+			task.Kernel.UseVhostBlk = true
+			task.Workspace.BaseImage = base
+			task.Workspace.RootfsSizeMB = 1
+			st := &state.ContainerState{ID: name, Status: state.StatusReady}
+			if custom {
+				live = filepath.Join(dir, "custom.qcow2")
+				task.Workspace.Overlay = live
+				st.ActiveOverlay = live
+			}
+			if err := state.SaveState(name, st); err != nil {
+				t.Fatal(err)
+			}
+			if err := fsjson.Write(filepath.Join(dir, "spec.json"), task); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(base, make([]byte, 1<<20), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := cow.CreateOverlay(context.Background(), base, live); err != nil {
+				t.Fatal(err)
+			}
+			write := func(value string) {
+				t.Helper()
+				disk, err := cow.OpenWritable(live)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer disk.Close()
+				if _, err := disk.WriteAt([]byte(value), 0); err != nil {
+					t.Fatal(err)
+				}
+			}
+			read := func(path, want string) {
+				t.Helper()
+				disk, err := cow.OpenReadOnly(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer disk.Close()
+				out := make([]byte, len(want))
+				if _, err := disk.ReadAt(out, 0); err != nil || string(out) != want {
+					t.Fatalf("read %s = %q, %v; want %q", path, out, err, want)
+				}
+			}
+
+			write("captured")
+			snap, err := CreateEventSnapshotWithOptions(name, "disk", "", nil, SnapshotOptions{FilesystemOnly: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			write("new data")
+			read(snap.DiskOverlay, "captured")
+			if err := Rollback(name, snap.ID); err != nil {
+				t.Fatal(err)
+			}
+			read(live, "captured")
+			rolledBack, err := state.LoadState(name)
+			if err != nil || rolledBack.ActiveOverlay != live || !rolledBack.ReuseOverlay {
+				t.Fatalf("restored overlay state = %+v, %v", rolledBack, err)
+			}
+		})
+	}
+}
+
+func TestRawRollbackProtectsCloneBacking(t *testing.T) {
+	old := state.Root()
+	state.SetRoot(t.TempDir())
+	t.Cleanup(func() { state.SetRoot(old) })
+	const task = "parent"
+	if err := state.SaveState(task, &state.ContainerState{ID: task, Status: state.StatusReady}); err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Join(state.Root(), task, "rootfs.img")
+	if err := os.WriteFile(base, []byte("first"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := CreateEventSnapshotWithOptions(task, "disk", "", nil, SnapshotOptions{FilesystemOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(base, []byte("later"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Clone(task, "dependent"); err != nil {
+		t.Fatal(err)
+	}
+	if err := RollbackWithForce(task, snap.ID, true); !errors.Is(err, ErrHasClones) {
+		t.Fatalf("rollback with dependent clone = %v", err)
+	}
+	data, err := os.ReadFile(base)
+	if err != nil || string(data) != "later" {
+		t.Fatalf("clone backing = %q, %v", data, err)
+	}
+}
+
+func TestWithSnapshotFilesHonorsExternalLock(t *testing.T) {
+	old := state.Root()
+	state.SetRoot(t.TempDir())
+	t.Cleanup(func() { state.SetRoot(old) })
+	lock, err := os.OpenFile(filepath.Join(state.Root(), ".clone.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if err := WithSnapshotFiles(ctx, func() error {
+		t.Fatal("snapshot files were accessed under a conflicting file lock")
+		return nil
+	}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiting on snapshot file lock: %v", err)
 	}
 }

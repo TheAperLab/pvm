@@ -29,7 +29,7 @@ sudo systemctl enable --now agentpvm-api agentpvm-webui
 
 `API_SECRET` 未设置时 API 服务器拒绝启动。其余变量见 `pvm.env.example` 内注释。
 
-前置要求：Linux + Go 1.23+（`go.mod` 最低版本）；UML 内核由控制器自行管理。
+前置要求：Linux + Go 1.23+（`go.mod` 最低版本）；UML 内核由控制器自行管理。源码缺少生成产物时，安装和升级会调用 Node.js 及 pnpm 或 npm 构建 WebUI，并使用 clang、LLVM 和 libbpf 头文件编译 eBPF。
 
 其他子命令：
 
@@ -119,21 +119,21 @@ deploy/
 - TaskSpec 可设置 `workspace.rootfs_size_mb`、`[runtime.io]` 中的 `read_bps`、`write_bps`、`read_iops`、`write_iops`，以及 `lifecycle.reclaim_memory_mb`、`lifecycle.reclaim_after`。扩容使用私有 ext4 副本，需要 `resize2fs`。I/O 限额使用本地块设备上的 UML ubd 和 cgroup v2。回收使用支持 `memory.reclaim` 的宿主内核。
 - E2B 创建支持 `rootfsSize`、`restartPolicy=on-failure`、`restartLimit`、`postStart` 和 `preStop`。重启使用同一节点和可写盘，按退避消耗总重试预算。TaskSpec 的 `lifecycle.post_start` 和 `lifecycle.pre_stop` 同样经 guest 控制台执行，结果由 guest 报告。
 - `network.require_policy_ready` 验证 TAP、相应策略链和已配置 DNS 学习代理就绪后再启动 guest。配置 `PVM_DNS_UPSTREAMS` 后，学习器只接受配置中的解析器。TAP 清理失败时会留在状态目录的 `.tap-leases` 隔离列表，清除残留网络规则后可移除对应的 `.quarantine` 或遗留 `.in-use` 文件。
-- TaskSpec 启动时记录卷驱动、挂载路径和宿主设备及 inode。暂停恢复和磁盘回滚会核对记录。已有历史快照若没有卷身份记录，沿用原来的恢复行为。
+- TaskSpec 启动时记录卷驱动、挂载路径和宿主设备及 inode。深度暂停要求卷在最后一次分离后仍保留宿主挂载。恢复和磁盘回滚会核对卷身份记录。已有历史快照若没有卷身份记录，沿用原来的恢复行为。
 - 管理员可通过 `PUT /api/tasks/:id/live-volumes/:volume` 挂载已配置的 NFSv4 导出，默认只读，并用 `DELETE` 卸载。guest 需要网络连通性、NFSv4 内核支持和 `mount.nfs`。API 返回 guest 报告的挂载结果。管理员可通过 `GET /api/storage/s3/:volume?key=...` 获得配置桶及前缀下的五分钟 HTTPS 读取链接。宿主需要 AWS CLI 和该前缀的读取权限。
 - 模板分页保留数组响应，并通过 `X-Total-Count`、`X-Next-Offset` 传回页信息。构建状态包含构建 ID、阶段和失败阶段。可用 `OTEL_EXPORTER_OTLP_ENDPOINT` 或 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` 配置 HTTP/JSON 追踪，并用 `PVM_LIFECYCLE_WEBHOOK_URL` 启用带幂等键的生命周期通知。
 - `POST /api/tasks/:id/mcp` 提供只读状态、快照和指标。用 `PVM_MCP_ENABLED=1` 全局启用，或在 E2B 创建请求中提供 `mcp` 配置。请求使用任务 API 的认证及租户约束。
 
 ## 共享存储和 Kubernetes 灰度
 
-每个实例通过 `PVM_CLUSTER_ROOT` 使用同一受信任的共享目录。共享文件系统必须支持跨节点 `flock`、原子重命名与目录同步。目录对集群服务账户可写，权限设为 0700 或 0770。每个 worker 需要唯一的 `PVM_CLUSTER_WORKER_ID`、并发运行槽位 `PVM_CLUSTER_SLOTS`、本机 UML 内核和可写 cgroup v2。所有参与同一任务的 worker 使用相同架构。
+每个实例通过 `PVM_CLUSTER_ROOT` 使用同一受信任的共享目录。共享文件系统必须支持跨节点 `flock`、原子重命名与目录同步。目录对集群服务账户可写，权限设为 0700 或 0770。systemd 安装由 API 服务注册 worker，WebUI 提供相同的 HTTP 路由。每个 worker 需要唯一的 `PVM_CLUSTER_WORKER_ID`、并发运行槽位 `PVM_CLUSTER_SLOTS`、本机 UML 内核和可写 cgroup v2。所有参与同一任务的 worker 使用相同架构。
 
 | 管理员 API | 用途 |
 |---|---|
 | `GET /api/cluster` | 查看节点、任务状态、运行节点和 sandbox ID |
 | `POST /api/cluster/jobs` | 提交 `{"template":"…","cpu":1,"memoryMB":512}`，发布并校验模板磁盘制品 |
 | `PUT /api/cluster/nodes/:id` | 用 `{"drain":true}` 停止新调度。故障时先隔离旧节点并确认其 guest 已停止，心跳过期后再提交 `{"fenced":true}` |
-| `POST /api/cluster/jobs/:id/backup` | 通过 cgroup 暂停同节点 guest，生成可校验的磁盘恢复点，然后恢复运行 |
+| `POST /api/cluster/jobs/:id/backup` | guest 关机且宿主确认 cgroup 已清空后生成可校验的磁盘恢复点 |
 | `POST /api/cluster/jobs/:id/park` | guest 正常关机后生成磁盘恢复点并释放节点槽位 |
 | `POST /api/cluster/jobs/:id/resume` | 重新调度已 park 的任务，优先选择其他节点 |
 | `POST /api/cluster/jobs/:id/recover` | 从已隔离节点的最后一个磁盘恢复点重新调度 |

@@ -47,9 +47,9 @@ UMLCTL_LOG=uml.log
 CONSOLE_LOG=/var/lib/uml-container/containers/integration-test/logs/console.log
 
 ROOTFS_REAL=$(realpath ./rootfs.img)
+STATE_DIR=/var/lib/uml-container/containers/integration-test
+CGROUP_DIR=/sys/fs/cgroup/uml/integration-test
 if [ "$ALPINE_ARCH" = aarch64 ]; then
-    STATE_DIR=/var/lib/uml-container/containers/integration-test
-    CGROUP_DIR=/sys/fs/cgroup/uml/integration-test
     if [ -z "${AGENTPVM_BIN:-}" ]; then
         go build -o bin/agentpvm ./cmd/agentpvm
         AGENTPVM_BIN="$(pwd)/bin/agentpvm"
@@ -162,52 +162,33 @@ if [ "$START_RC" -ne 0 ]; then
     sudo cat /var/lib/uml-container/containers/integration-test/state.json 2>/dev/null || echo "(no state.json)"
     echo "---- surviving UML/umlctl processes (STAT+WCHAN show where they are stuck) ----"
     sudo ps -eo pid,ppid,stat,wchan:32,cmd | grep -E 'bin/linux|umlctl' | grep -v grep || echo "(none)"
-    # Kill leftovers (the SIGTERM above may have orphaned guest host-side
-    # processes — they survive Pdeathsig, which only binds monitor->umlctl).
-    # SCOPED cleanup: only the UML kernel process THIS test launched. The
-    # kernel's host PID is recorded in the container's state.json ("pid"
-    # field, written by internal/container Start after Launcher.Start).
-    # Never pkill by the global process name "linux" — that would SIGKILL
-    # unrelated UML instances from other jobs sharing this host.
-    STATE_JSON=/var/lib/uml-container/containers/integration-test/state.json
+    # The recorded PID is the stage-1 launcher for a jailed boot. Also
+    # check its children and this test's cgroup for surviving UML processes.
+    STATE_JSON="$STATE_DIR/state.json"
     UML_PID=$(sudo grep -o '"pid"[[:space:]]*:[[:space:]]*[0-9]\+' "$STATE_JSON" 2>/dev/null | grep -o '[0-9]\+$' || true)
-    if [ -n "$UML_PID" ] && [ "$UML_PID" -gt 0 ] 2>/dev/null; then
-        # Guard against stale state.json / PID reuse: only kill once the
-        # live process's identity is verified — never by a loose cmdline
-        # substring (any process mentioning "bin/linux" in argv would
-        # match). Two constrained checks, either suffices:
-        #   1. canonical /proc/<pid>/exe equals THIS test's kernel binary
-        #      (or the jail re-exec entry that bind-mounts it);
-        #   2. a strict argv contract: argv[0] is exactly the expected
-        #      kernel invocation AND argv carries THIS test's rootfs path.
-        PROC_EXE=$(sudo readlink -f "/proc/$UML_PID/exe" 2>/dev/null || true)
-        JAIL_ENTRY=/tmp/pvm-jails/integration-test/root/pvm/entry
-        ARGV0=$(sudo sh -c 'tr "\0" "\n" < "$1" | head -n1' _ "/proc/$UML_PID/cmdline" 2>/dev/null || true)
-        # Fall back to the raw path when rootfs.img is missing or realpath
-        # fails: under set -e a bare failing substitution would abort the
-        # script here, skipping the identity check and the kill cleanup.
-        ROOTFS_REAL=${ROOTFS_REAL:-./rootfs.img}
-        IS_OURS=0
-        case "$PROC_EXE" in
-            "$KERNEL_REAL"|"$JAIL_ENTRY") IS_OURS=1 ;;
-        esac
-        if [ "$IS_OURS" -eq 0 ] && [ -n "$ARGV0" ] \
-            && { [ "$ARGV0" = "./bin/linux" ] || [ "$ARGV0" = "$JAIL_ENTRY" ]; } \
-            && sudo grep -qazF "$ROOTFS_REAL" "/proc/$UML_PID/cmdline" 2>/dev/null; then
-            IS_OURS=1
-        fi
-        if [ "$IS_OURS" -eq 1 ]; then
-            for CHILD in $(sudo pgrep -P "$UML_PID" 2>/dev/null); do
-                sudo kill -9 "$CHILD" 2>/dev/null || true
-            done
-            sudo kill -9 "$UML_PID" 2>/dev/null || true
-            echo "killed leftover UML kernel pid $UML_PID (integration-test only)"
+    JAIL_ROOT=/tmp/pvm-jails/integration-test/root
+    JAIL_KERNEL=/pvm/bin/linux
+    for PID in "$UML_PID" $(sudo pgrep -P "$UML_PID" 2>/dev/null || true) \
+        $(sudo cat "$CGROUP_DIR/cgroup.procs" 2>/dev/null || true); do
+        [[ "$PID" =~ ^[1-9][0-9]*$ ]] || continue
+        PROC="/proc/$PID"
+        if sudo test "$PROC/root" -ef "$JAIL_ROOT" \
+            && sudo test "$PROC/exe" -ef "$PROC/root$JAIL_KERNEL" \
+            && sudo test "$PROC/exe" -ef "$KERNEL_REAL" \
+            && sudo test "$PROC/root/images/rootfs.img" -ef "$ROOTFS_REAL"; then
+            :
+        elif sudo test "$PROC/exe" -ef "$KERNEL_REAL" \
+            && sudo grep -qazFx "ubd0=$ROOTFS_REAL" "$PROC/cmdline" 2>/dev/null; then
+            :
         else
-            echo "(pid $UML_PID from state.json failed identity check (exe='${PROC_EXE:-unknown}'); skipping kill)"
+            continue
         fi
-    else
-        echo "(no UML pid recorded in state.json; nothing to kill)"
-    fi
+        for CHILD in $(sudo pgrep -P "$PID" 2>/dev/null || true); do
+            sudo kill -9 "$CHILD" 2>/dev/null || true
+        done
+        sudo kill -9 "$PID" 2>/dev/null || true
+        echo "killed leftover UML kernel pid $PID (integration-test only)"
+    done
     exit 1
 fi
 

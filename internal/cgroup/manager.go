@@ -2,6 +2,7 @@ package cgroup
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,6 +16,9 @@ import (
 )
 
 var validContainerID = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+
+// ErrClearIOLimits means a reused cgroup may still apply a previous throttle.
+var ErrClearIOLimits = errors.New("clear previous I/O limits")
 
 // Manager handles cgroup v2 resource limits for a container.
 type Manager struct {
@@ -60,6 +64,12 @@ func (m *Manager) Setup(containerID string, pid int, memory int64, cpu int) erro
 	// 没人给它启用 controller。这里尽力启用：失败不 fatal，交给上层 fallback。
 	if err := m.enableControllers(memory > 0, cpu > 0); err != nil {
 		return fmt.Errorf("cgroup controllers not delegated under %s: %v (consider running under a delegated scope)", m.CgroupRoot, err)
+	}
+
+	// Task IDs can reuse a leaf cgroup. Reset all previous device rules
+	// before applying the new launch settings, including rules on an old disk.
+	if err := clearIOLimits(cgPath); err != nil {
+		return fmt.Errorf("%w: %w", ErrClearIOLimits, err)
 	}
 
 	// Move pid to cgroup
@@ -192,6 +202,27 @@ type IOLimits struct {
 
 func (l IOLimits) Active() bool { return l != (IOLimits{}) }
 
+func clearIOLimits(cgPath string) error {
+	path := filepath.Join(cgPath, "io.max")
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil // I/O controller was not enabled for this leaf.
+	}
+	if err != nil {
+		return err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		dev, _, ok := strings.Cut(line, " ")
+		if !ok {
+			continue
+		}
+		if err := writeControl(path, dev+" rbps=max wbps=max riops=max wiops=max"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // SetIO limits the block device backing a file for the UML task's own cgroup.
 func (m *Manager) SetIO(containerID, rootfs string, limits IOLimits) error {
 	if !limits.Active() {
@@ -315,13 +346,33 @@ func (m *Manager) Freeze(containerID string) error {
 	return os.WriteFile(freezeFile, []byte("1"), 0644)
 }
 
-// FreezeAndWait waits until the kernel confirms every process is frozen.
+// VerifyV2 confirms the task's control files are backed by a real cgroup.
+func (m *Manager) VerifyV2(containerID string) error {
+	if !validContainerID.MatchString(containerID) {
+		return fmt.Errorf("invalid container ID")
+	}
+	dir := filepath.Join(m.CgroupRoot, containerID)
+	var fs unix.Statfs_t
+	if err := unix.Statfs(dir, &fs); err != nil {
+		return fmt.Errorf("locate task cgroup: %w", err)
+	}
+	if fs.Type != unix.CGROUP2_SUPER_MAGIC {
+		return fmt.Errorf("task requires a cgroup v2 filesystem at %s", dir)
+	}
+	return nil
+}
+
+// FreezeAndWait waits until cgroup.events reports that every process is frozen.
 // Callers own the matching thaw, including when waiting fails after freezing.
 func (m *Manager) FreezeAndWait(ctx context.Context, containerID string) error {
-	if err := m.Freeze(containerID); err != nil {
+	if !validContainerID.MatchString(containerID) {
+		return fmt.Errorf("invalid container ID")
+	}
+	dir := filepath.Join(m.CgroupRoot, containerID)
+	if err := writeControl(filepath.Join(dir, "cgroup.freeze"), "1"); err != nil {
 		return err
 	}
-	events := filepath.Join(m.CgroupRoot, containerID, "cgroup.events")
+	events := filepath.Join(dir, "cgroup.events")
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
 	for {
@@ -349,7 +400,7 @@ func (m *Manager) Thaw(containerID string) error {
 	}
 	cgPath := filepath.Join(m.CgroupRoot, containerID)
 	freezeFile := filepath.Join(cgPath, "cgroup.freeze")
-	return os.WriteFile(freezeFile, []byte("0"), 0644)
+	return writeControl(freezeFile, "0")
 }
 
 // ContainsPID checks membership in the task's host-managed cgroup.

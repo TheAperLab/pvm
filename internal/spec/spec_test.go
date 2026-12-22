@@ -1,6 +1,7 @@
 package spec
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -529,5 +530,20 @@ mask_request_host = "internal.local"
 	pm := s.Network.PortMappings[0]
 	if pm.AccessToken != "s3cr3t" || pm.MaskRequestHost != "internal.local" {
 		t.Fatalf("L7 fields not decoded: %+v", pm)
+	}
+}
+
+func TestRuntimeJSONPreservesLegacyFingerprintInput(t *testing.T) {
+	r := RuntimeSpec{Name: "task", CPU: 500, Memory: "256M", CPUModel: "skas"}
+	want := `{"name":"task","cpu":500,"memory":"256M","cpu_model":"skas"}`
+	out, err := json.Marshal(r)
+	if err != nil || string(out) != want {
+		t.Fatalf("runtime JSON = %s, %v; want %s", out, err, want)
+	}
+	before := (&TaskSpec{Runtime: r}).Fingerprint()
+	r.IO.ReadBPS = 4096
+	after := (&TaskSpec{Runtime: r}).Fingerprint()
+	if before == after {
+		t.Fatal("configured I/O limits did not change the fingerprint")
 	}
 }

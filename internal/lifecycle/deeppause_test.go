@@ -138,3 +138,28 @@ func TestResumeReconciliationWaitsForExistingCRIUWorker(t *testing.T) {
 		t.Fatalf("unreleased restore should remain resumable: %+v %v", loaded, err)
 	}
 }
+
+func TestDeepPauseRequiresVolumesThatSurviveDetach(t *testing.T) {
+	oldRoot := state.Root()
+	state.SetRoot(t.TempDir())
+	t.Cleanup(func() { state.SetRoot(oldRoot) })
+	st := &state.ContainerState{
+		ID: "mounted", Status: state.StatusRunning, VolumeBindings: []state.VolumeBinding{{ID: "export", Driver: "s3"}},
+	}
+	m := New(nil)
+	for _, tc := range []struct {
+		survives bool
+		wantErr  string
+	}{
+		{false, "external volume attachments cannot be retained"},
+		{true, "no live PID recorded"},
+	} {
+		st.VolumesSurviveDetach = tc.survives
+		if err := state.SaveState(st.ID, st); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.DeepPause(st.ID); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Fatalf("DeepPause with survives=%v returned %v, want %q", tc.survives, err, tc.wantErr)
+		}
+	}
+}

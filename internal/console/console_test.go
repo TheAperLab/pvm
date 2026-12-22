@@ -426,3 +426,53 @@ func TestExecSplitMarkerWaitsForLineEnd(t *testing.T) {
 		})
 	}
 }
+
+func TestExecStreamReportsRingOverrun(t *testing.T) {
+	sess := newSession("overrun", 128)
+	var end string
+	sess.SetStdin(execTestStdin(func(p []byte) (int, error) {
+		lines := strings.Split(string(p), "\n")
+		begin := strings.Trim(strings.TrimPrefix(lines[1], "echo "), `"`)
+		end = strings.Trim(strings.TrimPrefix(lines[3], "echo "), `"`)
+		_, err := sess.Write([]byte(begin + "\nfirst chunk\n"))
+		return len(p), err
+	}))
+
+	sent := false
+	_, err := sess.ExecStream(context.Background(), "test", time.Second, func([]byte) error {
+		if !sent {
+			sent = true
+			sess.Write([]byte(strings.Repeat("x", 256) + "\n" + strings.Replace(end, "$?", "0", 1) + "\n"))
+		}
+		return nil
+	})
+	if !sent || !errors.Is(err, ErrOutputLost) {
+		t.Fatalf("stream started = %v, error = %v, want output loss", sent, err)
+	}
+}
+
+func TestExecBoundsBlockedGuestStdin(t *testing.T) {
+	sess := newSession("blocked-stdin", 128)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	sess.SetStdin(w)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := sess.Exec(ctx, strings.Repeat("x", 1<<20), time.Second)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("blocked write returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("console stdin ignored the deadline")
+	}
+}

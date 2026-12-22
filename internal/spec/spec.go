@@ -122,6 +122,19 @@ type RuntimeSpec struct {
 	IO       cgroup.IOLimits `toml:"io" json:"io,omitempty"`
 }
 
+// MarshalJSON preserves the pre-I/O-limit representation for unthrottled specs.
+func (r RuntimeSpec) MarshalJSON() ([]byte, error) {
+	type runtimeJSON RuntimeSpec
+	wire := struct {
+		runtimeJSON
+		IO *cgroup.IOLimits `json:"io,omitempty"`
+	}{runtimeJSON: runtimeJSON(r)}
+	if r.IO.Active() {
+		wire.IO = &r.IO
+	}
+	return json.Marshal(wire)
+}
+
 // WorkspaceSpec describes the filesystem layout.
 type WorkspaceSpec struct {
 	// BaseImage is the read-only backing image shared by many sandboxes.

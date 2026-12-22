@@ -1220,6 +1220,7 @@ paths:
   /api/cluster/jobs/{id}/{action}:
     post:
       summary: Request a filesystem checkpoint or manage cluster placement
+      description: Backup and park require the guest to shut down and its host cgroup to be empty.
       parameters:
         - { $ref: "#/components/parameters/IdPath" }
         - name: action

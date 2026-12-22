@@ -33,6 +33,9 @@ var ErrNoSession = errors.New("console: no session attached")
 // no writable stdin channel.
 var ErrNoStdin = errors.New("console: session has no stdin writer")
 
+// ErrOutputLost reports that command output was evicted before it could be read.
+var ErrOutputLost = errors.New("console: command output lost (ring buffer overrun)")
+
 // Result carries one console exec outcome.
 type Result struct {
 	Stdout   string
@@ -375,8 +378,8 @@ func findMarkerEnd(collected []byte, token string) (int, int, int) {
 // A nonzero guest exit code is returned in Result, not as an error.
 //
 // Calls on one session are serialized. Nonpositive timeout defaults to 30
-// seconds and bounds the marker wait after stdin is written, excluding time
-// waiting for another Exec or writing stdin. Cancellation or timeout does
+// seconds and bounds both the marker wait and writes to the guest stdin pipe.
+// Time spent waiting for another Exec is bounded by the context. Cancellation or timeout does
 // not stop the guest command. Missing stdin returns ErrNoStdin; token and
 // stdin write failures propagate. Cancellation while waiting for another Exec
 // or checked before a tail wait returns ctx.Err(); tail-wait errors, including
@@ -422,7 +425,20 @@ func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, e
 	// Newlines before/after keep markers on their own lines even when the
 	// console echo interleaves with a pending prompt.
 	script := fmt.Sprintf("\necho %q\n%s\necho \"__PVM_E_%s__:$?\"\n", begin, cmd, token)
-	if _, err := w.Write([]byte(script)); err != nil {
+	if pipe, ok := w.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		deadline := started.Add(timeout)
+		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+			deadline = ctxDeadline
+		}
+		if err := pipe.SetWriteDeadline(deadline); err != nil {
+			return nil, fmt.Errorf("console: stdin deadline: %w", err)
+		}
+		_, err = w.Write([]byte(script))
+		_ = pipe.SetWriteDeadline(time.Time{})
+	} else {
+		_, err = w.Write([]byte(script))
+	}
+	if err != nil {
 		return nil, fmt.Errorf("console: stdin write: %w", err)
 	}
 
@@ -441,12 +457,12 @@ func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, e
 			return nil, ctx.Err()
 		default:
 		}
-		// Track the ABSOLUTE end offset: after a ring wrap the chunk may
-		// start later than requested, and deriving the next offset from
-		// the caller-side length would re-read already-returned bytes.
 		chunk, next, err := s.waitTailSince(ctx, int(off), time.Until(deadline))
 		if err != nil {
 			break
+		}
+		if next-int64(len(chunk)) > off {
+			return nil, ErrOutputLost
 		}
 		off = next
 		collected = append(collected, chunk...)

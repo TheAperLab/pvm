@@ -50,6 +50,9 @@ func (m *Manager) DeepPause(taskID string) error {
 	if st.Status != state.StatusRunning {
 		return fmt.Errorf("lifecycle: deep pause requires Running, task is %s", st.Status)
 	}
+	if len(st.VolumeBindings) > 0 && !st.VolumesSurviveDetach {
+		return fmt.Errorf("lifecycle: deep pause %s: external volume attachments cannot be retained after guest exit", taskID)
+	}
 	if st.PID <= 0 {
 		return fmt.Errorf("lifecycle: deep pause %s: no live PID recorded", taskID)
 	}

@@ -501,9 +501,9 @@ func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (_ *Boo
 		// child, reap it, then report the launch as failed (the jail
 		// cleanup closes the sync pipe, so the child would see EOF and
 		// abort even without the kill).
-		// Without requested limits a cgroup failure stays a warning: no
-		// intended limit is being dropped (cgroup-less test/CI hosts).
-		if cfg.MemoryBytes > 0 || cfg.CPU > 0 {
+		// Without requested limits, abort only if a stale I/O throttle
+		// could not be cleared. Other failures stay warnings on cgroup-less hosts.
+		if cfg.MemoryBytes > 0 || cfg.CPU > 0 || errors.Is(setupErr, cgroup.ErrClearIOLimits) {
 			if p != nil && p.Cmd != nil && p.Cmd.Process != nil {
 				_ = p.Cmd.Process.Kill()
 				_ = m.Launcher.Wait(p)
@@ -518,19 +518,12 @@ func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (_ *Boo
 			st.Status = state.StatusExited
 			state.SaveState(cfg.ID, st)
 			return nil, fmt.Errorf(
-				"container: cgroup setup for %s with requested limits: %w",
+				"container: cgroup setup for %s: %w",
 				cfg.ID, setupErr,
 			)
 		}
 		fmt.Printf("Warning: failed to setup cgroup limits for %s: %v\n", cfg.ID, setupErr)
 	}
-	// Unblock stage 1 only AFTER cgroup membership covers the stage-1 pid:
-	// stage 2 is forked after this point and inherits the cgroup, so the
-	// whole workload tree is inside the limits.
-	if jailEnv != nil {
-		jailEnv.SignalReady()
-	}
-
 	now := time.Now()
 	st.StartedAt, st.EndedAt = now, time.Time{}
 	st.RestartError = ""
@@ -538,7 +531,25 @@ func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (_ *Boo
 		From: previousStatus, To: state.StatusRunning, Actor: state.ActorController, Reason: "boot", At: now,
 	})
 	st.Status = state.StatusRunning
-	state.SaveState(cfg.ID, st)
+	if err := state.SaveState(cfg.ID, st); err != nil {
+		if p != nil && p.Cmd != nil && p.Cmd.Process != nil {
+			_ = p.Cmd.Process.Kill()
+			_ = m.Launcher.Wait(p)
+		}
+		if consoleSession != nil {
+			console.Default().Detach(cfg.ID)
+		}
+		if jailEnv != nil {
+			_ = jailEnv.Cleanup()
+		}
+		closeWriters(logFile, consoleOut, consoleErr)
+		return nil, fmt.Errorf("persist running guest identity: %w", err)
+	}
+	// Stage 2 inherits stage 1's cgroup. Release the jail barrier only
+	// after the launched process also has a durable identity.
+	if jailEnv != nil {
+		jailEnv.SignalReady()
+	}
 
 	if m.OnProvisioned != nil {
 		m.OnProvisioned(cfg.ID, pid, "")
@@ -641,7 +652,9 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 	}
 	var previousState *state.ContainerState
 	if st != nil {
-		previousState = &state.ContainerState{Status: st.Status, Metadata: st.Metadata}
+		previousState = &state.ContainerState{
+			Status: st.Status, Metadata: st.Metadata, ActiveOverlay: st.ActiveOverlay, ReuseOverlay: st.ReuseOverlay,
+		}
 	}
 	// Persist the canonical (already validated) spec next to the state: the
 	// artifact gate, TTL watchdog and other control planes re-read it
@@ -710,6 +723,10 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 	st.IdleTimeout = s.Lifecycle.IdleTimeout
 	st.AutoResume = s.Lifecycle.AutoResume
 	st.VolumeBindings = nil
+	st.VolumesSurviveDetach = false
+	if !st.ReuseOverlay {
+		st.ActiveOverlay = ""
+	}
 	st.Status = state.StatusPending
 	state.SaveState(taskID, st)
 
@@ -818,7 +835,11 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 	}
 	overlayPath := s.Workspace.Overlay
 	if overlayPath == "" {
-		overlayPath = fmt.Sprintf("%s/rootfs.qcow2", dir)
+		overlayPath = filepath.Join(dir, "rootfs.qcow2")
+	}
+	overlayPath, err = filepath.Abs(overlayPath)
+	if err != nil {
+		return fmt.Errorf("container: resolve overlay path: %w", err)
 	}
 
 	// Volume attachments: for each spec.Volumes entry, attach via volume.Manager
@@ -846,6 +867,7 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 	var volumeArgs []string
 	var attachedVolumes []spec.VolumeMount
 	if m.Volumes != nil && len(s.Volumes) > 0 {
+		st.VolumesSurviveDetach = true
 		for _, vm := range s.Volumes {
 			// Resolve the driver ONCE at the attach point: an empty Driver means
 			// "first registered plugin" (the registry order decides the default).
@@ -905,6 +927,7 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 				return err
 			}
 			st.VolumeBindings = append(st.VolumeBindings, binding)
+			st.VolumesSurviveDetach = st.VolumesSurviveDetach && m.Volumes.PreservesHostPathOnDetach(vm.Driver)
 			// Rootless jail ownership preflight (see volumeAccessNote): when
 			// the monitor will run under NEWUSER, foreign-owned volumes that
 			// are not world-accessible will EACCES in the guest. Warn with an
@@ -942,7 +965,7 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 	resolvedRootfs := ""
 	overlayCreated := false // true only when we created a qcow2 overlay (the compact path)
 	baseImage := s.Workspace.BaseImage
-	var grownRootfs string
+	var newPrivateRootfs string
 	// A half-provisioned overlay must not outlive a failed launch: every
 	// failure path between here and overlayCommitted = true below returns
 	// before the task becomes authoritatively Running, and the stale qcow2
@@ -960,12 +983,13 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 				fmt.Printf("Warning: remove half-provisioned overlay %s: %v\n", overlayPath, rmErr)
 			}
 		}
-		if grownRootfs != "" {
-			_ = os.Remove(grownRootfs)
+		if newPrivateRootfs != "" {
+			_ = os.Remove(newPrivateRootfs)
 		}
 	}()
 
-	if s.Workspace.RootfsSizeMB > 0 {
+	writableCachedUBD := !s.Kernel.UseVhostBlk && !s.Workspace.Ephemeral && image.IsCachedRootfs(baseImage)
+	if s.Workspace.RootfsSizeMB > 0 || writableCachedUBD {
 		base, err := validateRootfsContained(baseImage)
 		if err != nil {
 			cleanupVolumes()
@@ -978,11 +1002,13 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 			return err
 		}
 		if created {
-			grownRootfs = target
+			newPrivateRootfs = target
 		}
-		if err := growTaskRootfs(ctx, taskID, target, s.Workspace.RootfsSizeMB<<20, created); err != nil {
-			cleanupVolumes()
-			return err
+		if s.Workspace.RootfsSizeMB > 0 {
+			if err := growTaskRootfs(ctx, taskID, target, s.Workspace.RootfsSizeMB<<20, created); err != nil {
+				cleanupVolumes()
+				return err
+			}
 		}
 		if st.Metadata == nil {
 			st.Metadata = make(map[string]string)
@@ -1018,7 +1044,7 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 				// read-only block device (VIRTIO_BLK_F_RO) and an O_RDONLY fd.
 				resolvedRootfs = resolvedBase
 				_ = ledger.Append(audit.Record{Phase: audit.PhaseExec, Subject: taskID, Action: "rootfs", Decision: audit.DecisionConstrain, Reason: "ephemeral mode: base image served read-only (no qcow2 overlay)"})
-			} else {
+			} else if previousState == nil || !previousState.ReuseOverlay || previousState.ActiveOverlay != overlayPath {
 				if err := cow.CreateOverlay(ctx, resolvedBase, overlayPath); err != nil {
 					cleanupVolumes()
 					_ = ledger.Append(audit.Record{Phase: audit.PhaseExec, Subject: taskID, Action: "overlay", Decision: audit.DecisionDeny, Reason: "qcow2 overlay failed: " + err.Error()})
@@ -1039,6 +1065,9 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 						return fmt.Errorf("container: chown overlay %s into uid range %d: %w", overlayPath, uidBase, chErr)
 					}
 				}
+			}
+			if !s.Workspace.Ephemeral {
+				st.ActiveOverlay = overlayPath
 			}
 		} else {
 			// ubd path: mount the base directly (no CoW). Works with raw or
@@ -1832,17 +1861,18 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 		// outside its confirmed cgroup limits. Kill the barrier-blocked
 		// stage-1 child and reap it (the deferred jailEnv.Cleanup closes
 		// the sync pipe as a second fail-closed net). Without requested
-		// limits the failure stays a warning (cgroup-less test/CI hosts).
-		if memBytes > 0 || s.Runtime.CPU > 0 || s.Runtime.IO.Active() {
+		// limits the failure stays a warning unless a previous I/O throttle
+		// may still be in effect.
+		if memBytes > 0 || s.Runtime.CPU > 0 || s.Runtime.IO.Active() || errors.Is(setupErr, cgroup.ErrClearIOLimits) {
 			if p != nil && p.Cmd != nil && p.Cmd.Process != nil {
 				_ = p.Cmd.Process.Kill()
 				_ = m.Launcher.Wait(p)
 			}
 			cleanupVolumes()
-			_ = st.Transition(state.StatusFailed, state.ActorController, "cgroup setup failed with requested limits: "+setupErr.Error())
+			_ = st.Transition(state.StatusFailed, state.ActorController, "cgroup setup failed: "+setupErr.Error())
 			state.SaveState(taskID, st)
 			return fmt.Errorf(
-				"container: cgroup setup for %s with requested limits: %w",
+				"container: cgroup setup for %s: %w",
 				taskID, setupErr,
 			)
 		}
@@ -1861,6 +1891,10 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 		}
 	}
 
+	if !s.Kernel.UseVhostBlk || s.Workspace.Ephemeral || resolvedRootfs == "" {
+		st.ActiveOverlay = ""
+	}
+	st.ReuseOverlay = false
 	_ = st.Transition(state.StatusRunning, state.ActorController, "agent loop started")
 	state.SaveState(taskID, st)
 

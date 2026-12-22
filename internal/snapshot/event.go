@@ -47,16 +47,33 @@ var eventSnapshotMu = make(snapshotLock, 1)
 // WithSnapshotFiles keeps a snapshot and its storage dependencies available
 // while a consumer reads or materializes its data.
 func WithSnapshotFiles(ctx context.Context, read func() error) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case eventSnapshotMu <- struct{}{}:
-	}
-	defer eventSnapshotMu.Unlock()
-	if err := ctx.Err(); err != nil {
+	unlock, err := lockSnapshotFiles(ctx)
+	if err != nil {
 		return err
 	}
+	defer unlock()
 	return read()
+}
+
+func lockSnapshotFiles(ctx context.Context) (func(), error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case eventSnapshotMu <- struct{}{}:
+	}
+	if err := ctx.Err(); err != nil {
+		eventSnapshotMu.Unlock()
+		return nil, err
+	}
+	unlock, err := lockCloneFiles(ctx)
+	if err != nil {
+		eventSnapshotMu.Unlock()
+		return nil, err
+	}
+	return func() {
+		unlock()
+		eventSnapshotMu.Unlock()
+	}, nil
 }
 
 // pidMatchesStart reports whether pid still names the process started at
@@ -220,8 +237,11 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 		return nil, fmt.Errorf("snapshot: TTL must be nonnegative and is only supported for snapshots without an audit reference")
 	}
 
-	eventSnapshotMu.Lock()
-	defer eventSnapshotMu.Unlock()
+	unlock, err := lockSnapshotFiles(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	dir, err := state.ContainerDir(taskID)
 	if err != nil {
@@ -244,6 +264,10 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 		return nil, fmt.Errorf("snapshot: create snapshot dir: %w", err)
 	}
 
+	overlaySrc, activeVhost, err := taskOverlay(dir, st)
+	if err != nil {
+		return nil, err
+	}
 	now := time.Now().UTC()
 	snapID := fmt.Sprintf("snap-%s-%d", taskID, now.UnixNano())
 	targetDir := filepath.Join(snapDir, snapID)
@@ -348,9 +372,17 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 	}
 
 	// 2. Snapshot disk overlay (if qcow2 overlay exists)
-	overlaySrc := filepath.Join(dir, "overlay.qcow2")
 	overlayDst := ""
-	if _, err := os.Stat(overlaySrc); err == nil {
+	if activeVhost {
+		overlayDst = filepath.Join(targetDir, "overlay.qcow2")
+		// Copy the writable top layer using filesystem CoW when available.
+		// Its backing chain stays shared, but future writes to the live top
+		// layer must never be visible through the snapshot.
+		if err := image.CloneRootfs(context.Background(), overlaySrc, overlayDst); err != nil {
+			_ = os.RemoveAll(targetDir)
+			return nil, fmt.Errorf("snapshot: capture active overlay: %w", err)
+		}
+	} else if _, err := os.Stat(overlaySrc); err == nil {
 		overlayDst = filepath.Join(targetDir, "overlay.qcow2")
 		// Create a new overlay branching from the current overlay (instant copy)
 		if err := cow.CreateOverlay(context.Background(), overlaySrc, overlayDst); err != nil {
@@ -407,12 +439,7 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 		snap.ExpiresAt = &expiresAt
 	}
 
-	metaBytes, err := json.MarshalIndent(snap, "", "  ")
-	if err != nil {
-		os.RemoveAll(targetDir)
-		return nil, fmt.Errorf("snapshot: marshal metadata: %w", err)
-	}
-	if err := os.WriteFile(filepath.Join(targetDir, "snapshot.json"), metaBytes, 0644); err != nil {
+	if err := fsjson.Write(filepath.Join(targetDir, "snapshot.json"), snap); err != nil {
 		os.RemoveAll(targetDir)
 		return nil, fmt.Errorf("snapshot: write metadata: %w", err)
 	}
@@ -510,8 +537,11 @@ func DeleteEventSnapshot(taskID, snapshotID string) error {
 		return fmt.Errorf("snapshot: invalid snapshot id %q", snapshotID)
 	}
 
-	eventSnapshotMu.Lock()
-	defer eventSnapshotMu.Unlock()
+	unlock, err := lockSnapshotFiles(context.Background())
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	return deleteEventSnapshot(taskID, snapshotID)
 }
 
@@ -550,8 +580,11 @@ func SweepExpiredEventSnapshots(taskID string, now time.Time) error {
 	if !validContainerID.MatchString(taskID) {
 		return fmt.Errorf("snapshot: invalid task id %q", taskID)
 	}
-	eventSnapshotMu.Lock()
-	defer eventSnapshotMu.Unlock()
+	unlock, err := lockSnapshotFiles(context.Background())
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	root, err := snapshotsDir(taskID)
 	if err != nil {
 		return err

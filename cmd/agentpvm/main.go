@@ -445,7 +445,7 @@ func webuiCmd(args []string) {
 	fs := flag.NewFlagSet("webui", flag.ExitOnError)
 	port := fs.Int("port", 3000, "Port to run WebUI on")
 	fs.Parse(args)
-	if err := api.StartE2BServer(*port); err != nil {
+	if err := api.StartWebUIServer(*port); err != nil {
 		fmt.Fprintf(os.Stderr, "WebUI server failed: %v\n", err)
 		os.Exit(1)
 	}

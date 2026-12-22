@@ -51,6 +51,10 @@ type ExecResponse struct {
 
 // NewE2BServer configures and returns an Echo instance with all E2B API and WebUI routes.
 func NewE2BServer() (*echo.Echo, error) {
+	return newE2BServer(true)
+}
+
+func newE2BServer(runClusterWorker bool) (*echo.Echo, error) {
 	e := echo.New()
 
 	// Shared lifecycle manager: injected into container.Managers created by
@@ -108,7 +112,7 @@ func NewE2BServer() (*echo.Echo, error) {
 	// /sandboxes routes so official E2B SDKs can drive PVM.
 	tmplStore := template.NewStore("")
 	registerE2BCompat(e, reg, autoMgr, tmplStore)
-	if err := registerDiskCluster(api, autoMgr, tmplStore); err != nil {
+	if err := registerDiskCluster(api, autoMgr, tmplStore, runClusterWorker); err != nil {
 		return nil, err
 	}
 
@@ -419,7 +423,7 @@ func NewE2BServer() (*echo.Echo, error) {
 		release := taskLock(id)
 		defer release()
 		if err := snapshot.RollbackWithForce(id, req.SnapshotID, req.Force); err != nil {
-			if errors.Is(err, snapshot.ErrSpecMismatch) || errors.Is(err, snapshot.ErrSnapshotInUse) {
+			if errors.Is(err, snapshot.ErrSpecMismatch) || errors.Is(err, snapshot.ErrSnapshotInUse) || errors.Is(err, snapshot.ErrHasClones) {
 				return c.JSON(http.StatusConflict, map[string]string{"error": err.Error()})
 			}
 			if strings.Contains(err.Error(), "not found") {
@@ -804,7 +808,7 @@ func NewE2BServer() (*echo.Echo, error) {
 		release := taskLock(id)
 		defer release()
 		if err := snapshot.RollbackWithForce(id, req.SnapshotID, req.Force); err != nil {
-			if errors.Is(err, snapshot.ErrSpecMismatch) {
+			if errors.Is(err, snapshot.ErrSpecMismatch) || errors.Is(err, snapshot.ErrSnapshotInUse) || errors.Is(err, snapshot.ErrHasClones) {
 				return c.JSON(http.StatusConflict, map[string]string{"error": err.Error()})
 			}
 			if strings.Contains(err.Error(), "not found") {
@@ -1968,11 +1972,20 @@ func templatePage(rawLimit, rawOffset string) (int, int, error) {
 
 // StartE2BServer starts a REST API compatible with E2B SDK and serves the WebUI on the given port.
 func StartE2BServer(port int) error {
+	return startE2BServer(port, true)
+}
+
+// StartWebUIServer serves the WebUI and its HTTP routes without registering a cluster worker.
+func StartWebUIServer(port int) error {
+	return startE2BServer(port, false)
+}
+
+func startE2BServer(port int, runClusterWorker bool) error {
 	tlsConfig, err := serverTLSConfig()
 	if err != nil {
 		return err
 	}
-	e, err := NewE2BServer()
+	e, err := newE2BServer(runClusterWorker)
 	if err != nil {
 		return err
 	}
