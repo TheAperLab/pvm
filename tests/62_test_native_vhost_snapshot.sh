@@ -11,6 +11,7 @@ overlay="$PVM_STATE_ROOT/$id/custom.qcow2"
 cat > "$e2e_tmp/rootfs/init.sh" <<'GUEST'
 #!/bin/sh
 set -eu
+mount -t proc proc /proc
 mount -o remount,rw /
 if [ -f /pvm-e2e-payload ]; then
     printf 'PVM_E2E_RESTORED=%s\n' "$(cat /pvm-e2e-payload)"

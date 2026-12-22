@@ -11,6 +11,7 @@ base="$e2e_images/cluster.img"
 cat > "$e2e_tmp/rootfs/init.sh" <<'GUEST'
 #!/bin/sh
 set -eu
+mount -t proc proc /proc
 mount -o remount,rw /
 if [ -f /pvm-e2e-checkpoint ]; then
     printf 'PVM_E2E_CLUSTER_RESTORED=%s\n' "$(cat /pvm-e2e-checkpoint)"
