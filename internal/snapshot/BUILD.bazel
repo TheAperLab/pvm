@@ -15,6 +15,7 @@ go_library(
     visibility = ["//:__subpackages__"],
     deps = [
         "//internal/cow",
+        "//internal/image",
         "//internal/state",
         "//internal/tarutil",
         "@org_golang_x_sys//unix",

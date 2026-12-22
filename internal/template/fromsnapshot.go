@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"uml-container/internal/cow"
+	"uml-container/internal/snapshot"
 	"uml-container/internal/state"
 )
 
@@ -92,11 +93,6 @@ func CreateFromSnapshot(ctx context.Context, s *Store, taskID, snapshotID, alias
 		return nil, fmt.Errorf("template: task %s: %w", taskID, err)
 	}
 	snapDir := filepath.Join(cdir, "snapshots", snapshotID)
-	disk, err := snapshotDisk(snapDir)
-	if err != nil {
-		return nil, fmt.Errorf("template: snapshot %s/%s: %w", taskID, snapshotID, err)
-	}
-
 	id := GenerateTemplateID()
 	tplDir, err := s.dir(id)
 	if err != nil {
@@ -110,7 +106,13 @@ func CreateFromSnapshot(ctx context.Context, s *Store, taskID, snapshotID, alias
 	// client that walks away must not leave the conversion running.
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	if err := cow.ConvertToRaw(ctx, disk, dest); err != nil {
+	if err := snapshot.WithSnapshotFiles(func() error {
+		disk, err := snapshotDisk(snapDir)
+		if err != nil {
+			return fmt.Errorf("template: snapshot %s/%s: %w", taskID, snapshotID, err)
+		}
+		return cow.ConvertToRaw(ctx, disk, dest)
+	}); err != nil {
 		_ = os.RemoveAll(tplDir)
 		return nil, fmt.Errorf("template: flatten snapshot disk: %w", err)
 	}
@@ -134,6 +136,26 @@ func CreateFromSnapshot(ctx context.Context, s *Store, taskID, snapshotID, alias
 	}
 	out := rec
 	return &out, nil
+}
+
+// ResolveSnapshotImage locates the store-owned image produced by promotion.
+func (s *Store) ResolveSnapshotImage(record *Record) (string, error) {
+	dir, err := s.dir(record.TemplateID)
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, "image.raw")
+	if record.ImagePath != path || !strings.HasPrefix(record.ImageRef, "snapshot:") {
+		return "", fmt.Errorf("%w: template image is outside the image store", ErrInvalid)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%w: snapshot image must be a regular file", ErrInvalid)
+	}
+	return path, nil
 }
 
 // fillImageStats records the image's size and SHA-256 into the record.

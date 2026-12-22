@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"uml-container/internal/cow"
 	"uml-container/internal/state"
@@ -40,14 +41,22 @@ func PrepareDeleteEventSnapshot(taskID, snapshotID string) error {
 	if err != nil {
 		return err
 	}
+	if err := guardMemoryParent(snapDir, snapshotID); err != nil {
+		return err
+	}
 	target := filepath.Join(snapDir, snapshotID, "overlay.qcow2")
-	if _, err := os.Stat(target); err != nil {
-		// No overlay in this snapshot dir → no backing chain can reach it.
+	if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
+		target = filepath.Join(snapDir, snapshotID, "rootfs.img")
+	}
+	if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
 		return nil
+	} else if err != nil {
+		return fmt.Errorf("%w: check snapshot disk: %v", ErrSnapshotInUse, err)
 	}
 	target = resolveChainPath(target)
 	for _, dep := range dependentOverlays(taskID, target) {
 		hop := dep
+		complete := false
 		for i := 0; i < maxChainHops; i++ {
 			next, berr := cow.BackingOf(hop)
 			if berr != nil {
@@ -56,12 +65,56 @@ func PrepareDeleteEventSnapshot(taskID, snapshotID string) error {
 				return fmt.Errorf("%w: scan backing chain of %s: %v", ErrSnapshotInUse, dep, berr)
 			}
 			if next == "" {
+				complete = true
 				break
 			}
 			if next == target {
 				return fmt.Errorf("%w: %s reaches snapshot %q of %s through its backing chain (flatten or roll back the dependent first)", ErrSnapshotInUse, dep, snapshotID, taskID)
 			}
 			hop = next
+		}
+		if !complete {
+			return fmt.Errorf("%w: backing chain of %s exceeds scan limit", ErrSnapshotInUse, dep)
+		}
+	}
+	return nil
+}
+
+func guardMemoryParent(root, snapshotID string) error {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return err
+	}
+	target := MemoryImagesDir(filepath.Join(root, snapshotID))
+	for _, entry := range entries {
+		if !entry.IsDir() || entry.Name() == snapshotID {
+			continue
+		}
+		dir := filepath.Join(root, entry.Name())
+		mem := MemoryImagesDir(dir)
+		if _, err := os.Stat(mem); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return fmt.Errorf("%w: check memory images for %s: %v", ErrSnapshotInUse, entry.Name(), err)
+		}
+		parent, err := os.Readlink(filepath.Join(mem, "parent"))
+		if err == nil {
+			if !filepath.IsAbs(parent) {
+				parent = filepath.Join(mem, parent)
+			}
+			if resolveChainPath(parent) == resolveChainPath(target) {
+				return fmt.Errorf("%w: %s uses memory images from %s", ErrSnapshotInUse, entry.Name(), snapshotID)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: check CRIU parent for %s: %v", ErrSnapshotInUse, entry.Name(), err)
+		}
+		snap, err := readEventSnapshot(dir)
+		if err != nil {
+			return fmt.Errorf("%w: read memory dependencies of %s: %v", ErrSnapshotInUse, entry.Name(), err)
+		}
+		legacyParent, _ := strings.CutPrefix(snap.Metadata["memory_incremental"], "prev-relative:")
+		if snap.MemoryParent == snapshotID || (legacyParent != "" && filepath.Join(mem, legacyParent) == target) {
+			return fmt.Errorf("%w: %s uses memory images from %s", ErrSnapshotInUse, entry.Name(), snapshotID)
 		}
 	}
 	return nil

@@ -27,9 +27,12 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"uml-container/internal/audit"
+	"uml-container/internal/cgroup"
 	"uml-container/internal/console"
+	"uml-container/internal/lifecycle"
 	"uml-container/internal/metrics"
 	"uml-container/internal/network/egress"
+	"uml-container/internal/snapshot"
 	"uml-container/internal/state"
 )
 
@@ -40,22 +43,41 @@ var metricWatchdogKills = metrics.Counter("pvm_watchdog_kills_total", "Deadline/
 // before the next case swaps the state root — state.Root() is atomic, so
 // correctness no longer depends on this, but stopping the sweeper keeps
 // test processes from leaking a ticking goroutine across cases.
-func startWatchdog() {
+func startWatchdog(autoMgr *lifecycle.Manager) {
 	watchdogOnce.Do(func() {
 		watchdogStop = make(chan struct{})
 		go func() {
 			t := time.NewTicker(time.Second)
 			defer t.Stop()
+			gc := time.NewTicker(time.Minute)
+			defer gc.Stop()
 			for {
 				select {
 				case <-watchdogStop:
 					return
 				case <-t.C:
-					sweepDeadlines()
+					sweepDeadlines(autoMgr)
+				case now := <-gc.C:
+					sweepSnapshotTTL(now)
 				}
 			}
 		}()
 	})
+}
+
+func sweepSnapshotTTL(now time.Time) {
+	states, err := state.ListAll()
+	if err != nil {
+		return
+	}
+	for _, st := range states {
+		release := taskLock(st.ID)
+		err := snapshot.SweepExpiredEventSnapshots(st.ID, now)
+		release()
+		if err != nil {
+			log.Printf("watchdog: snapshot cleanup for %s: %v", st.ID, err)
+		}
+	}
 }
 
 // stopWatchdog parks the process-wide sweeper (idempotent; the process is
@@ -77,7 +99,7 @@ var (
 )
 
 // sweepDeadlines applies every expiry rule once.
-func sweepDeadlines() {
+func sweepDeadlines(autoMgr *lifecycle.Manager) {
 	states, err := state.ListAll()
 	if err != nil {
 		return
@@ -96,7 +118,7 @@ func sweepDeadlines() {
 
 		// 1) E2B refresh deadline.
 		if !st.Deadline.IsZero() && now.After(st.Deadline) {
-			killTask(st.ID, st.PID, "refresh-deadline")
+			applySandboxDeadline(autoMgr, st.ID, now)
 			continue
 		}
 
@@ -130,6 +152,40 @@ func sweepDeadlines() {
 			}
 		}
 	}
+}
+
+func applySandboxDeadline(autoMgr *lifecycle.Manager, id string, now time.Time) {
+	release := taskLock(id)
+	defer release()
+	st, err := state.LoadState(id)
+	if err != nil || st.Status.Terminal() || st.Deadline.IsZero() || !now.After(st.Deadline) {
+		return
+	}
+	if st.Status == state.StatusResuming {
+		return
+	}
+	if !st.E2BAutoPause {
+		pid := 0
+		if state.PIDIdentityOK(st) {
+			pid = st.PID
+		}
+		killTask(st.ID, pid, "refresh-deadline")
+		return
+	}
+	if st.Status != state.StatusRunning || !state.PIDIdentityOK(st) {
+		return
+	}
+	cg := cgroup.NewManager()
+	if err := cg.Freeze(id); err != nil {
+		return
+	}
+	if err := st.Transition(state.StatusSuspended, state.ActorController, "sandbox timeout: paused"); err == nil {
+		if err := state.SaveState(id, st); err == nil {
+			autoMgr.Disarm(id)
+			return
+		}
+	}
+	_ = cg.Thaw(id)
 }
 
 // killTask performs the terminal transition + process kill + audit row.
@@ -209,7 +265,6 @@ func taskMetricsView(taskID string) map[string]interface{} {
 	}
 	return out
 }
-
 
 // registerWatchdogAPI wires the per-task metrics view.
 func registerWatchdogAPI(api *echo.Group) {

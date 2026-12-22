@@ -24,6 +24,10 @@
 10. **深度暂停与增量快照**：`deep_pause`/`pause?deep=1` 以 CRIU checkpoint+kill 归零内存、恢复原样复活;`PVM_SNAPSHOT_INCREMENTAL=1` 链式增量内存快照（只写脏页）。
 11. **模板与卷增强**：快照一键提升为模板（摊平为独立 raw 镜像）+ inspection/preview；host_path 显式挂载（`PVM_HOST_MOUNT_PREFIXES` 白名单强制）、rpc 插件（Unix socket NDJSON）与 s3fs 后端 s3 驱动。
 
+E2B v2 接口支持创建、分页列表和连接。Fork 从源沙箱的文件系统冷启动独立实例。创建、连接和 Fork 返回的沙箱访问令牌可用于 envd 的 `X-Access-Token` 请求头。创建任务快照时可传入 `ttl`（例如 `24h`），后台会等待增量内存和磁盘依赖释放后再回收快照。
+
+OCI 镜像按解析后的 manifest digest 缓存 ext4 底盘。镜像构建需要 `mke2fs` 和镜像目录写权限。非 root 构建需要支持 tar 输入的 `mke2fs`，旧版本可由 root 从目录生成 ext4。
+
 ---
 
 ## ⚡ 快速上手 (Quick Start)

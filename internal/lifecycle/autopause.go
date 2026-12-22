@@ -110,6 +110,11 @@ func (m *Manager) Disarm(taskID string) {
 // after success. State load, transition, save, quota, and thaw failures are
 // returned; a missing cgroup during thaw is ignored.
 func (m *Manager) Resume(taskID string) error {
+	unlock, err := lockResume(taskID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	st, err := state.LoadState(taskID)
 	if err != nil {
 		return err
@@ -121,6 +126,11 @@ func (m *Manager) Resume(taskID string) error {
 	// status remains an invalid transition.
 	if st.Status == state.StatusRunning {
 		return nil
+	}
+	if st.Status == state.StatusResuming && st.Metadata["pause_mode"] != "deep" {
+		if err := m.reconcileShallowResume(st); err != nil {
+			return err
+		}
 	}
 	if st.Status != state.StatusSuspended {
 		return state.ErrInvalidTransition
@@ -135,27 +145,17 @@ func (m *Manager) Resume(taskID string) error {
 	// Restore the pre-pause memory.max BEFORE the thaw: a ballooned task
 	// must not revive squeezed into an OOM. st is persisted below, so the
 	// cleared marker commits with the resume.
-	m.RestorePauseBalloon(taskID, st)
-	if err := m.cg.Thaw(taskID); err != nil {
-		// Best-effort: if cgroup was already removed, still resume the FSM.
-		if !isNotExist(err) {
-			m.releaseQuota(taskID)
-			return err
-		}
-	}
 	if err := st.Transition(state.StatusResuming, state.ActorController, "auto-resume"); err != nil {
 		m.releaseQuota(taskID)
 		return err
 	}
 	if err := saveState(taskID, st); err != nil {
-		// Resuming was NOT persisted: on disk the task is still Suspended,
-		// but its cgroup was already thawed. Compensate by re-freezing so
-		// the frozen runtime matches the persisted Suspended state — then
-		// Resume can simply be retried. A missing cgroup (task exited,
-		// tests) is fine; other freeze errors have no remedy at this layer.
-		m.refreezeBestEffort(taskID)
 		m.releaseQuota(taskID)
 		return err
+	}
+	m.RestorePauseBalloon(taskID, st)
+	if err := m.cg.Thaw(taskID); err != nil && !isNotExist(err) {
+		return errors.Join(err, m.reconcileShallowResume(st))
 	}
 	if err := st.Transition(state.StatusRunning, state.ActorController, "resumed"); err != nil {
 		m.releaseQuota(taskID)

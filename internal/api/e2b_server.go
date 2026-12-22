@@ -66,7 +66,6 @@ func NewE2BServer() (*echo.Echo, error) {
 	// without waiting for the next lifecycleActivity request. The idle
 	// window restarts at its full duration (persisting the exact deadline
 	// across restarts is not tracked).
-	rearmAllAutopause(autoMgr)
 
 	e.Use(middleware.Logger())
 	e.Use(middleware.Recover())
@@ -100,7 +99,8 @@ func NewE2BServer() (*echo.Echo, error) {
 
 	// E2B SDK-compatible surface (see e2b_compat.go): root-level
 	// /sandboxes routes so official E2B SDKs can drive PVM.
-	registerE2BCompat(e, reg, autoMgr)
+	tmplStore := template.NewStore("")
+	registerE2BCompat(e, reg, autoMgr, tmplStore)
 
 	// Observability: /healthz, /version, /metrics (+opt-in pprof).
 	registerObservability(e, reg)
@@ -119,16 +119,17 @@ func NewE2BServer() (*echo.Echo, error) {
 
 	// Warm pool persistence + real (state-recorded) factory.
 	initPoolRuntime()
+	rearmAllAutopause(autoMgr)
 
 	// Deadline executor: refresh deadlines, lifecycle TTL, network budget.
-	startWatchdog()
+	startWatchdog(autoMgr)
 
 	// Per-task metrics view (net bytes, limits, deadlines).
 	registerWatchdogAPI(api)
 
 	// envd-compatible data plane (:49982 ws + :49983 Connect-JSON).
 	if os.Getenv("PVM_ENVD_ENABLED") == "1" {
-		if err := StartEnvdListeners(); err != nil {
+		if err := startEnvdListeners(autoMgr); err != nil {
 			return nil, err
 		}
 	}
@@ -388,7 +389,7 @@ func NewE2BServer() (*echo.Echo, error) {
 		release := taskLock(id)
 		defer release()
 		if err := snapshot.RollbackWithForce(id, req.SnapshotID, req.Force); err != nil {
-			if errors.Is(err, snapshot.ErrSpecMismatch) {
+			if errors.Is(err, snapshot.ErrSpecMismatch) || errors.Is(err, snapshot.ErrSnapshotInUse) {
 				return c.JSON(http.StatusConflict, map[string]string{"error": err.Error()})
 			}
 			if strings.Contains(err.Error(), "not found") {
@@ -642,6 +643,7 @@ func NewE2BServer() (*echo.Echo, error) {
 			AuditHash      string            `json:"audit_hash"`
 			Metadata       map[string]string `json:"metadata"`
 			FilesystemOnly bool              `json:"filesystem_only"`
+			TTL            string            `json:"ttl"`
 		}
 		if err := c.Bind(&req); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "bad request: " + err.Error()})
@@ -649,8 +651,18 @@ func NewE2BServer() (*echo.Echo, error) {
 		if v := c.QueryParam("filesystem_only"); v == "1" || v == "true" {
 			req.FilesystemOnly = true
 		}
+		var ttl time.Duration
+		if req.TTL != "" {
+			var err error
+			ttl, err = time.ParseDuration(req.TTL)
+			if err != nil || ttl <= 0 || req.AuditHash != "" {
+				return c.JSON(http.StatusBadRequest, map[string]string{"error": "ttl requires a positive duration and a snapshot without an audit reference"})
+			}
+		}
+		release := taskLock(id)
+		defer release()
 		snap, err := snapshot.CreateEventSnapshotWithOptions(id, req.EventID, req.AuditHash, req.Metadata,
-			snapshot.SnapshotOptions{FilesystemOnly: req.FilesystemOnly})
+			snapshot.SnapshotOptions{FilesystemOnly: req.FilesystemOnly, TTL: ttl})
 		if err != nil {
 			if strings.Contains(err.Error(), "not found") {
 				return c.JSON(http.StatusNotFound, map[string]string{"error": err.Error()})
@@ -946,14 +958,14 @@ func NewE2BServer() (*echo.Echo, error) {
 		}
 		keyFp, _ := c.Get("key_fp").(string)
 		t := approval.Ticket{
-			TaskID:          body.TaskID,
-			Target:          body.Target,
-			Tool:            body.Tool,
-			Params:          body.Params,
-			Evidence:        body.Evidence,
-			Why:             body.Why,
-			Rollback:        body.Rollback,
-			CreatedBy:       actor,
+			TaskID:         body.TaskID,
+			Target:         body.Target,
+			Tool:           body.Tool,
+			Params:         body.Params,
+			Evidence:       body.Evidence,
+			Why:            body.Why,
+			Rollback:       body.Rollback,
+			CreatedBy:      actor,
 			CreatedByKeyFp: keyFp,
 		}
 		if body.Deadline != "" {
@@ -1549,7 +1561,6 @@ func NewE2BServer() (*echo.Echo, error) {
 	})
 
 	// --- Templates (E2B-compatible surface: /templates) ---
-	tmplStore := template.NewStore("")
 	// Snapshot promotion / inspection / preview share the SAME store so
 	// alias updates are visible to every route.
 	registerTemplateExtras(api, tmplStore)
@@ -1887,6 +1898,15 @@ func rearmAllAutopause(autoMgr *lifecycle.Manager) {
 		return
 	}
 	for _, st := range sts {
+		if s := loadTaskSpec(st.ID); s != nil {
+			autoMgr.SetDeepPause(st.ID, s.Lifecycle.DeepPause)
+		}
+		if st.Status == state.StatusResuming {
+			if err := autoMgr.ReconcileResume(st.ID); err != nil {
+				log.Printf("lifecycle: reconcile %s: %v", st.ID, err)
+			}
+			continue
+		}
 		if st.Status != state.StatusRunning || st.IdleTimeout == "" {
 			continue
 		}

@@ -1,12 +1,14 @@
 package cgroup
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var validContainerID = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
@@ -240,6 +242,33 @@ func (m *Manager) Freeze(containerID string) error {
 	cgPath := filepath.Join(m.CgroupRoot, containerID)
 	freezeFile := filepath.Join(cgPath, "cgroup.freeze")
 	return os.WriteFile(freezeFile, []byte("1"), 0644)
+}
+
+// FreezeAndWait waits until the kernel confirms every process is frozen.
+// Callers own the matching thaw, including when waiting fails after freezing.
+func (m *Manager) FreezeAndWait(ctx context.Context, containerID string) error {
+	if err := m.Freeze(containerID); err != nil {
+		return err
+	}
+	events := filepath.Join(m.CgroupRoot, containerID, "cgroup.events")
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		data, err := os.ReadFile(events)
+		if err != nil {
+			return err
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			if line == "frozen 1" {
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
+	}
 }
 
 // Thaw resumes all processes in the cgroup

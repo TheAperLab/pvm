@@ -22,6 +22,16 @@ import (
 // /proc starttime of the process named by ContainerState.PID.
 const MetaPIDStart = "pid_start"
 
+const MetaPIDBoot = "pid_boot"
+
+func BootID() string {
+	data, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
 // ProcStartTime returns field 22 of /proc/<pid>/stat (the process start
 // time in clock ticks since boot) as a string token. The comm field is
 // parenthesized and may itself contain spaces and parens, so the record
@@ -62,8 +72,10 @@ func StampPID(st *ContainerState, pid int) {
 	}
 	if start, err := ProcStartTime(pid); err == nil {
 		st.Metadata[MetaPIDStart] = start
+		st.Metadata[MetaPIDBoot] = BootID()
 	} else {
 		delete(st.Metadata, MetaPIDStart)
+		delete(st.Metadata, MetaPIDBoot)
 	}
 }
 
@@ -74,6 +86,9 @@ func StampPID(st *ContainerState, pid int) {
 // there, we just cannot prove it is the original one.
 func PIDIdentityOK(st *ContainerState) bool {
 	if st == nil || st.PID <= 0 {
+		return false
+	}
+	if boot := st.Metadata[MetaPIDBoot]; boot != "" && boot != BootID() {
 		return false
 	}
 	live, err := ProcStartTime(st.PID)

@@ -382,6 +382,15 @@ func findMarkerEnd(collected []byte, token string) (int, int, int) {
 // or checked before a tail wait returns ctx.Err(); tail-wait errors, including
 // closure or cancellation, are converted to an exec timeout error.
 func (s *Session) Exec(ctx context.Context, cmd string, timeout time.Duration) (*Result, error) {
+	return s.exec(ctx, cmd, timeout, nil)
+}
+
+// ExecStream emits guest-attested console output while the command runs.
+func (s *Session) ExecStream(ctx context.Context, cmd string, timeout time.Duration, emit func([]byte) error) (*Result, error) {
+	return s.exec(ctx, cmd, timeout, emit)
+}
+
+func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, emit func([]byte) error) (*Result, error) {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
@@ -418,6 +427,8 @@ func (s *Session) Exec(ctx context.Context, cmd string, timeout time.Duration) (
 	}
 
 	var collected []byte
+	begun, emitted := false, false
+	endPrefix := []byte("__PVM_E_" + token + "__:")
 	off := int64(startOff)
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
@@ -439,12 +450,65 @@ func (s *Session) Exec(ctx context.Context, cmd string, timeout time.Duration) (
 		}
 		off = next
 		collected = append(collected, chunk...)
+		if emit != nil {
+			if !begun {
+				start := bytes.Index(collected, begin)
+				if start < 0 {
+					collected = append([]byte(nil), tailN(collected, len(begin)-1)...)
+					continue
+				}
+				lf := bytes.IndexByte(collected[start:], '\n')
+				if lf < 0 {
+					collected = collected[start:]
+					continue
+				}
+				begun = true
+				collected = collected[start+lf+1:]
+			}
+			end, _, exit := findMarkerEnd(collected, token)
+			n := end
+			if n < 0 {
+				n = consoleOutputLength(collected, endPrefix)
+			}
+			part := collected[:n]
+			if !emitted {
+				part = bytes.TrimLeft(part, "\r\n")
+			}
+			if len(part) > 0 {
+				if err := emit(part); err != nil {
+					return nil, err
+				}
+				emitted = true
+			}
+			if end >= 0 {
+				return &Result{ExitCode: exit, Duration: time.Since(started)}, nil
+			}
+			collected = append([]byte(nil), collected[n:]...)
+			continue
+		}
 		if ms, me, exit := findMarkerEnd(collected, token); ms >= 0 {
 			out := extractBetween(collected, begin, collected[ms:me])
 			return &Result{Stdout: out, ExitCode: exit, Duration: time.Since(started)}, nil
 		}
 	}
 	return nil, fmt.Errorf("console: exec timed out after %s (no END marker; guest may not be at a shell prompt); collected tail: %q", timeout, tailN(collected, 300))
+}
+
+// consoleOutputLength keeps only a suffix that could still form an end marker.
+func consoleOutputLength(data, marker []byte) int {
+	if i := bytes.LastIndex(data, marker); i >= 0 {
+		tail := data[i+len(marker):]
+		digits := bytes.TrimSuffix(tail, []byte{'\r'})
+		if len(digits) <= 3 && bytes.IndexFunc(digits, func(r rune) bool { return r < '0' || r > '9' }) < 0 {
+			return i
+		}
+	}
+	for length := min(len(data), len(marker)-1); length > 0; length-- {
+		if bytes.HasSuffix(data, marker[:length]) {
+			return len(data) - length
+		}
+	}
+	return len(data)
 }
 
 // tailN returns the last n bytes of buf.

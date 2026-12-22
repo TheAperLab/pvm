@@ -19,6 +19,7 @@ import (
 	"uml-container/internal/cow"
 	"uml-container/internal/fsjson"
 	"uml-container/internal/identity"
+	"uml-container/internal/image"
 	"uml-container/internal/jail"
 	"uml-container/internal/lifecycle"
 	"uml-container/internal/log"
@@ -212,6 +213,28 @@ func (m *Manager) Start(ctx context.Context, cfg *config.ContainerConfig) error 
 // the process has started. The caller MUST eventually call WaitExit to reap
 // the process, record the terminal status, and release the jail directory.
 func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (*Booted, error) {
+	booted := false
+	if !cfg.Ephemeral && !(cfg.UseVirtio && cfg.VhostUserSocket != "") && image.IsCachedRootfs(cfg.Rootfs) {
+		dir, err := state.ContainerDir(cfg.ID)
+		if err != nil {
+			return nil, err
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, err
+		}
+		privateRootfs := filepath.Join(dir, "rootfs.img")
+		if err := image.CloneRootfs(ctx, cfg.Rootfs, privateRootfs); err != nil {
+			return nil, err
+		}
+		defer func() {
+			if !booted {
+				_ = os.Remove(privateRootfs)
+			}
+		}()
+		privateCfg := *cfg
+		privateCfg.Rootfs = privateRootfs
+		cfg = &privateCfg
+	}
 	// Rootless hard boundary plumbing, BEFORE args are built: the uid range
 	// decides both the jail mapping and whether the tap is attached
 	// host-side and inherited as an fd (vec0:transport=fd) instead of being
@@ -225,7 +248,6 @@ func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (*Boote
 		fmt.Printf("Warning: uid range allocation for %s failed (%v); running with degraded mountns-only jail\n", cfg.ID, err)
 		uidBase, uidRange = 0, 0
 	}
-	booted := false
 	defer func() {
 		if !booted {
 			m.releaseUIDRange(cfg.ID)

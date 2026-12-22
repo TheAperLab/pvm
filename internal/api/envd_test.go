@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +20,7 @@ import (
 	"time"
 
 	"encoding/binary"
+	"uml-container/internal/console"
 	"uml-container/internal/state"
 )
 
@@ -425,5 +428,91 @@ func TestEnvdAuth_OpenWhenNoSecret(t *testing.T) {
 	h(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("no-secret mode stays open (loopback binding), got %d", rec.Code)
+	}
+}
+
+func TestEnvdCommandOutputArrivesBeforeExitThroughProxy(t *testing.T) {
+	mux := envdTestMux(t)
+	task := mustTask(t)
+	session := console.Default().Attach(task)
+	t.Cleanup(func() { console.Default().Detach(task) })
+	script, input := io.Pipe()
+	session.SetStdin(input)
+	t.Cleanup(func() { input.Close(); script.Close() })
+	allowExit := make(chan struct{})
+	defer close(allowExit)
+	go func() {
+		reader := bufio.NewReader(script)
+		_, _ = reader.ReadString('\n')
+		begin, _ := reader.ReadString('\n')
+		_, _ = reader.ReadString('\n')
+		end, _ := reader.ReadString('\n')
+		_, _ = session.Write([]byte(strings.TrimSpace(strings.TrimPrefix(begin, "echo ")) + "\n"))
+		_, _ = session.Write([]byte("output before exit"))
+		<-allowExit
+		_, _ = session.Write([]byte(strings.ReplaceAll(strings.TrimSpace(strings.TrimPrefix(end, "echo ")), "$?", "0") + "\n"))
+	}()
+	upstream := httptest.NewServer(mux)
+	defer upstream.Close()
+	target, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.FlushInterval = -1
+	server := httptest.NewServer(proxy)
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/process.Process/Start",
+		strings.NewReader(`{"process":{"cmd":"echo output"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Task-Id", task)
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.Header.Get("X-Accel-Buffering") != "no" {
+		t.Fatalf("missing proxy buffering directive: %v", resp.Header)
+	}
+	// The fake guest cannot write its end marker until the test reads output.
+	_, _, err = envdReadEnvelope(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, payload, err := envdReadEnvelope(resp.Body)
+	var frame struct {
+		Event struct {
+			Data struct{ Stdout []byte }
+		}
+	}
+	if err != nil || json.Unmarshal(payload, &frame) != nil || string(frame.Event.Data.Stdout) != "output before exit" {
+		t.Fatalf("streamed frame = %s, err = %v", payload, err)
+	}
+}
+
+func TestEnvdOversizeUploadPreservesFile(t *testing.T) {
+	mux := envdTestMux(t)
+	task := mustTask(t)
+	upload := func(body string, length int64) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/files?path=file.txt", strings.NewReader(body))
+		req.Header.Set("X-Task-Id", task)
+		req.ContentLength = length
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := upload("original", 8); rec.Code != http.StatusOK {
+		t.Fatalf("initial upload: %d %s", rec.Code, rec.Body)
+	}
+	if rec := upload("changed", 256<<20+1); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversize upload: %d %s", rec.Code, rec.Body)
+	}
+	got, err := os.ReadFile(filepath.Join(state.Root(), task, "workspace", "file.txt"))
+	if err != nil || string(got) != "original" {
+		t.Fatalf("upload replaced prior data: %q %v", got, err)
 	}
 }

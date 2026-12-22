@@ -4,7 +4,7 @@ package lifecycle
 //
 // The normal autopause reclaims only CPU (cgroup freeze): the UML process
 // — and its whole guest — stays resident. A DEEP pause checkpoints the
-// process tree to disk (criu dump, leave-running=false stops it), marks
+// process tree to disk (criu dump --leave-stopped), marks
 // the task Suspended with pause_mode=deep, and only then kills the
 // process: host memory drops to zero while the task stays resumable.
 // DeepResume revives the exact execution state (open FDs, memory,
@@ -19,9 +19,12 @@ package lifecycle
 // DeepPause call — the caller can fall back to the shallow freeze.
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -33,6 +36,11 @@ import (
 // land under <containerDir>/deeppause/criu and are recorded in the state
 // metadata (pause_mode=deep, pause_memory=<dir>).
 func (m *Manager) DeepPause(taskID string) error {
+	unlock, err := lockResume(taskID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	st, err := state.LoadState(taskID)
 	if err != nil {
 		return fmt.Errorf("lifecycle: deep pause %s: %w", taskID, err)
@@ -46,148 +54,278 @@ func (m *Manager) DeepPause(taskID string) error {
 	if snapshot.CRIUBin() == "" {
 		return snapshot.ErrCRIUUnavailable
 	}
-	// PID identity: the recorded pid must still name the ORIGINAL process.
-	// A recycled pid would make criu dump (and the SIGKILL below) hit an
-	// innocent victim; refuse before anything touches the process tree.
 	if !state.PIDIdentityOK(st) {
-		return fmt.Errorf("lifecycle: deep pause %s: pid %d no longer names the original "+
-			"process (recycled or gone)", taskID, st.PID)
+		return fmt.Errorf("lifecycle: deep pause %s: process identity changed", taskID)
 	}
-	// Consistency freeze first (same barrier as event snapshots): the dump
-	// must describe a quiet process tree.
-	if err := m.cg.Freeze(taskID); err != nil && !isNotExist(err) {
-		return fmt.Errorf("lifecycle: deep pause freeze %s: %w", taskID, err)
-	}
-
 	dir, err := state.ContainerDir(taskID)
 	if err != nil {
-		// The cgroup is already frozen: thaw on the way out or the task
-		// stays Running-but-frozen with no recovery path.
-		m.thawBestEffort(taskID)
-		return fmt.Errorf("lifecycle: deep pause %s: %w", taskID, err)
+		return err
 	}
-	memDir := filepath.Join(dir, "deeppause", "criu")
-	if err := snapshot.DumpMemory(st.PID, memDir, false); err != nil {
-		m.thawBestEffort(taskID)
+	parent := filepath.Join(dir, "deeppause")
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return err
+	}
+	staging, err := os.MkdirTemp(parent, ".checkpoint-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(staging)
+	if err := snapshot.RecordCheckpointRuntime(staging); err != nil {
+		return err
+	}
+	restart := true
+	defer func() {
+		if restart && state.PIDIdentityOK(st) {
+			_ = syscall.Kill(st.PID, syscall.SIGCONT)
+		}
+	}()
+	if err := snapshot.DumpMemoryStopped(st.PID, staging); err != nil {
 		return fmt.Errorf("lifecycle: deep pause dump %s: %w", taskID, err)
 	}
+	memDir := filepath.Join(parent, "criu")
+	if err := os.RemoveAll(memDir); err != nil {
+		return err
+	}
+	if err := os.Rename(staging, memDir); err != nil {
+		return err
+	}
 
-	// Persist Suspended BEFORE the kill so WaitExit's guard sees the deep
-	// mode and does not record a terminal status for the intentional death.
 	if st.Metadata == nil {
 		st.Metadata = map[string]string{}
 	}
 	st.Metadata["pause_mode"] = "deep"
 	st.Metadata["pause_memory"] = memDir
-	if err := st.Transition(state.StatusSuspended, state.ActorSystem,
-		"deep pause: memory checkpointed, process killed"); err != nil {
-		m.thawBestEffort(taskID)
-		return fmt.Errorf("lifecycle: deep pause %s: %w", taskID, err)
+	if err := st.Transition(state.StatusSuspended, state.ActorSystem, "deep pause: checkpoint published"); err != nil {
+		return err
 	}
 	if err := state.SaveState(taskID, st); err != nil {
-		m.thawBestEffort(taskID)
-		return fmt.Errorf("lifecycle: deep pause %s: %w", taskID, err)
+		return err
 	}
-
-	// Now the memory can actually go away. A non-ESRCH kill failure must
-	// not silently return success with a live process behind a
-	// Suspended+deep record: retry once, then roll the state back
-	// (metadata cleared, Running again, persisted) BEFORE thawing — if the
-	// rollback itself fails the cgroup stays FROZEN so the process can
-	// never run against stale deep-pause bookkeeping (and DeepResume no
-	// longer sees pause_mode=deep, so it cannot "restore" onto a live tree).
-	if err := syscall.Kill(st.PID, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
-		if retry := syscall.Kill(st.PID, syscall.SIGKILL); retry != nil && retry != syscall.ESRCH {
-			delete(st.Metadata, "pause_mode")
-			delete(st.Metadata, "pause_memory")
-			rolledBack := false
-			if st.Transition(state.StatusResuming, state.ActorSystem, "deep pause kill failed: rolling back") == nil {
-				if st.Transition(state.StatusRunning, state.ActorSystem, "deep pause kill failed: rolled back") == nil {
-					rolledBack = state.SaveState(taskID, st) == nil
-				}
-			}
-			if !rolledBack {
-				return fmt.Errorf(
-					"lifecycle: deep pause %s: kill %d failed and the state rollback "+
-						"failed; task left FROZEN as Suspended+deep (recover manually): %w",
-					taskID, st.PID, err)
-			}
-			m.thawBestEffort(taskID)
-			return fmt.Errorf(
-				"lifecycle: deep pause %s: kill %d failed after checkpoint; "+
-					"state restored to Running and cgroup thawed: %w",
-				taskID, st.PID, err)
+	restart = false
+	if state.PIDIdentityOK(st) {
+		if err := syscall.Kill(st.PID, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			// Keep the stopped process and durable snapshot available for
+			// reconciliation rather than resuming onto conflicting state.
+			return fmt.Errorf("lifecycle: deep pause %s: terminate checkpointed process: %w", taskID, err)
 		}
 	}
 	m.Disarm(taskID)
-	// The process is gone and its memory now lives on disk: release the
-	// pool's memory reservation for this task.
 	m.releaseQuota(taskID)
 	return nil
 }
 
 // DeepResume revives a deep-paused task from its memory images.
 func (m *Manager) DeepResume(taskID string) error {
+	unlock, err := lockResume(taskID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	st, err := state.LoadState(taskID)
 	if err != nil {
 		return fmt.Errorf("lifecycle: deep resume %s: %w", taskID, err)
 	}
-	if st.Status != state.StatusSuspended || st.Metadata["pause_mode"] != "deep" {
-		return fmt.Errorf("lifecycle: deep resume %s: task is not deep-paused (status %s)",
-			taskID, st.Status)
+	if st.Status == state.StatusRunning {
+		return nil
+	}
+	if st.Metadata["pause_mode"] != "deep" ||
+		(st.Status != state.StatusSuspended && st.Status != state.StatusResuming) {
+		return fmt.Errorf("lifecycle: deep resume %s: %w (%s)", taskID, state.ErrInvalidTransition, st.Status)
+	}
+	dir, err := state.ContainerDir(taskID)
+	if err != nil {
+		return err
 	}
 	memDir := st.Metadata["pause_memory"]
-	if memDir == "" {
-		return fmt.Errorf("lifecycle: deep resume %s: no pause_memory recorded", taskID)
+	if info, err := os.Lstat(memDir); err != nil || !info.IsDir() {
+		return fmt.Errorf("lifecycle: deep resume %s: memory images missing", taskID)
 	}
-	if _, err := os.Stat(memDir); err != nil {
-		return fmt.Errorf("lifecycle: deep resume %s: memory images missing: %w", taskID, err)
+	if memDir != filepath.Join(dir, "deeppause", "criu") {
+		return fmt.Errorf("lifecycle: deep resume %s: invalid checkpoint path", taskID)
 	}
-	// Re-reserve the memory the deep pause released BEFORE restoring: the
-	// guest's pages are about to become resident again, and a quota refusal
-	// must leave the task suspended rather than overcommit the tenant.
+
+	if st.Status == state.StatusResuming {
+		if err := m.reconcileDeepResume(st, memDir, false); err != nil {
+			return err
+		}
+		if st.Status == state.StatusRunning {
+			return nil
+		}
+	}
+	if st.PID > 0 && state.PIDIdentityOK(st) {
+		return fmt.Errorf("lifecycle: deep resume %s: original process still exists", taskID)
+	}
+	if err := snapshot.CheckCheckpointRuntime(memDir); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(memDir, "restore.pid")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	if err := m.reserveQuota(taskID); err != nil {
-		return fmt.Errorf("lifecycle: deep resume %s: %w", taskID, err)
+		return err
 	}
 	if err := st.Transition(state.StatusResuming, state.ActorSystem, "deep resume"); err != nil {
 		m.releaseQuota(taskID)
-		return fmt.Errorf("lifecycle: deep resume %s: %w", taskID, err)
-	}
-	restoredPID, err := snapshot.RestoreMemory(memDir)
-	if err != nil {
-		// Back to Suspended: the images (and the deep mode) survive for a
-		// retry or an operator's fresh-boot rollback.
-		m.releaseQuota(taskID)
-		_ = st.Transition(state.StatusSuspended, state.ActorSystem, "deep resume failed: "+err.Error())
-		_ = state.SaveState(taskID, st)
-		return fmt.Errorf("lifecycle: deep resume %s: %w", taskID, err)
-	}
-	delete(st.Metadata, "pause_mode")
-	delete(st.Metadata, "pause_memory")
-	// Stamp the ACTUAL restored root pid (criu --pidfile) — not the stale
-	// pre-checkpoint one — so a second DeepPause passes the recycled-pid
-	// guard (the historical code zeroed the PID, which made every later
-	// deep pause fail with "no live PID recorded"). The running state is
-	// persisted only after the stamp succeeded.
-	state.StampPID(st, restoredPID)
-	if err := st.Transition(state.StatusRunning, state.ActorSystem,
-		"deep resume complete"); err != nil {
-		m.releaseQuota(taskID)
-		return fmt.Errorf("lifecycle: deep resume %s: %w", taskID, err)
-	}
-	if err := state.SaveState(taskID, st); err != nil {
-		// The guest is already restored and resident, so the reservation
-		// stands: the caller sees the persist failure and can retry the
-		// save, while quota stays consistent with the running process.
 		return err
 	}
-	// Mirror shallow Resume: DeepPause disarmed the idle timer, so a
-	// deep-resumed task must be re-armed here or it stays exempt from
-	// autopause for the rest of its life.
-	if d, derr := time.ParseDuration(st.IdleTimeout); derr == nil && d > 0 {
-		m.Arm(taskID, d)
+	st.DeepResume = &state.DeepResumeIntent{BootID: state.BootID()}
+	if err := state.SaveState(taskID, st); err != nil {
+		m.releaseQuota(taskID)
+		return err
+	}
+	pid, err := snapshot.RestoreMemoryWithWorker(memDir, func(worker int) error {
+		start, err := state.ProcStartTime(worker)
+		if err != nil {
+			return err
+		}
+		st.DeepResume.WorkerPID, st.DeepResume.WorkerStart = worker, start
+		return state.SaveState(taskID, st)
+	})
+	if err != nil {
+		return errors.Join(err, m.reconcileDeepResume(st, memDir, true))
+	}
+	state.StampPID(st, pid)
+	if st.Metadata[state.MetaPIDStart] == "" {
+		return errors.Join(fmt.Errorf("lifecycle: restored process %d did not stay alive", pid), m.reconcileDeepResume(st, memDir, true))
+	}
+	st.DeepResume.Restored = true
+	if err := state.SaveState(taskID, st); err != nil {
+		return err
+	}
+	return m.finishDeepResume(st)
+}
+
+// ReconcileResume resolves an interrupted resume without starting a second guest.
+func (m *Manager) ReconcileResume(taskID string) error {
+	unlock, err := lockResume(taskID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	st, err := state.LoadState(taskID)
+	if err != nil || st.Status != state.StatusResuming {
+		return err
+	}
+	if st.Metadata["pause_mode"] == "deep" {
+		dir, err := state.ContainerDir(taskID)
+		if err != nil {
+			return err
+		}
+		memDir := filepath.Join(dir, "deeppause", "criu")
+		if st.Metadata["pause_memory"] != memDir {
+			return fmt.Errorf("lifecycle: reconcile %s: invalid checkpoint path", taskID)
+		}
+		return m.reconcileDeepResume(st, memDir, false)
+	}
+	return m.reconcileShallowResume(st)
+}
+
+func (m *Manager) reconcileShallowResume(st *state.ContainerState) error {
+	taskID := st.ID
+	// A shallow resume only thaws an existing task. Refreeze it and let a
+	// subsequent resume repeat quota admission and the normal state change.
+	if !state.PIDIdentityOK(st) {
+		if err := st.Transition(state.StatusFailed, state.ActorSystem, "resume interrupted: process gone"); err != nil {
+			return err
+		}
+	} else {
+		if err := m.cg.Freeze(taskID); err != nil && !isNotExist(err) {
+			return err
+		}
+		if err := st.Transition(state.StatusSuspended, state.ActorSystem, "resume interrupted: refrozen"); err != nil {
+			return err
+		}
+	}
+	if err := state.SaveState(taskID, st); err != nil {
+		return err
+	}
+	m.releaseQuota(taskID)
+	return nil
+}
+
+func (m *Manager) reconcileDeepResume(st *state.ContainerState, memDir string, workerFinished bool) error {
+	intent := st.DeepResume
+	currentBoot := state.BootID()
+	sameBoot := intent == nil || intent.BootID == "" || currentBoot == "" || intent.BootID == currentBoot
+	if sameBoot && intent != nil && intent.Restored && st.Metadata[state.MetaPIDStart] != "" && state.PIDIdentityOK(st) {
+		if err := m.reserveQuota(st.ID); err != nil {
+			return err
+		}
+		return m.finishDeepResume(st)
+	}
+	if sameBoot {
+		if intent != nil && !workerFinished {
+			if intent.WorkerStart == "" {
+				return fmt.Errorf("lifecycle: %s: restore worker identity was not recorded", st.ID)
+			}
+			start, err := state.ProcStartTime(intent.WorkerPID)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			if start == intent.WorkerStart {
+				return fmt.Errorf("lifecycle: %s: restore worker is still running", st.ID)
+			}
+		}
+		raw, err := os.ReadFile(filepath.Join(memDir, "restore.pid"))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err == nil {
+			pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+			if err != nil || pid <= 0 {
+				return fmt.Errorf("lifecycle: %s: invalid restore pidfile", st.ID)
+			}
+			if _, err := state.ProcStartTime(pid); !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("lifecycle: %s: cannot adopt unconfirmed restore process %d", st.ID, pid)
+			}
+		}
+	}
+	st.DeepResume = nil
+	if err := st.Transition(state.StatusSuspended, state.ActorSystem, "restore interrupted: checkpoint retained"); err != nil {
+		return err
+	}
+	if err := state.SaveState(st.ID, st); err != nil {
+		return err
+	}
+	m.releaseQuota(st.ID)
+	return nil
+}
+
+func (m *Manager) finishDeepResume(st *state.ContainerState) error {
+	if err := m.cg.Thaw(st.ID); err != nil && !isNotExist(err) {
+		return err
+	}
+	st.DeepResume = nil
+	delete(st.Metadata, "pause_mode")
+	delete(st.Metadata, "pause_memory")
+	if err := st.Transition(state.StatusRunning, state.ActorSystem, "deep resume complete"); err != nil {
+		return err
+	}
+	if err := state.SaveState(st.ID, st); err != nil {
+		return err
+	}
+	if d, err := time.ParseDuration(st.IdleTimeout); err == nil && d > 0 {
+		m.Arm(st.ID, d)
 	}
 	return nil
+}
+
+// The lock also covers a second controller or a startup scan during restore.
+func lockResume(taskID string) (func(), error) {
+	dir, err := state.ContainerDir(taskID)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, ".resume.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("lifecycle: resume %s busy: %w", taskID, err)
+	}
+	return func() { _ = f.Close() }, nil
 }
 
 // IsDeepPaused reports whether the task's persisted state is a deep pause
@@ -197,7 +335,7 @@ func IsDeepPaused(taskID string) bool {
 	if err != nil || st == nil {
 		return false
 	}
-	return st.Status == state.StatusSuspended && st.Metadata["pause_mode"] == "deep"
+	return (st.Status == state.StatusSuspended || st.Status == state.StatusResuming) && st.Metadata["pause_mode"] == "deep"
 }
 
 // SetDeepPause arms per-task deep mode for the AUTOPAUSE path: when the

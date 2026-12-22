@@ -61,6 +61,27 @@ func (l Limits) validate() error {
 // Extract unpacks the tar stream r into dest (which must already exist),
 // enforcing the safety rules of this package with the given limits.
 func Extract(r io.Reader, dest string, limits Limits) error {
+	return extract(r, dest, limits, nil)
+}
+
+// RootfsEntry records the numeric ownership and guest permission bits of a
+// validated archive entry. Its host staging file stays owned by the builder.
+type RootfsEntry struct {
+	UID, GID int
+	Mode     os.FileMode
+}
+
+// StageRootfs extracts a root filesystem into a private directory so a
+// mount-free image builder can apply guest ownership without host chown.
+func StageRootfs(r io.Reader, dest string, limits Limits) (map[string]RootfsEntry, error) {
+	entries := make(map[string]RootfsEntry)
+	if err := extract(r, dest, limits, entries); err != nil {
+		return nil, err
+	}
+	return entries, nil
+}
+
+func extract(r io.Reader, dest string, limits Limits, rootfs map[string]RootfsEntry) error {
 	if err := limits.validate(); err != nil {
 		return err
 	}
@@ -101,12 +122,19 @@ func Extract(r io.Reader, dest string, limits Limits) error {
 			return err
 		}
 		target := filepath.Join(absDest, name)
+		entry := RootfsEntry{UID: hdr.Uid, GID: hdr.Gid, Mode: os.FileMode(hdr.Mode).Perm()}
+		if rootfs != nil && (entry.UID < 0 || entry.GID < 0 || uint64(entry.UID) >= 1<<32-1 || uint64(entry.GID) >= 1<<32-1) {
+			return fmt.Errorf("tarutil: invalid ownership for %q", name)
+		}
 		switch hdr.Typeflag {
 		case tar.TypeDir:
 			if err := checkNoSymlinkAncestor(absDest, target); err != nil {
 				return err
 			}
 			perm := os.FileMode(hdr.Mode).Perm() & 0777 //nolint:gosec // masked to permission bits (strips setuid/setgid/sticky)
+			if rootfs != nil {
+				perm |= 0o700
+			}
 			// Record the intended mode even for pre-existing directories
 			// (last entry for a path wins). Create with owner-write added so
 			// nested members can still be created under it; the recorded mode
@@ -123,7 +151,11 @@ func Extract(r io.Reader, dest string, limits Limits) error {
 			if total > limits.MaxTotalBytes {
 				return fmt.Errorf("tarutil: archive exceeds total size limit %d; aborting", limits.MaxTotalBytes)
 			}
-			if err := extractFile(tr, absDest, target, name, hdr.Mode, hdr.Size); err != nil {
+			mode := hdr.Mode
+			if rootfs != nil {
+				mode |= 0o400
+			}
+			if err := extractFile(tr, absDest, target, name, mode, hdr.Size); err != nil {
 				return err
 			}
 		case tar.TypeSymlink:
@@ -134,10 +166,20 @@ func Extract(r io.Reader, dest string, limits Limits) error {
 			if err := extractHardlink(hdr, absDest, target); err != nil {
 				return err
 			}
+			if rootfs != nil {
+				linkName, err := safeName(hdr.Linkname)
+				if err != nil {
+					return err
+				}
+				entry = rootfs[linkName]
+			}
 		case tar.TypeChar, tar.TypeBlock, tar.TypeFifo:
 			return fmt.Errorf("tarutil: unsupported entry type %d at %q (device node/fifo); aborting", hdr.Typeflag, hdr.Name)
 		default:
 			return fmt.Errorf("tarutil: unsupported entry type %d at %q; aborting", hdr.Typeflag, hdr.Name)
+		}
+		if rootfs != nil {
+			rootfs[name] = entry
 		}
 	}
 }

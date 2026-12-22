@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"uml-container/internal/cow"
+	"uml-container/internal/image"
 	"uml-container/internal/state"
 )
 
@@ -41,6 +42,8 @@ func RollbackWithForce(taskID, snapshotID string, force bool) error {
 
 	rollbackMu.Lock()
 	defer rollbackMu.Unlock()
+	eventSnapshotMu.Lock()
+	defer eventSnapshotMu.Unlock()
 
 	dir, err := state.ContainerDir(taskID)
 	if err != nil {
@@ -116,6 +119,7 @@ func RollbackWithForce(taskID, snapshotID string, force bool) error {
 	// 2. Restore disk overlay if present in snapshot
 	snapOverlay := filepath.Join(targetSnapDir, "overlay.qcow2")
 	currOverlay := filepath.Join(dir, "overlay.qcow2")
+	var rawRestored bool
 	if _, err := os.Stat(snapOverlay); err == nil {
 		tmpOverlay := filepath.Join(dir, ".tmp-rb-overlay.qcow2")
 		_ = os.Remove(tmpOverlay)
@@ -138,6 +142,30 @@ func RollbackWithForce(taskID, snapshotID string, force bool) error {
 			_ = os.Remove(tmpOverlay)
 			return fmt.Errorf("snapshot: failed to replace overlay: %w", err)
 		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		raw := filepath.Join(targetSnapDir, "rootfs.img")
+		if _, err := os.Stat(raw); err == nil {
+			if currentState != nil && (currentState.Status == state.StatusResuming || state.PIDIdentityOK(currentState)) {
+				return fmt.Errorf("%w: stop the task before restoring its raw rootfs", ErrSnapshotInUse)
+			}
+			tmp, err := os.MkdirTemp(dir, ".rollback-")
+			if err != nil {
+				return err
+			}
+			defer os.RemoveAll(tmp)
+			staged := filepath.Join(tmp, "rootfs.img")
+			if err := image.CloneRootfs(context.Background(), raw, staged); err != nil {
+				return err
+			}
+			if err := os.Rename(staged, filepath.Join(dir, "rootfs.img")); err != nil {
+				return err
+			}
+			rawRestored = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	} else {
+		return err
 	}
 
 	// 3. Restore state machine (currentState was loaded pre-mutation by the
@@ -183,12 +211,18 @@ func RollbackWithForce(taskID, snapshotID string, force bool) error {
 	if targetStatus == "" {
 		targetStatus = state.StatusReady
 	}
+	if rawRestored {
+		targetStatus = state.StatusReady
+		delete(targetState.Metadata, "pause_mode")
+		delete(targetState.Metadata, "pause_memory")
+		targetState.DeepResume = nil
+	}
 
 	now := time.Now().UTC()
 	targetState.ID = taskID
 	targetState.Name = taskID
 	targetState.Status = targetStatus
-	targetState.PID = 0 // process is stopped/reset after rollback
+	state.StampPID(targetState, 0)
 
 	// Record rollback in the transition log
 	rollbackTrans := state.Transition{

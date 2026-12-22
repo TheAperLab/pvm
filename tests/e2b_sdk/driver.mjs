@@ -33,11 +33,12 @@ check('list returns empty array', Array.isArray(list) && list.length === 0, JSON
 const badKey = 'wrong-key'
 await expectReject('wrong key rejected', Sandbox.list(badKey), 'unauthenticated')
 
-// 3. create without templateID -> 400, SDK reports "bad request".
+// 3. The legacy SDK replaces an empty template with "base". The test
+// server has no registered templates, so the route returns 404.
 await expectReject(
-  'create(empty) reports bad request',
+  'create(empty) reports missing default template',
   Sandbox.create(''),
-  'bad request'
+  'Not Found'
 )
 
 // 4. create with an invalid templateID (path traversal) -> 400 bad request.

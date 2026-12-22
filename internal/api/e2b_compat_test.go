@@ -5,9 +5,11 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"github.com/labstack/echo/v4"
 
 	"uml-container/internal/state"
+	sdk "uml-container/sdk/go"
 )
 
 func newCompatEcho(t *testing.T) *echo.Echo {
@@ -556,5 +559,67 @@ func TestE2BCompatConnect(t *testing.T) {
 	// Unknown sandbox is 404.
 	if rec = doCompat(t, e, http.MethodPost, "/sandboxes/nope/connect", "secret", `{}`, false); rec.Code != http.StatusNotFound {
 		t.Fatalf("unknown sandbox: expected 404, got %d", rec.Code)
+	}
+}
+
+func TestE2Bv2PaginationAndConnectDeadline(t *testing.T) {
+	e := newCompatEcho(t)
+	start := time.Now().UTC().Add(-time.Hour)
+	deadline := time.Now().UTC().Add(time.Hour)
+	for _, id := range []string{"v2-b", "v2-a", "v2-c"} {
+		st := &state.ContainerState{ID: id, Name: id, Status: state.StatusRunning,
+			StartedAt: start, Deadline: deadline, Metadata: map[string]string{"group": "a&b"}}
+		if id == "v2-c" {
+			st.Status = state.StatusSuspended
+		}
+		if err := state.SaveState(id, st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	q := url.Values{"limit": {"1"}, "state": {"running"}, "metadata": {"group=a%26b"}}
+	for _, want := range []string{"v2-a", "v2-b"} {
+		rec := doCompat(t, e, http.MethodGet, "/v2/sandboxes?"+q.Encode(), "secret", "", false)
+		var page []e2bSandboxInfoView
+		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &page) != nil || len(page) != 1 || page[0].SandboxID != want {
+			t.Fatalf("page for %s: %d %s", want, rec.Code, rec.Body)
+		}
+		cursor := rec.Header().Get("X-Next-Token")
+		if (cursor != "") != (want == "v2-a") {
+			t.Fatalf("unexpected cursor %q at %s", cursor, want)
+		}
+		q.Set("nextToken", cursor)
+	}
+	for _, tt := range []struct {
+		body string
+		code int
+	}{{`{"timeout":0}`, 400}, {`{"timeout":2}`, 200}} {
+		rec := doCompat(t, e, http.MethodPost, "/v2/sandboxes/v2-a/connect", "secret", tt.body, false)
+		if rec.Code != tt.code {
+			t.Fatalf("connect with %s: %d %s", tt.body, rec.Code, rec.Body)
+		}
+	}
+	st, err := state.LoadState("v2-a")
+	if err != nil || !st.Deadline.Equal(deadline) {
+		t.Fatalf("short connect altered the deadline: %+v %v", st, err)
+	}
+}
+
+func TestSDKCreateReachesRealCreateHandler(t *testing.T) {
+	t.Setenv("PVM_TEMPLATE_ROOT", t.TempDir())
+	server := httptest.NewServer(newCompatEcho(t))
+	defer server.Close()
+	client, err := sdk.NewClient(sdk.Config{APIURL: server.URL, APIKey: "secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	opts := sdk.CreateSandboxOptions{Template: "missing-template", Metadata: map[string]string{"test": "sdk"}}
+	for _, create := range []func(context.Context, sdk.CreateSandboxOptions) (*sdk.SandboxInfo, error){
+		client.CreateSandbox, client.CreateSandboxV2,
+	} {
+		_, err := create(context.Background(), opts)
+		if err == nil || !strings.Contains(err.Error(), "404") || strings.Contains(err.Error(), "templateID is required") {
+			t.Fatalf("request did not reach template lookup: %v", err)
+		}
 	}
 }

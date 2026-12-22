@@ -90,10 +90,11 @@ THAWED=$(cat "$PVM_CGROUP_ROOT/$TASK_ID/cgroup.freeze")
 [ "$THAWED" = "0" ] || fail "expected cgroup.freeze=0, got: $THAWED"
 echo "   resumed -> status=running, cgroup.freeze=0 ✓"
 
-echo "--- 5. Resuming already running task returns 409 Conflict"
+echo "--- 5. Resuming an already running task succeeds without changing its state"
 STATUS=$(req_status POST "/tasks/$TASK_ID/resume")
-[ "$STATUS" = "409" ] || fail "expected 409 when resuming running task, got: $STATUS"
-echo "   duplicate resume rejected 409 ✓"
+[ "$STATUS" = "200" ] || fail "expected 200 when resuming running task, got: $STATUS"
+[ "$(jq -r .status "$PVM_STATE_ROOT/$TASK_ID/state.json")" = "running" ] || fail "duplicate resume changed task state"
+echo "   duplicate resume is idempotent ✓"
 
 echo "--- 6. Pause on non-existent task returns 404"
 STATUS=$(req_status POST "/tasks/non-existent/pause")

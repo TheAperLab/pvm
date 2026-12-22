@@ -2,12 +2,23 @@ package image
 
 import (
 	"archive/tar"
+	"bytes"
+	"context"
 	"fmt"
+	"io"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"uml-container/internal/state"
+
+	"github.com/google/go-containerregistry/pkg/crane"
+	"github.com/google/go-containerregistry/pkg/registry"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
+	"github.com/google/go-containerregistry/pkg/v1/mutate"
+	"github.com/google/go-containerregistry/pkg/v1/tarball"
 )
 
 func TestPull_AlreadyExistsShortCircuits(t *testing.T) {
@@ -128,38 +139,8 @@ func TestPull_RejectsNonAllowlistedRegistry(t *testing.T) {
 	}
 }
 
-func TestUnusedTempPath_DoesNotCreateFile(t *testing.T) {
-	// Pull must hand CreateExt4Image a path that does not exist yet so the
-	// image's O_CREATE|O_EXCL reservation actually owns the name; a
-	// pre-created file would make that open fail with EEXIST.
-	dir := t.TempDir()
-	p, err := unusedTempPath(dir, "img-", ".img.tmp")
-	if err != nil {
-		t.Fatalf("unusedTempPath: %v", err)
-	}
-	if filepath.Dir(p) != dir {
-		t.Fatalf("path %q is not under %s", p, dir)
-	}
-	base := filepath.Base(p)
-	if !strings.HasPrefix(base, "img-") || !strings.HasSuffix(base, ".img.tmp") {
-		t.Fatalf("unexpected temp name shape: %q", base)
-	}
-	if _, err := os.Lstat(p); !os.IsNotExist(err) {
-		t.Fatalf("unusedTempPath must not create the file; stat err = %v", err)
-	}
-	// Allocations must not repeat (advisory uniqueness; O_EXCL inside
-	// CreateExt4Image remains the authoritative guard).
-	p2, err := unusedTempPath(dir, "img-", ".img.tmp")
-	if err != nil {
-		t.Fatalf("unusedTempPath (second call): %v", err)
-	}
-	if p2 == p {
-		t.Fatalf("two allocations returned the same path %q", p)
-	}
-}
-
 // writeTar builds a tarball from the given headers (regular-file members get
-// a small payload) and returns its path, for checkTarEntryTypes tests.
+// a small payload) and returns its path, for rootfs build tests.
 func writeTar(t *testing.T, headers []*tar.Header) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "layer.tar")
@@ -185,7 +166,7 @@ func writeTar(t *testing.T, headers []*tar.Header) string {
 	return path
 }
 
-func TestCheckTarEntryTypes(t *testing.T) {
+func TestBuildRootfsRejectsSpecialEntries(t *testing.T) {
 	// The supported member set mirrors what tarutil.Extract handles.
 	supported := []*tar.Header{
 		{Name: "etc/", Typeflag: tar.TypeDir, Mode: 0755},
@@ -224,10 +205,24 @@ func TestCheckTarEntryTypes(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := checkTarEntryTypes(writeTar(t, tc.headers))
-			if tc.wantErr == "" {
+			src := writeTar(t, tc.headers)
+			dir := t.TempDir()
+			artifact := filepath.Join(dir, "image.ext4")
+			err := buildRootfs(context.Background(), dir, artifact, func(w io.Writer) error {
+				file, err := os.Open(src)
 				if err != nil {
-					t.Fatalf("checkTarEntryTypes: unexpected error: %v", err)
+					return err
+				}
+				defer file.Close()
+				_, err = io.Copy(w, file)
+				return err
+			})
+			if tc.wantErr == "" {
+				if !ext4TarSupported() && os.Geteuid() != 0 {
+					t.Skip("mke2fs lacks tar support")
+				}
+				if err != nil {
+					t.Fatalf("buildRootfs: unexpected error: %v", err)
 				}
 				return
 			}
@@ -238,6 +233,42 @@ func TestCheckTarEntryTypes(t *testing.T) {
 				t.Fatalf("error should name the offending entry %q, got: %v", tc.wantErr, err)
 			}
 		})
+	}
+}
+
+func TestRootfsRetainsOwnershipAndHardLinks(t *testing.T) {
+	if _, err := exec.LookPath("debugfs"); err != nil || (!ext4TarSupported() && os.Geteuid() != 0) {
+		t.Skip("ext4 build tools unavailable")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "test.ext4")
+	err := buildRootfs(context.Background(), dir, path, func(w io.Writer) error {
+		tw := tar.NewWriter(w)
+		if err := tw.WriteHeader(&tar.Header{Name: "file", Typeflag: tar.TypeReg, Size: 7, Mode: 04700, Uid: 1234, Gid: 2345}); err != nil {
+			return err
+		}
+		if _, err := tw.Write([]byte("payload")); err != nil {
+			return err
+		}
+		if err := tw.WriteHeader(&tar.Header{Name: "link", Typeflag: tar.TypeLink, Linkname: "file"}); err != nil {
+			return err
+		}
+		return tw.Close()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"/file", "/link"} {
+		data, err := exec.Command("debugfs", "-R", "cat "+name, path).Output()
+		if err != nil || string(data) != "payload" {
+			t.Fatalf("cat %s: data=%q err=%v", name, data, err)
+		}
+		stat, err := exec.Command("debugfs", "-R", "stat "+name, path).Output()
+		if err != nil || !strings.Contains(string(stat), "Mode:  0700") ||
+			!strings.Contains(string(stat), "1234") || !strings.Contains(string(stat), "2345") ||
+			!strings.Contains(string(stat), "Links: 2") {
+			t.Fatalf("stat %s: %s (%v)", name, stat, err)
+		}
 	}
 }
 
@@ -288,5 +319,69 @@ func TestMountLayer_MissingBaseImage(t *testing.T) {
 	const id = "c-missing"
 	if _, err := MountLayer(id, filepath.Join(root, "nope.img")); err == nil {
 		t.Fatalf("expected error for missing base image, got nil")
+	}
+}
+
+func TestOCIDigestCacheReusesArtifactAndPinsOldTag(t *testing.T) {
+	if _, err := exec.LookPath("debugfs"); err != nil {
+		t.Skip("debugfs unavailable")
+	}
+	if !ext4TarSupported() && os.Geteuid() != 0 {
+		t.Skip("mke2fs lacks tar support")
+	}
+	server := httptest.NewServer(registry.New())
+	defer server.Close()
+	dir := t.TempDir()
+	host := strings.TrimPrefix(server.URL, "http://")
+	push := func(tag, payload string) {
+		t.Helper()
+		var archive bytes.Buffer
+		tw := tar.NewWriter(&archive)
+		if err := tw.WriteHeader(&tar.Header{Name: "file", Mode: 0o644, Size: int64(len(payload)), Typeflag: tar.TypeReg}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(tw, payload); err != nil {
+			t.Fatal(err)
+		}
+		if err := tw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		layer, err := tarball.LayerFromReader(&archive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		img, err := mutate.AppendLayers(empty.Image, layer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := crane.Push(img, host+"/base:"+tag, crane.Insecure); err != nil {
+			t.Fatal(err)
+		}
+	}
+	get := func(tag string) string {
+		t.Helper()
+		path, err := pullImage(context.Background(), server.URL+"/base:"+tag, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	push("first", "old")
+	push("second", "old")
+	old := get("first")
+	if second := get("second"); second != old {
+		t.Fatalf("identical OCI content built two artifacts: %s, %s", old, second)
+	}
+	push("first", "new")
+	newPath := get("first")
+	if newPath == old {
+		t.Fatalf("changed tag still resolves to %s", old)
+	}
+	checks := map[string]string{old: "old", newPath: "new"}
+	for path, want := range checks {
+		out, err := exec.Command("debugfs", "-R", "cat /file", path).Output()
+		if err != nil || string(out) != want {
+			t.Fatalf("%s: got bytes %q, expected %q, err %v", path, out, want, err)
+		}
 	}
 }

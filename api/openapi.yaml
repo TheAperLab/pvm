@@ -413,6 +413,7 @@ paths:
                 audit_hash: { type: string }
                 metadata: { type: object, additionalProperties: { type: string } }
                 filesystem_only: { type: boolean }
+                ttl: { type: string, example: "24h", description: "Retention duration for snapshots without an audit hash" }
       responses:
         "200":
           description: Created snapshot
@@ -1503,7 +1504,10 @@ paths:
               properties:
                 templateID: { type: string }
                 metadata: { type: object, additionalProperties: true }
-                timeout: { type: integer, description: "three-value idle TTL: -1 never, 0/omitted default, N>0 seconds" }
+                timeout: { type: integer, description: "Omitted uses the default. Zero expires immediately. -1 has no deadline. Positive values are seconds." }
+                cpuCount: { type: integer, minimum: 1 }
+                memoryMB: { type: integer, minimum: 1 }
+                autoPause: { type: boolean }
                 mcp: { type: object, additionalProperties: true, nullable: true, description: "Opaque MCP server config, persisted verbatim for a guest-side gateway launcher" }
       responses:
         "200":
@@ -1512,6 +1516,115 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Sandbox" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /v2/sandboxes:
+    get:
+      tags: [e2b]
+      summary: List a page of sandboxes
+      security: [{ apiKeyAuth: [] }, { bearerAuth: [] }]
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
+        - { name: nextToken, in: query, schema: { type: string } }
+        - { name: state, in: query, schema: { type: string, example: "running,paused" } }
+        - { name: metadata, in: query, schema: { type: string, example: "project=demo" } }
+      responses:
+        "200":
+          description: Sandbox page
+          headers:
+            X-Next-Token:
+              description: Cursor for the next page when available
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Sandbox" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+    post:
+      tags: [e2b]
+      summary: Create a sandbox from a template
+      security: [{ apiKeyAuth: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [templateID]
+              properties:
+                templateID: { type: string }
+                timeout: { type: integer, minimum: 1 }
+                metadata: { type: object, additionalProperties: { type: string } }
+                cpuCount: { type: integer, minimum: 1 }
+                memoryMB: { type: integer, minimum: 1 }
+                autoPause: { type: boolean }
+                autoPauseMemory: { type: boolean, const: true }
+                mcp: { type: object, additionalProperties: true }
+      responses:
+        "201":
+          description: Created sandbox and connection details
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Sandbox" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /v2/sandboxes/{sandboxID}/connect:
+    post:
+      tags: [e2b]
+      summary: Connect to a sandbox or resume it from pause
+      security: [{ apiKeyAuth: [] }, { bearerAuth: [] }]
+      parameters:
+        - { name: sandboxID, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                timeout: { type: integer, minimum: 1, description: "Minimum remaining lifetime in seconds" }
+                memory: { type: boolean, const: true }
+      responses:
+        "200":
+          description: Sandbox connection details
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Sandbox" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /sandboxes/{sandboxID}/fork:
+    post:
+      tags: [e2b]
+      summary: Start independent sandboxes from a filesystem copy
+      security: [{ apiKeyAuth: [] }, { bearerAuth: [] }]
+      parameters:
+        - { name: sandboxID, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                count: { type: integer, minimum: 1, maximum: 100, default: 1 }
+                timeout: { type: integer, minimum: 1 }
+                mode: { type: string, enum: [fs-only, filesystem], default: fs-only }
+      responses:
+        "201":
+          description: One result per requested fork
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    sandbox: { $ref: "#/components/schemas/Sandbox" }
+                    error:
+                      type: object
+                      properties:
+                        code: { type: integer }
+                        message: { type: string }
+        "404": { $ref: "#/components/responses/NotFound" }
 
   /sandboxes/{sandboxID}:
     get:
@@ -2025,6 +2138,8 @@ components:
         id: { type: string }
         task_id: { type: string }
         created_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        memory_parent: { type: string }
         size_bytes: { type: integer, format: int64 }
 
     FileInfo:
@@ -2167,5 +2282,10 @@ components:
         sandboxID: { type: string }
         templateID: { type: string }
         clientID: { type: string }
-        started_at: { type: string, format: date-time }
-        ends_at: { type: string, format: date-time }
+        startedAt: { type: string, format: date-time }
+        endAt: { type: string, format: date-time }
+        state: { type: string }
+        alias: { type: string }
+        metadata: { type: object, additionalProperties: { type: string } }
+        envdVersion: { type: string }
+        envdAccessToken: { type: string, description: "Returned when creating, connecting to, or forking a sandbox" }

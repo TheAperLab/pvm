@@ -56,7 +56,11 @@ func TestSandboxLifecycle(t *testing.T) {
 		case r.Method == "GET" && r.URL.Path == "/sandboxes":
 			_ = json.NewEncoder(w).Encode([]SandboxInfo{{SandboxID: "sb-1", Template: "tpl-a"}})
 		case r.Method == "POST" && r.URL.Path == "/sandboxes":
-			if r.URL.Query().Get("template") != "tpl-a" || r.URL.Query().Get("timeout") != "-1" {
+			var body struct {
+				Template string `json:"templateID"`
+				Timeout  int    `json:"timeout"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Template != "tpl-a" || body.Timeout != -1 {
 				w.WriteHeader(400)
 				return
 			}

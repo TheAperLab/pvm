@@ -1,6 +1,9 @@
 package lifecycle
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"uml-container/internal/state"
@@ -63,5 +66,64 @@ func TestIsDeepPausedRequiresState(t *testing.T) {
 				t.Fatalf("IsDeepPaused = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestDeepResumeFailureLeavesCheckpointRetryable(t *testing.T) {
+	oldRoot := state.Root()
+	state.SetRoot(t.TempDir())
+	t.Cleanup(func() { state.SetRoot(oldRoot) })
+	t.Setenv("PVM_CGROUP_ROOT", t.TempDir())
+	worker := filepath.Join(t.TempDir(), "criu")
+	if err := os.WriteFile(worker, []byte("#!/bin/sh\nexit 3\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PVM_CRIU_BIN", worker)
+	const id = "resume-retry"
+	checkpoint := filepath.Join(state.Root(), id, "deeppause", "criu")
+	if err := os.MkdirAll(checkpoint, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.SaveState(id, &state.ContainerState{ID: id, Status: state.StatusSuspended,
+		Metadata: map[string]string{"pause_mode": "deep", "pause_memory": checkpoint},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	manager := New(nil)
+	for range 2 {
+		if err := manager.DeepResume(id); err == nil {
+			t.Fatal("expected CRIU restore error")
+		}
+		st, err := state.LoadState(id)
+		if err != nil || st.Status != state.StatusSuspended || st.DeepResume != nil || st.Metadata["pause_memory"] != checkpoint {
+			t.Fatalf("failed restore left state %+v, err=%v", st, err)
+		}
+	}
+}
+
+func TestResumeReconciliationWaitsForExistingCRIUWorker(t *testing.T) {
+	oldRoot := state.Root()
+	state.SetRoot(t.TempDir())
+	t.Cleanup(func() { state.SetRoot(oldRoot) })
+	const id = "resume-in-progress"
+	pid := os.Getpid()
+	start, err := state.ProcStartTime(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint := filepath.Join(state.Root(), id, "deeppause", "criu")
+	st := &state.ContainerState{ID: id, Status: state.StatusResuming,
+		Metadata:   map[string]string{"pause_mode": "deep", "pause_memory": checkpoint},
+		DeepResume: &state.DeepResumeIntent{BootID: state.BootID(), WorkerPID: pid, WorkerStart: start},
+	}
+	if err := state.SaveState(id, st); err != nil {
+		t.Fatal(err)
+	}
+	if err := New(nil).ReconcileResume(id); err == nil || !strings.Contains(err.Error(), "worker is still running") {
+		t.Fatalf("expected in-progress restore, got %v", err)
+	}
+	loaded, err := state.LoadState(id)
+	if err != nil || loaded.Status != state.StatusResuming {
+		t.Fatalf("reconciliation mutated an active attempt: %+v %v", loaded, err)
 	}
 }

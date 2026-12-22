@@ -16,6 +16,7 @@ package template
 //     path lets CI pre-seed the store and complete builds unprivileged).
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -251,16 +252,14 @@ func (b *Builder) run(s *Store, id, imageRef string) {
 
 	// Docker/tarball reference class.
 	b.progress(s, id, BuildStatus{Phase: PhasePull, Pct: 30, UpdatedAt: time.Now().UTC()}, "pulling image")
-	if err := image.Pull(imageRef); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	storePath, err := image.PullImage(ctx, imageRef)
+	if err != nil {
 		fail("image pull failed: %v", err)
 		return
 	}
 	b.progress(s, id, BuildStatus{Phase: PhaseExtract, Pct: 80, UpdatedAt: time.Now().UTC()}, "image ready in store")
-	storePath, err := image.StorePath(imageRef)
-	if err != nil {
-		fail("resolve store path: %v", err)
-		return
-	}
 	if err := s.Update(id, func(r *Record) error { r.ImagePath = storePath; return nil }); err != nil {
 		fail("persist image path: %v", err)
 		return

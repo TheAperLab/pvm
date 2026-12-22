@@ -508,53 +508,52 @@ func TestClient_RedirectNoPlaintextDowngrade(t *testing.T) {
 	})
 }
 
-// TestCreateSandbox_TimeoutValidation covers the three-value timeout
-// semantics: values below the NeverTimeout (-1) sentinel are rejected before
-// any query string is written; -1, 0 and positive values pass through.
 func TestCreateSandbox_TimeoutValidation(t *testing.T) {
+	zero := 0
 	tests := []struct {
-		name      string
-		timeout   int
-		wantErr   string
-		wantQuery string
+		name     string
+		timeout  int
+		explicit *int
+		wantErr  string
+		want     string
 	}{
-		{"below sentinel rejected", -2, "-2 is invalid", ""},
-		{"far below sentinel rejected", -100, "-100 is invalid", ""},
-		{"never timeout sentinel ok", NeverTimeout, "", "-1"},
-		{"positive ttl ok", 300, "", "300"},
-		{"zero means server default", 0, "", ""},
+		{"below sentinel rejected", -2, nil, "-2 is invalid", ""},
+		{"far below sentinel rejected", -100, nil, "-100 is invalid", ""},
+		{"never timeout sentinel ok", NeverTimeout, nil, "", "-1"},
+		{"positive ttl ok", 300, nil, "", "300"},
+		{"unset means server default", 0, nil, "", ""},
+		{"explicit zero preserved", 0, &zero, "", "0"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var hit int32
-			var gotQuery string
+			var hit atomic.Bool
+			var timeout string
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				atomic.StoreInt32(&hit, 1)
-				gotQuery = r.URL.Query().Get("timeout")
+				hit.Store(true)
+				var body map[string]json.RawMessage
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				timeout = string(body["timeout"])
 				writeJSON(t, w, http.StatusOK, `{"sandboxID":"sbx-1","templateID":"tpl-1"}`)
 			}))
 			t.Cleanup(ts.Close)
 			c, err := NewClient(Config{APIURL: ts.URL})
 			if err != nil {
-				t.Fatalf("NewClient: %v", err)
+				t.Fatal(err)
 			}
 			t.Cleanup(func() { c.Close() })
-
-			_, err = c.CreateSandbox(context.Background(), CreateSandboxOptions{Template: "tpl-1", TimeoutSeconds: tt.timeout})
+			_, err = c.CreateSandbox(context.Background(), CreateSandboxOptions{
+				Template: "tpl-1", TimeoutSeconds: tt.timeout, Timeout: tt.explicit,
+			})
 			if tt.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-					t.Fatalf("CreateSandbox(timeout=%d) error = %v, want containing %q", tt.timeout, err, tt.wantErr)
-				}
-				if atomic.LoadInt32(&hit) != 0 {
-					t.Fatalf("rejected timeout must not reach the server")
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) || hit.Load() {
+					t.Fatalf("invalid timeout: err=%v hit=%v", err, hit.Load())
 				}
 				return
 			}
-			if err != nil {
-				t.Fatalf("CreateSandbox(timeout=%d): %v", tt.timeout, err)
-			}
-			if gotQuery != tt.wantQuery {
-				t.Fatalf("timeout query = %q, want %q", gotQuery, tt.wantQuery)
+			if err != nil || timeout != tt.want {
+				t.Fatalf("create: err=%v timeout=%q, want %q", err, timeout, tt.want)
 			}
 		})
 	}

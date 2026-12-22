@@ -30,9 +30,11 @@ type TaskMetrics struct {
 
 // SnapshotInfo is one task snapshot row.
 type SnapshotInfo struct {
-	ID        string            `json:"id"`
-	CreatedAt string            `json:"created_at"`
-	Metadata  map[string]string `json:"metadata,omitempty"`
+	ID           string            `json:"id"`
+	CreatedAt    string            `json:"created_at"`
+	ExpiresAt    *time.Time        `json:"expires_at,omitempty"`
+	MemoryParent string            `json:"memory_parent,omitempty"`
+	Metadata     map[string]string `json:"metadata,omitempty"`
 }
 
 // ListTasks lists tasks.
@@ -80,9 +82,20 @@ func (c *Client) TaskSnapshots(ctx context.Context, id string) ([]SnapshotInfo, 
 
 // CreateTaskSnapshot captures an event-level snapshot.
 func (c *Client) CreateTaskSnapshot(ctx context.Context, id, eventID string) (*SnapshotInfo, error) {
-	body := map[string]string{"event_id": eventID}
+	return c.CreateTaskSnapshotWithOptions(ctx, id, TaskSnapshotOptions{EventID: eventID})
+}
+
+type TaskSnapshotOptions struct {
+	EventID        string            `json:"event_id,omitempty"`
+	AuditHash      string            `json:"audit_hash,omitempty"`
+	Metadata       map[string]string `json:"metadata,omitempty"`
+	FilesystemOnly bool              `json:"filesystem_only,omitempty"`
+	TTL            string            `json:"ttl,omitempty"`
+}
+
+func (c *Client) CreateTaskSnapshotWithOptions(ctx context.Context, id string, options TaskSnapshotOptions) (*SnapshotInfo, error) {
 	var out SnapshotInfo
-	if err := c.doJSON(ctx, http.MethodPost, "/api/tasks/"+url.PathEscape(id)+"/snapshots", body, &out); err != nil {
+	if err := c.doJSON(ctx, http.MethodPost, "/api/tasks/"+url.PathEscape(id)+"/snapshots", options, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

@@ -50,6 +50,8 @@ func Clone(sourceID, newID string) error {
 
 	cloneMu.Lock()
 	defer cloneMu.Unlock()
+	eventSnapshotMu.Lock()
+	defer eventSnapshotMu.Unlock()
 
 	srcDir, err := state.ContainerDir(sourceID)
 	if err != nil {

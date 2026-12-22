@@ -135,7 +135,11 @@ type ContainerState struct {
 	// Template is the E2B templateID the sandbox was created from. It is
 	// persisted separately from Name (the sandbox's own generated name) so
 	// Info/List keep reporting the original template across pause/resume.
-	Template string `json:"template,omitempty"`
+	Template      string            `json:"template,omitempty"`
+	TemplateAlias string            `json:"template_alias,omitempty"`
+	E2BSandbox    bool              `json:"e2b_sandbox,omitempty"`
+	E2BAutoPause  bool              `json:"e2b_auto_pause,omitempty"`
+	DeepResume    *DeepResumeIntent `json:"deep_resume,omitempty"`
 	// CPUCount / MemoryMB snapshot the create-time sandbox shape so the
 	// E2B Info/List views can report it without re-reading the spec file.
 	CPUCount int   `json:"cpu_count,omitempty"`
@@ -164,6 +168,15 @@ type ContainerState struct {
 	mu sync.Mutex `json:"-"`
 }
 
+// DeepResumeIntent records the CRIU worker and the point at which its
+// restored process identity was persisted.
+type DeepResumeIntent struct {
+	BootID      string `json:"boot_id"`
+	WorkerPID   int    `json:"worker_pid,omitempty"`
+	WorkerStart string `json:"worker_start,omitempty"`
+	Restored    bool   `json:"restored,omitempty"`
+}
+
 // transitions is the allowed FSM edge table. Anything not listed is rejected.
 // Quarantined is reachable from EVERY non-terminal state so the incident
 // controller can isolate an anomalous task no matter where it is in its
@@ -175,7 +188,7 @@ var allowed = map[Status][]Status{
 	StatusReady:        {StatusRunning, StatusSuspended, StatusFailed, StatusQuarantined, StatusDestroy},
 	StatusRunning:      {StatusSuspended, StatusReview, StatusFailed, StatusQuarantined, StatusDestroy},
 	StatusSuspended:    {StatusResuming, StatusReview, StatusFailed, StatusQuarantined, StatusDestroy},
-	StatusResuming:     {StatusRunning, StatusFailed, StatusQuarantined, StatusDestroy},
+	StatusResuming:     {StatusRunning, StatusSuspended, StatusFailed, StatusQuarantined, StatusDestroy},
 	StatusReview:       {StatusCompleted, StatusFailed, StatusQuarantined, StatusDestroy},
 	StatusFailed:       {StatusProvisioning, StatusQuarantined, StatusDestroy},
 	StatusQuarantined:  {StatusFailed, StatusDestroy},
@@ -291,32 +304,39 @@ func (s *ContainerState) snapshotLocked() *ContainerState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cp := &ContainerState{
-		ID:          s.ID,
-		Name:        s.Name,
-		Tenant:      s.Tenant,
-		Caller:      s.Caller,
-		Status:      s.Status,
-		PID:         s.PID,
-		StartedAt:   s.StartedAt,
-		EndedAt:     s.EndedAt,
-		SpecFP:      s.SpecFP,
-		Template:    s.Template,
-		CPUCount:    s.CPUCount,
-		MemoryMB:    s.MemoryMB,
-		IdleTimeout: s.IdleTimeout,
-		AutoResume:  s.AutoResume,
-		MCP:         s.MCP,
-		Retries:     s.Retries,
-		Deadline:    s.Deadline,
-		NetworkTap:  s.NetworkTap,
-		Bridge:      s.Bridge,
-		GatewayIP:   s.GatewayIP,
+		ID:            s.ID,
+		Name:          s.Name,
+		Tenant:        s.Tenant,
+		Caller:        s.Caller,
+		Status:        s.Status,
+		PID:           s.PID,
+		StartedAt:     s.StartedAt,
+		EndedAt:       s.EndedAt,
+		SpecFP:        s.SpecFP,
+		Template:      s.Template,
+		TemplateAlias: s.TemplateAlias,
+		E2BSandbox:    s.E2BSandbox,
+		E2BAutoPause:  s.E2BAutoPause,
+		CPUCount:      s.CPUCount,
+		MemoryMB:      s.MemoryMB,
+		IdleTimeout:   s.IdleTimeout,
+		AutoResume:    s.AutoResume,
+		MCP:           s.MCP,
+		Retries:       s.Retries,
+		Deadline:      s.Deadline,
+		NetworkTap:    s.NetworkTap,
+		Bridge:        s.Bridge,
+		GatewayIP:     s.GatewayIP,
 	}
 	if len(s.Metadata) > 0 {
 		cp.Metadata = make(map[string]string, len(s.Metadata))
 		for k, v := range s.Metadata {
 			cp.Metadata[k] = v
 		}
+	}
+	if s.DeepResume != nil {
+		attempt := *s.DeepResume
+		cp.DeepResume = &attempt
 	}
 	if len(s.Transitions) > 0 {
 		cp.Transitions = append([]Transition(nil), s.Transitions...)
