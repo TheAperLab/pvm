@@ -45,6 +45,8 @@ spec:
               drop: ["ALL"]
           args: ["api", "-port", "8080"]
           env:
+            - name: PVM_API_ADDR
+              value: "0.0.0.0"
             - name: API_SECRET
               valueFrom:
                 secretKeyRef:
@@ -136,6 +138,8 @@ spec:
             privileged: true
             runAsUser: 0
           env:
+            - name: PVM_API_ADDR
+              value: "0.0.0.0"
             - name: API_SECRET
               valueFrom:
                 secretKeyRef:
@@ -143,6 +147,10 @@ spec:
                   key: {{ .Values.apiSecretKey | quote }}
             - name: PVM_CLUSTER_ROOT
               value: /cluster
+            - name: PVM_ENVD_ENABLED
+              value: "1"
+            - name: PVM_ENVD_ADDR
+              value: "0.0.0.0"
             - name: PVM_CLUSTER_WORKER_ID
               valueFrom:
                 fieldRef:

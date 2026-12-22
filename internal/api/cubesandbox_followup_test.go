@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -88,6 +89,39 @@ func TestClusterDiskAndLostWorkerRecovery(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestClusterTransactionWaitsForConcurrentWriter(t *testing.T) {
+	cluster, err := openDiskCluster(filepath.Join(t.TempDir(), "cluster"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.OpenFile(filepath.Join(cluster.root, "cluster.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- cluster.transaction(true, func(db *clusterState) error {
+			db.Nodes["second"] = clusterNode{Slots: 2}
+			return nil
+		})
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("second writer returned before the first released its lock: %v", err)
+	case <-time.After(35 * time.Millisecond):
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("second writer did not retry: %v", err)
 	}
 }
 

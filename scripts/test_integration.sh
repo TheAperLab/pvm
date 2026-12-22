@@ -100,7 +100,8 @@ ARM64_CHECK=0
 while kill -0 "$LAUNCH_PID" 2>/dev/null; do
     sleep 5
     ELAPSED=$((ELAPSED + 5))
-    if [ "$ALPINE_ARCH" = aarch64 ] && [ "$ARM64_CHECK" -eq 0 ]         && sudo grep -q ARM64_SNAPSHOT_READY "$CONSOLE_LOG" 2>/dev/null; then
+    if [ "$ALPINE_ARCH" = aarch64 ] && [ "$ARM64_CHECK" -eq 0 ] \
+        && sudo grep -q ARM64_SNAPSHOT_READY "$CONSOLE_LOG" 2>/dev/null; then
         ARM64_CHECK=1
         echo 1 | sudo tee "$CGROUP_DIR/cgroup.freeze" >/dev/null
         for _ in $(seq 1 50); do
@@ -111,7 +112,9 @@ while kill -0 "$LAUNCH_PID" 2>/dev/null; do
             RESULT=$(sudo env PVM_CRIU_BIN=/nonexistent "$AGENTPVM_BIN" snapshot create integration-test native-arm64)
             SNAP_RC=$?
             SNAP_ID=$(awk '/^Event snapshot created:/ {print $4}' <<< "$RESULT")
-            if [ "$SNAP_RC" -eq 0 ] && [ -n "$SNAP_ID" ]                 && sudo debugfs -R 'cat /arm64-snapshot-payload' "$STATE_DIR/snapshots/$SNAP_ID/rootfs.img" 2>/dev/null                    | grep -qx ARM64_SNAPSHOT_PAYLOAD; then
+            if [ "$SNAP_RC" -eq 0 ] && [ -n "$SNAP_ID" ] \
+                && sudo debugfs -R 'cat /arm64-snapshot-payload' "$STATE_DIR/snapshots/$SNAP_ID/rootfs.img" 2>/dev/null \
+                   | grep -qx ARM64_SNAPSHOT_PAYLOAD; then
                 ARM64_CHECK=2
             else
                 echo "ARM64 filesystem snapshot failed: $RESULT"

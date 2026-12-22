@@ -98,8 +98,19 @@ func (d *diskCluster) transaction(write bool, fn func(*clusterState) error) erro
 		return err
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return fmt.Errorf("cluster state lock: %w", err)
+	mode := syscall.LOCK_SH
+	if write {
+		mode = syscall.LOCK_EX
+	}
+	for deadline := time.Now().Add(250 * time.Millisecond); ; {
+		err := syscall.Flock(int(lock.Fd()), mode|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) || time.Now().After(deadline) {
+			return fmt.Errorf("cluster state lock: %w", err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	index := filepath.Join(d.root, "cluster.json")
 	db := clusterState{Nodes: map[string]clusterNode{}, Jobs: map[string]clusterJob{}}
@@ -209,7 +220,14 @@ func registerDiskCluster(api *echo.Group, auto *lifecycle.Manager, templates *te
 	}
 	group := api.Group("/cluster", requireMaster)
 	group.GET("", func(c echo.Context) error {
-		return d.transaction(false, func(db *clusterState) error { return c.JSON(http.StatusOK, db) })
+		var index clusterState
+		if err := d.transaction(false, func(db *clusterState) error {
+			index = *db
+			return nil
+		}); err != nil {
+			return clusterReply(c, err)
+		}
+		return c.JSON(http.StatusOK, index)
 	})
 	group.POST("/jobs", func(c echo.Context) error {
 		var req struct {
