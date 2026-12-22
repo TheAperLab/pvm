@@ -61,6 +61,14 @@ type DefaultLauncher struct{}
 
 func (l *DefaultLauncher) Start(ctx context.Context, kernel string, args []string, log io.Writer) (int, *Process, error) {
 	cmd := exec.CommandContext(ctx, kernel, args...)
+	if cmd.Err != nil {
+		return 0, nil, cmd.Err
+	}
+	// The jail replaces cmd.Path with its launcher. Resolve the actual
+	// kernel first so a failed exec cannot look like a successful boot.
+	if _, err := exec.LookPath(cmd.Path); err != nil {
+		return 0, nil, err
+	}
 	if files, ok := ctx.Value(KeyExtraFiles).([]*os.File); ok && len(files) > 0 {
 		cmd.ExtraFiles = files
 	}
