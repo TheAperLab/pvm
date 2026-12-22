@@ -227,19 +227,21 @@ func (w *sessionStdin) write(ctx context.Context, p []byte, deadline time.Time, 
 			if err := pipe.SetWriteDeadline(deadline); err != nil {
 				return 0, fmt.Errorf("set write deadline: %w", err)
 			}
-			interrupted := make(chan struct{})
-			stop := context.AfterFunc(ctx, func() {
-				_ = pipe.SetWriteDeadline(time.Now())
-				close(interrupted)
-			})
-			defer func() {
-				// Synchronize with cancellation before resetting the deadline
-				// and handing the pipe to the next writer.
-				if !stop() {
-					<-interrupted
-				}
-				_ = pipe.SetWriteDeadline(time.Time{})
-			}()
+			defer pipe.SetWriteDeadline(time.Time{})
+			if !markerScript {
+				interrupted := make(chan struct{})
+				stop := context.AfterFunc(ctx, func() {
+					_ = pipe.SetWriteDeadline(time.Now())
+					close(interrupted)
+				})
+				defer func() {
+					// Wait for cancellation to finish before resetting the
+					// deadline and handing the pipe to the next writer.
+					if !stop() {
+						<-interrupted
+					}
+				}()
+			}
 		}
 	}
 	n, err := w.writer.Write(p)
@@ -247,7 +249,7 @@ func (w *sessionStdin) write(ctx context.Context, p []byte, deadline time.Time, 
 		if err == nil {
 			err = io.ErrShortWrite
 		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
+		if ctxErr := ctx.Err(); !markerScript && ctxErr != nil {
 			err = errors.Join(err, ctxErr)
 		}
 		if markerScript && n > 0 {
