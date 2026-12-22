@@ -387,31 +387,49 @@ func TestOCIDigestCacheReusesArtifactAndPinsOldTag(t *testing.T) {
 }
 
 func TestGrowPrivateExt4(t *testing.T) {
+	const (
+		baseSize  = 16 << 20
+		grownSize = 64 << 20
+	)
 	for _, command := range []string{"mkfs.ext4", "resize2fs", "dumpe2fs"} {
 		if _, err := exec.LookPath(command); err != nil {
 			t.Skipf("%s unavailable", command)
 		}
 	}
+	t.Setenv("LC_ALL", "C")
 	dir := t.TempDir()
 	base, private := filepath.Join(dir, "base.img"), filepath.Join(dir, "private.img")
-	out, err := exec.Command("mkfs.ext4", "-F", "-q", base, "16384").CombinedOutput()
+	out, err := exec.Command("mkfs.ext4", "-F", "-q", base, "16M").CombinedOutput()
 	if err != nil {
 		t.Fatalf("mkfs: %v: %s", err, out)
 	}
 	if err := CloneRootfs(context.Background(), base, private); err != nil {
 		t.Fatal(err)
 	}
-	if err := GrowExt4(context.Background(), private, 64<<20); err != nil {
+	if err := GrowExt4(context.Background(), private, grownSize); err != nil {
 		t.Fatal(err)
 	}
 	out, err = exec.Command("dumpe2fs", "-h", private).CombinedOutput()
-	if err != nil || !strings.Contains(string(out), "Block count:              65536") {
-		t.Fatalf("resized filesystem: %v %s", err, out)
+	if err != nil {
+		t.Fatalf("dumpe2fs: %v: %s", err, out)
 	}
-	if st, err := os.Stat(base); err != nil || st.Size() != 16<<20 {
+	var blockCount, blockSize int64
+	for _, line := range strings.Split(string(out), "\n") {
+		field, value, _ := strings.Cut(line, ":")
+		switch field {
+		case "Block count":
+			_, _ = fmt.Sscan(value, &blockCount)
+		case "Block size":
+			_, _ = fmt.Sscan(value, &blockSize)
+		}
+	}
+	if got := blockCount * blockSize; got != grownSize {
+		t.Fatalf("resized filesystem: got %d bytes, want %d\n%s", got, grownSize, out)
+	}
+	if st, err := os.Stat(base); err != nil || st.Size() != baseSize {
 		t.Fatalf("base changed: %v, %v", st, err)
 	}
-	if err := GrowExt4(context.Background(), private, 16<<20); err == nil {
+	if err := GrowExt4(context.Background(), private, baseSize); err == nil {
 		t.Fatal("unexpected shrink")
 	}
 }
