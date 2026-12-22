@@ -2,6 +2,10 @@
 {{- $image := printf "%s:%s" (required "image.repository is required" .Values.image.repository) (required "image.tag is required" .Values.image.tag) -}}
 {{- $secret := required "apiSecretName is required" .Values.apiSecretName -}}
 {{- $controllerClaim := required "controller.existingClaim is required" .Values.controller.existingClaim -}}
+{{- $tlsSecret := .Values.tls.existingSecret -}}
+{{- if gt (int .Values.workers.replicas) 0 -}}
+{{- $tlsSecret = required "tls.existingSecret is required for UML workers" $tlsSecret -}}
+{{- end -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -43,10 +47,17 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
+              add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID"]
           args: ["api", "-port", "8080"]
           env:
             - name: PVM_API_ADDR
               value: "0.0.0.0"
+            {{- if $tlsSecret }}
+            - name: PVM_TLS_CERT_FILE
+              value: /pvm-tls/tls.crt
+            - name: PVM_TLS_KEY_FILE
+              value: /pvm-tls/tls.key
+            {{- end }}
             - name: API_SECRET
               valueFrom:
                 secretKeyRef:
@@ -67,9 +78,15 @@ spec:
             httpGet:
               path: /healthz
               port: http
+              scheme: {{ ternary "HTTPS" "HTTP" (not (empty $tlsSecret)) }}
           volumeMounts:
             - name: data
               mountPath: /var/lib/uml-container
+            {{- if $tlsSecret }}
+            - name: tls
+              mountPath: /pvm-tls
+              readOnly: true
+            {{- end }}
             {{- if .Values.cluster.existingClaim }}
             - name: cluster
               mountPath: /cluster
@@ -78,6 +95,11 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: {{ $controllerClaim | quote }}
+        {{- if $tlsSecret }}
+        - name: tls
+          secret:
+            secretName: {{ $tlsSecret | quote }}
+        {{- end }}
         {{- if .Values.cluster.existingClaim }}
         - name: cluster
           persistentVolumeClaim:
@@ -140,6 +162,10 @@ spec:
           env:
             - name: PVM_API_ADDR
               value: "0.0.0.0"
+            - name: PVM_TLS_CERT_FILE
+              value: /pvm-tls/tls.crt
+            - name: PVM_TLS_KEY_FILE
+              value: /pvm-tls/tls.key
             - name: API_SECRET
               valueFrom:
                 secretKeyRef:
@@ -154,7 +180,13 @@ spec:
             - name: PVM_CLUSTER_WORKER_ID
               valueFrom:
                 fieldRef:
+                  fieldPath: metadata.uid
+            - name: PVM_WORKER_POD_NAME
+              valueFrom:
+                fieldRef:
                   fieldPath: metadata.name
+            - name: PVM_CLUSTER_WORKER_ADDRESS
+              value: "$(PVM_WORKER_POD_NAME).{{ $name }}-workers.{{ .Release.Namespace }}.svc"
             - name: PVM_CLUSTER_SLOTS
               value: {{ .Values.workers.slots | quote }}
             - name: PVM_KERNEL
@@ -172,9 +204,13 @@ spec:
             httpGet:
               path: /healthz
               port: http
+              scheme: HTTPS
           volumeMounts:
             - name: data
               mountPath: /var/lib/uml-container
+            - name: tls
+              mountPath: /pvm-tls
+              readOnly: true
             - name: cluster
               mountPath: /cluster
             - name: kernel
@@ -183,6 +219,9 @@ spec:
             - name: cgroup
               mountPath: /sys/fs/cgroup
       volumes:
+        - name: tls
+          secret:
+            secretName: {{ $tlsSecret | quote }}
         - name: cluster
           persistentVolumeClaim:
             claimName: {{ $clusterClaim | quote }}

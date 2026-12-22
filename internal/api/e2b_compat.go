@@ -58,8 +58,7 @@ const (
 	// neverTimeoutSentinel is the three-value timeout's "never reclaim"
 	// marker (SDK NeverTimeout / E2B NEVER_TIMEOUT).
 	neverTimeoutSentinel = -1
-	// defaultSandboxTimeout is applied when create omits the timeout
-	// entirely (an explicit 0 means "expire immediately", not "default").
+	// Legacy E2B create and connect use this window for an explicit zero.
 	defaultSandboxTimeout = 5 * time.Minute
 )
 
@@ -327,6 +326,9 @@ func registerE2BCompat(e *echo.Echo, reg *KeyRegistry, autoMgr *lifecycle.Manage
 		if err != nil {
 			return e2bError(c, http.StatusBadRequest, err)
 		}
+		if !v2 && idleFor == 0 && !neverExpire {
+			idleFor = defaultSandboxTimeout
+		}
 		if req.AutoPauseMemory != nil && !*req.AutoPauseMemory {
 			return e2bError(c, http.StatusBadRequest, errors.New("autoPauseMemory=false is unsupported"))
 		}
@@ -464,6 +466,9 @@ func registerE2BCompat(e *echo.Echo, reg *KeyRegistry, autoMgr *lifecycle.Manage
 		if err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"message": err.Error()})
 		}
+		if err := preserveLifecycleTransitions(st, dir); err != nil {
+			return e2bError(c, http.StatusInternalServerError, fmt.Errorf("preserve lifecycle events: %w", err))
+		}
 		if err := os.RemoveAll(dir); err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{
 				"message": fmt.Sprintf("failed to remove sandbox directory: %v", err),
@@ -549,6 +554,9 @@ func registerE2BCompat(e *echo.Echo, reg *KeyRegistry, autoMgr *lifecycle.Manage
 		}
 		if terr != nil {
 			return e2bError(c, http.StatusBadRequest, terr)
+		}
+		if !v2 && idleFor == 0 && !neverExpire {
+			idleFor = defaultSandboxTimeout
 		}
 		id, err := resolveSandboxID(shortID)
 		if errors.Is(err, os.ErrNotExist) {
@@ -638,11 +646,8 @@ func normalizeMCPConfig(raw json.RawMessage) (string, error) {
 	return string(canon), nil
 }
 
-// parseSandboxTimeout interprets the three-value create/connect timeout
-// (E2B semantics): omitted/empty = defaultSandboxTimeout, 0 = expire
-// immediately (the watchdog reclaims on its next sweep), -1 = never (zero
-// Deadline), N>0 = N seconds. The boolean is true only for -1. Non-integer
-// input and values below the never sentinel return an error.
+// parseSandboxTimeout parses the timeout's wire values. The route determines
+// the meaning of zero. The boolean is true only for the never-expire sentinel.
 func parseSandboxTimeout(raw string) (time.Duration, bool, error) {
 	if raw == "" {
 		return defaultSandboxTimeout, false, nil
@@ -653,13 +658,10 @@ func parseSandboxTimeout(raw string) (time.Duration, bool, error) {
 	}
 	switch {
 	case n < neverTimeoutSentinel:
-		return 0, false, fmt.Errorf("timeout must be 0 (immediate), -1 (never), or a positive number of seconds")
+		return 0, false, fmt.Errorf("timeout must be 0, -1 (never), or a positive number of seconds")
 	case n == neverTimeoutSentinel:
 		return 0, true, nil
 	case n == 0:
-		// Zero is an EXPLICIT immediate expiry, not "use the default":
-		// conflating the two loses the caller's intent (CubeSandbox
-		// 4166d3ad's three-value contract).
 		return 0, false, nil
 	default:
 		return time.Duration(n) * time.Second, false, nil
@@ -990,6 +992,9 @@ func forkE2BSandbox(autoMgr *lifecycle.Manager) echo.HandlerFunc {
 		if st.Status == state.StatusRunning {
 			if !state.PIDIdentityOK(st) {
 				return e2bError(c, http.StatusConflict, errors.New("sandbox process is gone"))
+			}
+			if err := container.RunLifecycleHook(ctx, id, "sync"); err != nil {
+				return e2bError(c, http.StatusConflict, fmt.Errorf("flush guest filesystem before fork: %w", err))
 			}
 			wait, cancel := context.WithTimeout(ctx, 5*time.Second)
 			err := cg.FreezeAndWait(wait, id)

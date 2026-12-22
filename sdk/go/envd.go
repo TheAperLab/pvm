@@ -233,6 +233,7 @@ func (e *EnvdClient) run(ctx context.Context, command string, envs map[string]st
 
 	br := bufio.NewReader(resp.Body)
 	var out CommandResult
+	var stdoutBuffer, stderrBuffer strings.Builder
 	ended := false
 	for {
 		flags, payload, rerr := ReadEnvelope(br)
@@ -252,6 +253,7 @@ func (e *EnvdClient) run(ctx context.Context, command string, envs map[string]st
 			if !ended {
 				return nil, fmt.Errorf("envd: stream ended without process status")
 			}
+			out.Stdout, out.Stderr = stdoutBuffer.String(), stderrBuffer.String()
 			return &out, nil
 		}
 		var ev envdEvent
@@ -266,11 +268,12 @@ func (e *EnvdClient) run(ctx context.Context, command string, envs map[string]st
 				}
 			}
 		} else {
-			out.Stdout += stdout
-			out.Stderr += stderr
-			if total := len(out.Stdout) + len(out.Stderr); total > maxRunOutputBytes {
-				return nil, fmt.Errorf("envd: run output exceeded limit: %d bytes accumulated (stdout %d + stderr %d) > %d", total, len(out.Stdout), len(out.Stderr), maxRunOutputBytes)
+			stdoutSize, stderrSize := stdoutBuffer.Len()+len(stdout), stderrBuffer.Len()+len(stderr)
+			if total := stdoutSize + stderrSize; total > maxRunOutputBytes {
+				return nil, fmt.Errorf("envd: run output exceeded limit: %d bytes accumulated (stdout %d + stderr %d) > %d", total, stdoutSize, stderrSize, maxRunOutputBytes)
 			}
+			stdoutBuffer.WriteString(stdout)
+			stderrBuffer.WriteString(stderr)
 		}
 		if end := ev.Event.End; end != nil {
 			ended = true

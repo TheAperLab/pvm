@@ -172,7 +172,7 @@ func (m *Manager) DeepResume(taskID string) error {
 		m.releaseQuota(taskID)
 		return err
 	}
-	st.DeepResume = &state.DeepResumeIntent{BootID: state.BootID()}
+	st.DeepResume = &state.DeepResumeIntent{BootID: state.BootID(), Gated: true}
 	if err := state.SaveState(taskID, st); err != nil {
 		m.releaseQuota(taskID)
 		return err
@@ -259,15 +259,17 @@ func (m *Manager) reconcileDeepResume(st *state.ContainerState, memDir string, w
 	}
 	if sameBoot {
 		if intent != nil && !workerFinished {
-			if intent.WorkerStart == "" {
+			if intent.WorkerStart == "" && !intent.Gated {
 				return fmt.Errorf("lifecycle: %s: restore worker identity was not recorded", st.ID)
 			}
-			start, err := state.ProcStartTime(intent.WorkerPID)
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-			if start == intent.WorkerStart {
-				return fmt.Errorf("lifecycle: %s: restore worker is still running", st.ID)
+			if intent.WorkerStart != "" {
+				start, err := state.ProcStartTime(intent.WorkerPID)
+				if err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+				if start == intent.WorkerStart {
+					return fmt.Errorf("lifecycle: %s: restore worker is still running", st.ID)
+				}
 			}
 		}
 		raw, err := os.ReadFile(filepath.Join(memDir, "restore.pid"))

@@ -123,7 +123,7 @@ func RestoreMemory(dir string) (int, error) {
 	return RestoreMemoryWithWorker(dir, nil)
 }
 
-// RestoreMemoryWithWorker records a worker identity before waiting for CRIU.
+// RestoreMemoryWithWorker records a worker identity before allowing it to run CRIU.
 func RestoreMemoryWithWorker(dir string, record func(int) error) (int, error) {
 	bin := CRIUBin()
 	if bin == "" {
@@ -133,7 +133,23 @@ func RestoreMemoryWithWorker(dir string, record func(int) error) (int, error) {
 	if err := os.Remove(pidFile); err != nil && !os.IsNotExist(err) {
 		return 0, err
 	}
-	cmd := exec.Command(bin, "restore", "--restore-detached", "--manage-cgroups", "--images-dir", dir, "--shell-job", "--pidfile", pidFile)
+	args := []string{"restore", "--restore-detached", "--manage-cgroups", "--images-dir", dir, "--shell-job", "--pidfile", pidFile}
+	cmd := exec.Command(bin, args...)
+	var release *os.File
+	if record != nil {
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			return 0, err
+		}
+		defer reader.Close()
+		defer writer.Close()
+		// EOF before release, including when the parent exits, aborts the launch.
+		cmd = exec.Command("/bin/sh", append([]string{
+			"-c", `IFS= read -r ready <&3 && [ "$ready" = ready ] || exit 1; exec 3<&-; exec "$@"`, "criu-gate", bin,
+		}, args...)...)
+		cmd.ExtraFiles = []*os.File{reader}
+		release = writer
+	}
 	var output bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &output, &output
 	if err := cmd.Start(); err != nil {
@@ -144,6 +160,11 @@ func RestoreMemoryWithWorker(dir string, record func(int) error) (int, error) {
 			_ = cmd.Process.Kill()
 			return 0, errors.Join(err, cmd.Wait())
 		}
+		if _, err := release.WriteString("ready\n"); err != nil {
+			_ = cmd.Process.Kill()
+			return 0, errors.Join(err, cmd.Wait())
+		}
+		_ = release.Close()
 	}
 	if err := cmd.Wait(); err != nil {
 		return 0, fmt.Errorf("snapshot: criu restore: %w: %s", err, lastN(output.String(), 400))

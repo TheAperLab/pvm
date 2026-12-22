@@ -23,6 +23,7 @@ import (
 	"bufio"
 	"crypto/sha1"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -69,7 +70,26 @@ func StartEnvdListeners() error {
 	return startEnvdListeners(nil)
 }
 
+func serverTLSConfig() (*tls.Config, error) {
+	certFile, keyFile := os.Getenv("PVM_TLS_CERT_FILE"), os.Getenv("PVM_TLS_KEY_FILE")
+	if certFile == "" && keyFile == "" {
+		return nil, nil
+	}
+	if certFile == "" || keyFile == "" {
+		return nil, errors.New("PVM_TLS_CERT_FILE and PVM_TLS_KEY_FILE must be set together")
+	}
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("load server TLS certificate: %w", err)
+	}
+	return &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}, nil
+}
+
 func startEnvdListeners(autoMgr *lifecycle.Manager) error {
+	tlsConfig, err := serverTLSConfig()
+	if err != nil {
+		return err
+	}
 	rpcPort := envdPortFromEnv("PVM_ENVD_PORT", envdDefaultPort)
 	wsPort := envdPortFromEnv("PVM_ENVD_WS_PORT", envdDefaultWSPort)
 	host := os.Getenv("PVM_ENVD_ADDR")
@@ -95,8 +115,17 @@ func startEnvdListeners(autoMgr *lifecycle.Manager) error {
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, `{"status":"ok","service":"envd"}`)
 	})
-	go func() { _ = http.Serve(rpcLn, mux) }()
-	go func() { _ = http.Serve(wsLn, envdAuth(http.HandlerFunc(envdVersionWS))) }()
+	serve := func(ln net.Listener, handler http.Handler) {
+		srv := &http.Server{Handler: handler}
+		if tlsConfig != nil {
+			srv.TLSConfig = tlsConfig.Clone()
+			_ = srv.ServeTLS(ln, "", "")
+			return
+		}
+		_ = srv.Serve(ln)
+	}
+	go serve(rpcLn, mux)
+	go serve(wsLn, envdAuth(http.HandlerFunc(envdVersionWS)))
 	return nil
 }
 
@@ -119,6 +148,15 @@ func envdActivity(autoMgr *lifecycle.Manager, next http.HandlerFunc) http.Handle
 		}
 		resuming := st.AutoResume && (st.Status == state.StatusSuspended || st.Status == state.StatusResuming)
 		if resuming {
+			deadline := time.Now().Add(defaultSandboxTimeout)
+			if st.E2BAutoPause && !st.Deadline.IsZero() && st.Deadline.Before(deadline) {
+				st.Deadline = deadline
+				if err := state.SaveState(id, st); err != nil {
+					release()
+					envdError(w, http.StatusInternalServerError, "sandbox deadline could not be saved")
+					return
+				}
+			}
 			if lifecycle.IsDeepPaused(id) {
 				err = autoMgr.DeepResume(id)
 			} else {
@@ -132,14 +170,6 @@ func envdActivity(autoMgr *lifecycle.Manager, next http.HandlerFunc) http.Handle
 			release()
 			envdError(w, http.StatusConflict, "sandbox is not running")
 			return
-		}
-		if resuming && st.E2BAutoPause && !st.Deadline.IsZero() && st.Deadline.Before(time.Now().Add(defaultSandboxTimeout)) {
-			st.Deadline = time.Now().Add(defaultSandboxTimeout)
-			if err := state.SaveState(id, st); err != nil {
-				release()
-				envdError(w, http.StatusInternalServerError, "sandbox deadline could not be saved")
-				return
-			}
 		}
 		bumpIdleTimer(st, autoMgr)
 		release()

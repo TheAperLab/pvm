@@ -547,6 +547,13 @@ func TestE2BCompatConnect(t *testing.T) {
 		t.Fatalf("connect timeout deadline = %v, want ~%v", st.Deadline, want)
 	}
 
+	beforeSet = time.Now().UTC()
+	rec = doCompat(t, e, http.MethodPost, "/sandboxes/sbxconn1/connect", "secret", `{"timeout":0}`, false)
+	st, err := state.LoadState("sbxconn1")
+	if rec.Code != http.StatusOK || err != nil || st.Deadline.Before(beforeSet.Add(defaultSandboxTimeout)) {
+		t.Fatalf("legacy zero timeout: status=%d, state=%+v, error=%v", rec.Code, st, err)
+	}
+
 	// timeout=-1 means never: zero deadline.
 	if rec = doCompat(t, e, http.MethodPost, "/sandboxes/sbxconn1/connect", "secret", `{"timeout":-1}`, false); rec.Code != http.StatusOK {
 		t.Fatalf("connect never: expected 200, got %d", rec.Code)

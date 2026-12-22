@@ -179,6 +179,56 @@ type lifecycleDelivery struct {
 	Time     time.Time    `json:"time"`
 }
 
+func lifecycleEventsAfter(task *state.ContainerState, cursor string) []lifecycleDelivery {
+	raw, _ := os.ReadFile(cursor)
+	var after time.Time
+	_ = json.Unmarshal(raw, &after)
+	events := make([]lifecycleDelivery, 0, len(task.Transitions)+1)
+	for i, transition := range task.Transitions {
+		if transition.At.After(after) {
+			events = append(events, lifecycleDelivery{
+				ID:      fmt.Sprintf("%s/%d/%d", task.ID, transition.At.UnixNano(), i),
+				Sandbox: task.ID, Previous: transition.From, Phase: transition.To, Time: transition.At,
+			})
+		}
+	}
+	if len(task.Transitions) == 0 {
+		at := task.StartedAt
+		if !task.EndedAt.IsZero() {
+			at = task.EndedAt
+		}
+		if at.After(after) {
+			events = append(events, lifecycleDelivery{
+				ID:      fmt.Sprintf("%s/%d/%s", task.ID, at.UnixNano(), task.Status),
+				Sandbox: task.ID, Phase: task.Status, Time: at,
+			})
+		}
+	}
+	return events
+}
+
+func preserveLifecycleTransitions(task *state.ContainerState, taskDir string) error {
+	if task == nil || os.Getenv("PVM_LIFECYCLE_WEBHOOK_URL") == "" {
+		return nil
+	}
+	events := lifecycleEventsAfter(task, filepath.Join(taskDir, ".lifecycle-cursor"))
+	if len(events) == 0 {
+		return nil
+	}
+	dir := filepath.Join(state.Root(), ".lifecycle-outbox")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	for _, event := range events {
+		_, eventIndex, _ := strings.Cut(strings.TrimPrefix(event.ID, task.ID+"/"), "/")
+		name := fmt.Sprintf("%019d-%s-%s.json", event.Time.UnixNano(), task.ID, eventIndex)
+		if err := fsjson.Write(filepath.Join(dir, name), event); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func queueLifecycleDeletion(id string, st *state.ContainerState) {
 	if st == nil || os.Getenv("PVM_LIFECYCLE_WEBHOOK_URL") == "" {
 		return
@@ -236,32 +286,7 @@ func deliverLifecycleEvents() {
 			continue
 		}
 		cursor := filepath.Join(dir, ".lifecycle-cursor")
-		raw, _ := os.ReadFile(cursor)
-		var after time.Time
-		_ = json.Unmarshal(raw, &after)
-		events := make([]lifecycleDelivery, 0, len(task.Transitions)+1)
-		for i, transition := range task.Transitions {
-			if !transition.At.After(after) {
-				continue
-			}
-			events = append(events, lifecycleDelivery{
-				ID:      fmt.Sprintf("%s/%d/%d", task.ID, transition.At.UnixNano(), i),
-				Sandbox: task.ID, Previous: transition.From, Phase: transition.To, Time: transition.At,
-			})
-		}
-		if len(task.Transitions) == 0 {
-			at := task.StartedAt
-			if !task.EndedAt.IsZero() {
-				at = task.EndedAt
-			}
-			if at.After(after) {
-				events = append(events, lifecycleDelivery{
-					ID:      fmt.Sprintf("%s/%d/%s", task.ID, at.UnixNano(), task.Status),
-					Sandbox: task.ID, Phase: task.Status, Time: at,
-				})
-			}
-		}
-		for _, event := range events {
+		for _, event := range lifecycleEventsAfter(task, cursor) {
 			if err := sendTelemetry(u.String(), event, event.ID); err != nil {
 				break
 			}

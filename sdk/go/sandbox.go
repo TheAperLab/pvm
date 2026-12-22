@@ -43,7 +43,7 @@ type CreateSandboxOptions struct {
 	// TimeoutSeconds follows the three-value semantics: 0/unset = server
 	// default, NeverTimeout (-1) = never, N>0 = idle TTL seconds.
 	TimeoutSeconds int
-	// Timeout, when set, overrides TimeoutSeconds and can express zero.
+	// Timeout, when set, overrides TimeoutSeconds. Zero requests the legacy default.
 	Timeout       *int
 	Metadata      map[string]string
 	CPUCount      *int

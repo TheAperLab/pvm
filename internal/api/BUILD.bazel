@@ -35,6 +35,7 @@ go_library(
         "@com_github_google_uuid//:go_default_library",
         "@com_github_labstack_echo_v4//:echo",
         "@com_github_labstack_echo_v4//middleware",
+        "@org_golang_x_sys//unix",
     ],
 )
 

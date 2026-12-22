@@ -91,6 +91,9 @@ KERNEL_REAL=$(realpath ./bin/linux)
 # a seccomp-denied call loops as EPERM in the strace) plus a bounded live
 # strace of the UML pid. All /proc reads are read-only.
 DIAG_AFTER=90
+if sudo test -f "$CONSOLE_LOG"; then
+    sudo truncate -s 0 "$CONSOLE_LOG"
+fi
 set +e
 sudo timeout -k 15 "${BOOT_TIMEOUT}" ./bin/umlctl start --name integration-test --kernel ./bin/linux --rootfs "$ROOTFS_REAL" --init /init.sh > "$UMLCTL_LOG" 2>&1 &
 LAUNCH_PID=$!

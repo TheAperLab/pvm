@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 
@@ -149,6 +150,7 @@ func buildRootfsProgress(ctx context.Context, store, artifact string, stageProgr
 		return fmt.Errorf("image: stage OCI rootfs: %w", errors.Join(stageErr, exportErr))
 	}
 	var dataBytes, inodes int64
+	linkedFiles := make(map[[2]uint64]struct{})
 	if err := filepath.WalkDir(stage, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -158,6 +160,13 @@ func buildRootfsProgress(ctx context.Context, store, artifact string, stageProgr
 			info, err := entry.Info()
 			if err != nil {
 				return err
+			}
+			if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
+				key := [2]uint64{uint64(st.Dev), st.Ino}
+				if _, seen := linkedFiles[key]; seen {
+					return ctx.Err()
+				}
+				linkedFiles[key] = struct{}{}
 			}
 			dataBytes += info.Size()
 		}

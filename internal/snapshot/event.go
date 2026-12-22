@@ -11,11 +11,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
 	"uml-container/internal/cow"
+	"uml-container/internal/fsjson"
 	"uml-container/internal/image"
 	"uml-container/internal/state"
 
@@ -37,13 +37,25 @@ type EventSnapshot struct {
 	Metadata     map[string]string `json:"metadata,omitempty"`
 }
 
-var eventSnapshotMu sync.Mutex
+type snapshotLock chan struct{}
+
+func (lock snapshotLock) Lock()   { lock <- struct{}{} }
+func (lock snapshotLock) Unlock() { <-lock }
+
+var eventSnapshotMu = make(snapshotLock, 1)
 
 // WithSnapshotFiles keeps a snapshot and its storage dependencies available
 // while a consumer reads or materializes its data.
-func WithSnapshotFiles(read func() error) error {
-	eventSnapshotMu.Lock()
+func WithSnapshotFiles(ctx context.Context, read func() error) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case eventSnapshotMu <- struct{}{}:
+	}
 	defer eventSnapshotMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return read()
 }
 
@@ -293,17 +305,23 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 	delete(metadata, "memory_process")
 	var memoryParent string
 	if dumpMemory {
-		// Incremental dumps (opt-in, PVM_SNAPSHOT_INCREMENTAL=1): chain onto
-		// the task's previous FULL-memory snapshot so only pages dirtied since
-		// are written (--track-mem + a RELATIVE --prev-images-dir, which a
-		// later restore follows through the chain).
+		// CRIU resets dirty tracking at the dump, before the snapshot is
+		// published. Clear the durable head before attempting another dump.
 		prevRel := ""
 		trackMemory := os.Getenv("PVM_SNAPSHOT_INCREMENTAL") == "1"
 		identity := memoryProcessIdentity(st)
 		if trackMemory && identity != "" {
-			prevRel = prevImagesRel(targetDir, snapDir, previousMemoryDir(taskID, targetDir, identity))
+			prevRel = prevImagesRel(targetDir, snapDir, trackedMemoryDir(snapDir, identity))
 		}
-		if err := runMemoryDump(st.PID, MemoryImagesDir(targetDir), prevRel, true, trackMemory, false); err == nil {
+		headPath := filepath.Join(snapDir, memoryHeadFile)
+		var err error
+		if _, statErr := os.Stat(headPath); !errors.Is(statErr, os.ErrNotExist) {
+			err = fsjson.Write(headPath, memoryHead{})
+		}
+		if err == nil {
+			err = runMemoryDump(st.PID, MemoryImagesDir(targetDir), prevRel, true, trackMemory, false)
+		}
+		if err == nil {
 			if prevRel != "" {
 				memoryParent = filepath.Base(filepath.Dir(filepath.Join(MemoryImagesDir(targetDir), prevRel)))
 				metadata["memory_incremental"] = "prev-relative:" + prevRel
@@ -397,6 +415,10 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 	if err := os.WriteFile(filepath.Join(targetDir, "snapshot.json"), metaBytes, 0644); err != nil {
 		os.RemoveAll(targetDir)
 		return nil, fmt.Errorf("snapshot: write metadata: %w", err)
+	}
+	if identity := metadata["memory_process"]; identity != "" {
+		// Failure to publish the head only makes the next dump a full dump.
+		_ = fsjson.Write(filepath.Join(snapDir, memoryHeadFile), memoryHead{Snapshot: snapID, Process: identity})
 	}
 
 	return snap, nil
@@ -567,43 +589,30 @@ func readEventSnapshot(dir string) (EventSnapshot, error) {
 	return snap, err
 }
 
-// previousMemoryDir finds the NEWEST earlier snapshot of taskID that
-// carries a memory image set (a full dump or the head of an incremental
-// chain). The candidate must sort BEFORE the snapshot being created's
-// parent dir name space; callers pass the snapshots root for context.
-func previousMemoryDir(taskID, targetDir, identity string) string {
-	root, err := snapshotsDir(taskID)
-	if err != nil {
+const memoryHeadFile = ".memory-tracking.json"
+
+type memoryHead struct {
+	Snapshot string `json:"snapshot,omitempty"`
+	Process  string `json:"process,omitempty"`
+}
+
+func trackedMemoryDir(root, identity string) string {
+	raw, err := os.ReadFile(filepath.Join(root, memoryHeadFile))
+	var head memoryHead
+	if err != nil || json.Unmarshal(raw, &head) != nil ||
+		head.Process != identity || !validContainerID.MatchString(head.Snapshot) {
 		return ""
 	}
-	entries, err := os.ReadDir(root)
-	if err != nil {
+	dir := filepath.Join(root, head.Snapshot)
+	snap, err := readEventSnapshot(dir)
+	if err != nil || snap.Metadata["memory_state"] != string(MemoryFull) || snap.Metadata["memory_process"] != identity {
 		return ""
 	}
-	// Snapshot ids embed their creation nanotime, so lexicographic order
-	// approximates chronological order within one task.
-	var best string
-	for _, e := range entries {
-		if !e.IsDir() || e.Name() == filepath.Base(targetDir) {
-			continue
-		}
-		dir := filepath.Join(root, e.Name())
-		snap, err := readEventSnapshot(dir)
-		if err != nil || snap.Metadata["memory_state"] != string(MemoryFull) || snap.Metadata["memory_process"] != identity {
-			continue
-		}
-		mem := MemoryImagesDir(dir)
-		if info, err := os.Stat(mem); err != nil || !info.IsDir() {
-			continue
-		}
-		if best == "" || e.Name() > filepath.Base(best) {
-			best = filepath.Join(root, e.Name())
-		}
-	}
-	if best == "" {
+	mem := MemoryImagesDir(dir)
+	if info, err := os.Stat(mem); err != nil || !info.IsDir() {
 		return ""
 	}
-	return MemoryImagesDir(best)
+	return mem
 }
 
 func memoryProcessIdentity(st *state.ContainerState) string {

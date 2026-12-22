@@ -38,6 +38,8 @@ type liveMount struct {
 	ID       string `json:"id"`
 	Path     string `json:"path"`
 	ReadOnly bool   `json:"read_only"`
+	Source   string `json:"source,omitempty"`
+	Pending  bool   `json:"pending,omitempty"`
 }
 
 var exportPath = regexp.MustCompile(`^/[a-zA-Z0-9._/-]*$`)
@@ -79,10 +81,22 @@ func registerLiveVolumes(api *echo.Group) {
 	api.GET("/storage/s3/:volume", presignStorageObject, requireMaster)
 }
 
-func liveVolumeRequest(c echo.Context) error {
-	if os.Getenv("PVM_NFS_EXPORTS") == "" {
-		return echo.ErrNotFound
+func readLiveMounts(index string) (map[string]liveMount, error) {
+	mounts := map[string]liveMount{}
+	raw, err := os.ReadFile(index)
+	if errors.Is(err, os.ErrNotExist) {
+		return mounts, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(raw, &mounts); err != nil || mounts == nil {
+		return nil, errors.New("invalid live mount state")
+	}
+	return mounts, nil
+}
+
+func liveVolumeRequest(c echo.Context) error {
 	id := c.Param("id")
 	if _, err := state.ContainerDir(id); err != nil {
 		return echo.ErrNotFound
@@ -95,14 +109,9 @@ func liveVolumeRequest(c echo.Context) error {
 	}
 	dir, _ := state.ContainerDir(id)
 	index := filepath.Join(dir, "live-volumes.json")
-	mounts := map[string]liveMount{}
-	raw, err := os.ReadFile(index)
-	if err == nil {
-		if err := json.Unmarshal(raw, &mounts); err != nil || mounts == nil {
-			return echo.NewHTTPError(http.StatusInternalServerError, "invalid mount state")
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return echo.ErrInternalServerError
+	mounts, err := readLiveMounts(index)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "invalid mount state")
 	}
 	if c.Request().Method == http.MethodGet {
 		return c.JSON(http.StatusOK, map[string]any{"mounts": mounts, "guest_attested": true})
@@ -115,11 +124,12 @@ func liveVolumeRequest(c echo.Context) error {
 		return echo.NewHTTPError(http.StatusBadRequest, "invalid volume ID")
 	}
 	target := "/mnt/pvm-volumes/" + vol
+	detach := c.Request().Method == http.MethodDelete
+	mount, known := mounts[vol]
 	var command string
-	if c.Request().Method == http.MethodDelete {
-		// Allow cleanup even if the export has since been removed from configuration.
-		command = "if mountpoint -q '" + target + "'; then umount '" + target + "'; fi"
-		delete(mounts, vol)
+	if detach {
+		command = "if mountpoint -q '" + target + "'; then umount '" + target + "' || exit; fi; " +
+			"awk -v target='" + target + "' '$5 == target { found = 1 } END { exit found }' /proc/self/mountinfo"
 	} else {
 		source := configuredVolume("PVM_NFS_EXPORTS", vol)
 		if !nfsSource(source) {
@@ -134,14 +144,37 @@ func liveVolumeRequest(c echo.Context) error {
 		if !readOnly {
 			mode = "rw"
 		}
-		if old, ok := mounts[vol]; ok && old.ReadOnly != readOnly {
-			return echo.NewHTTPError(http.StatusConflict, "detach the mount before changing its mode")
+		if known && !mount.Pending && (mount.ReadOnly != readOnly || mount.Source != "" && mount.Source != source) {
+			return echo.NewHTTPError(http.StatusConflict, "detach the mount before changing its source or mode")
 		}
-		command = "mkdir -p '" + target + "' && (mountpoint -q '" + target + "' || mount -t nfs -o vers=4," + mode + ",nosuid,nodev,noexec '" + source + "' '" + target + "')"
-		mounts[vol] = liveMount{ID: vol, Path: target, ReadOnly: readOnly}
+		mount = liveMount{ID: vol, Path: target, ReadOnly: readOnly, Source: source}
+		command = "mkdir -p '" + target + "' && (mountpoint -q '" + target + "' || mount -t nfs -o vers=4," + mode + ",nosuid,nodev,noexec '" + source + "' '" + target + "') && " +
+			"awk -v target='" + target + "' -v source='" + source + "' -v mode='" + mode + "' '" +
+			`$5 == target {
+				count++
+				for (i = 7; i <= NF && $i != "-"; i++) {}
+				opts = "," $6 ","
+				if (($ (i+1) == "nfs" || $ (i+1) == "nfs4") && $ (i+2) == source &&
+				    index(opts, "," mode ",") && index(opts, ",nosuid,") &&
+				    index(opts, ",nodev,") && index(opts, ",noexec,")) verified++
+			}
+			END { exit !(count == 1 && verified == 1) }` + "' /proc/self/mountinfo"
+	}
+	// Persist the intent before touching the guest so a stopped API or a failed
+	// final write leaves an explicit record that blocks a checkpoint.
+	mount.ID, mount.Path, mount.Pending = vol, target, true
+	mounts[vol] = mount
+	if err := fsjson.Write(index, mounts); err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "failed to record guest mount operation")
 	}
 	if err := container.RunLifecycleHook(c.Request().Context(), id, command); err != nil {
-		return echo.NewHTTPError(http.StatusBadGateway, "guest mount operation failed")
+		return echo.NewHTTPError(http.StatusBadGateway, "guest mount operation could not be verified; detach mismatched mounts before retrying")
+	}
+	if detach {
+		delete(mounts, vol)
+	} else {
+		mount.Pending = false
+		mounts[vol] = mount
 	}
 	if err := fsjson.Write(index, mounts); err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to record guest mount; retry the request")

@@ -59,6 +59,7 @@ This repo uses **Conventional Commits** (verified against `git log`): `feat:`, `
 - Title the PR like the squashed commit (e.g. `feat: add X for Y`).
 - Confirm CI (`go test -v ./...`, eBPF generate, `test_integration.sh`) passes locally before requesting review.
 - Generated files (`bpf_bpf*.go`, `webui/.output/`) must not be hand-edited; rerun code generation instead.
+- Do not use bazel in host.
 
 ## Security Trust Boundaries (console exec & evidence)
 

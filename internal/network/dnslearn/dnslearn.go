@@ -163,7 +163,7 @@ func New(cfg Config) (*Learner, error) {
 		taskID:     cfg.TaskID,
 		ledger:     cfg.Ledger,
 		enabled:    true,
-		maxTTL:     cfg.LearnTTL,
+		maxTTL:     min(cfg.LearnTTL, MaxLearnTTL),
 		maxEntries: cfg.MaxEntries,
 		learned:    map[string][]entry{},
 		sweepEvery: defaultSweepEvery,

@@ -1133,6 +1133,28 @@ paths:
     post:
       summary: Call the optional read-only task MCP gateway
       parameters: [{ $ref: "#/components/parameters/IdPath" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [jsonrpc, method]
+              properties:
+                jsonrpc: { type: string, const: "2.0" }
+                id:
+                  type: [string, number, "null"]
+                  description: Omit this field for notifications, which receive HTTP 202.
+                method:
+                  type: string
+                  minLength: 1
+                  description: Requests support initialize, ping, tools/list, and tools/call.
+                params:
+                  type: object
+                  description: tools/call takes a tool name and an optional arguments object.
+                  properties:
+                    name: { type: string, enum: [task_status, list_snapshots, task_metrics] }
+                    arguments: { type: object }
       responses:
         "200": { description: JSON-RPC result or error }
         "202": { description: Notification accepted }
@@ -1612,7 +1634,7 @@ paths:
               properties:
                 templateID: { type: string }
                 metadata: { type: object, additionalProperties: true }
-                timeout: { type: integer, description: "Omitted uses the default. Zero expires immediately. -1 has no deadline. Positive values are seconds." }
+                timeout: { type: integer, description: "Omitted or zero uses the default. -1 has no deadline. Positive values are seconds." }
                 cpuCount: { type: integer, minimum: 1 }
                 memoryMB: { type: integer, minimum: 1 }
                 rootfsSize: { type: string, example: "2Gi" }
@@ -1823,6 +1845,54 @@ paths:
           description: Sandbox cannot be connected to (terminal state or a failed resume)
 
   # ---------------------------------------------------------------- envd compat
+  /process.Process/SendInput:
+    post:
+      tags: [envd]
+      summary: Write input to the sandbox console
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
+      parameters:
+        - { name: X-Task-Id, in: header, schema: { type: string }, description: Required when the host does not identify the sandbox. }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [process, input]
+              properties:
+                process: { $ref: "#/components/schemas/EnvdConsoleProcess" }
+                input: { $ref: "#/components/schemas/EnvdConsoleInput" }
+      responses:
+        "200": { $ref: "#/components/responses/OkJson" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /process.Process/StreamInput:
+    post:
+      tags: [envd]
+      summary: Stream input to the sandbox console
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
+      parameters:
+        - { name: X-Task-Id, in: header, schema: { type: string }, description: Required when the host does not identify the sandbox. }
+      requestBody:
+        required: true
+        content:
+          application/connect+json:
+            schema:
+              type: string
+              format: binary
+            description: >-
+              Uncompressed Connect envelopes. Send a start frame containing
+              start.process with pid 1 and no tag, then data frames containing
+              data.input with the SendInput input shape or keepalive frames.
+              Finish with EOF or a Connect end-stream envelope.
+      responses:
+        "200":
+          description: An empty result frame and end-stream trailer, or an error in the end-stream trailer.
+          content:
+            application/connect+json:
+              schema: { type: string, format: binary }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
   /process.Process/Start:
     post:
       tags: [envd]
@@ -2130,6 +2200,10 @@ paths:
 # ============================================================================ components
 components:
   securitySchemes:
+    envdAccessToken:
+      type: apiKey
+      in: header
+      name: X-Access-Token
     bearerAuth:
       type: http
       scheme: bearer
@@ -2211,6 +2285,17 @@ components:
             additionalProperties: true
 
   schemas:
+    EnvdConsoleProcess:
+      type: object
+      required: [pid]
+      properties:
+        pid: { type: integer, const: 1 }
+        tag: { type: string, const: "" }
+    EnvdConsoleInput:
+      type: object
+      properties:
+        stdin: { type: string, contentEncoding: base64 }
+        pty: { type: string, contentEncoding: base64, description: Takes precedence over stdin when present. }
     Error:
       type: object
       required: [message]

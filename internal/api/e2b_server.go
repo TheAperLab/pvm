@@ -322,6 +322,9 @@ func NewE2BServer() (*echo.Echo, error) {
 			}
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
+		if err := preserveLifecycleTransitions(st, dir); err != nil {
+			return echo.NewHTTPError(http.StatusInternalServerError, "failed to preserve lifecycle events").SetInternal(err)
+		}
 		if err := os.RemoveAll(dir); err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("failed to remove container dir: %v", err)})
 		}
@@ -1928,6 +1931,10 @@ func templatePage(rawLimit, rawOffset string) (int, int, error) {
 
 // StartE2BServer starts a REST API compatible with E2B SDK and serves the WebUI on the given port.
 func StartE2BServer(port int) error {
+	tlsConfig, err := serverTLSConfig()
+	if err != nil {
+		return err
+	}
 	e, err := NewE2BServer()
 	if err != nil {
 		return err
@@ -1938,6 +1945,10 @@ func StartE2BServer(port int) error {
 	}
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	fmt.Printf("E2B-compatible API & WebUI Server listening on %s\n", addr)
+	if tlsConfig != nil {
+		e.TLSServer.Addr, e.TLSServer.TLSConfig = addr, tlsConfig
+		return e.TLSServer.ListenAndServeTLS("", "")
+	}
 	return e.Start(addr)
 }
 

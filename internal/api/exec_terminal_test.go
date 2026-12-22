@@ -28,12 +28,14 @@ func TestServer_ExecRejectsUnusableTask(t *testing.T) {
 		{"tk-exec-failed", state.StatusFailed},
 		{"tk-exec-quarantined", state.StatusQuarantined},
 	} {
-		RegisterPolicyGateway(tc.id, gw)
-		seedLifecycleTask(t, tc.id, tc.status, "", false)
-		resp, out := doJSON(t, "POST", base, "/api/exec?task="+tc.id, map[string]string{"cmd": "read_file"})
-		UnregisterPolicyGateway(tc.id)
-		if resp.StatusCode != 409 {
-			t.Fatalf("%s task: exec status=%d body=%v, want 409", tc.status, resp.StatusCode, out)
-		}
+		t.Run(string(tc.status), func(t *testing.T) {
+			RegisterPolicyGateway(tc.id, gw)
+			t.Cleanup(func() { UnregisterPolicyGateway(tc.id) })
+			seedLifecycleTask(t, tc.id, tc.status, "", false)
+			resp, out := doJSON(t, "POST", base, "/api/exec?task="+tc.id, map[string]string{"cmd": "read_file"})
+			if resp.StatusCode != 409 {
+				t.Fatalf("exec status=%d body=%v, want 409", resp.StatusCode, out)
+			}
+		})
 	}
 }

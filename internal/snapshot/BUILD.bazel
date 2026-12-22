@@ -15,6 +15,7 @@ go_library(
     visibility = ["//:__subpackages__"],
     deps = [
         "//internal/cow",
+        "//internal/fsjson",
         "//internal/image",
         "//internal/state",
         "//internal/tarutil",

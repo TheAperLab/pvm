@@ -106,7 +106,7 @@ func CreateFromSnapshot(ctx context.Context, s *Store, taskID, snapshotID, alias
 	// client that walks away must not leave the conversion running.
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	if err := snapshot.WithSnapshotFiles(func() error {
+	if err := snapshot.WithSnapshotFiles(ctx, func() error {
 		disk, err := snapshotDisk(snapDir)
 		if err != nil {
 			return fmt.Errorf("template: snapshot %s/%s: %w", taskID, snapshotID, err)

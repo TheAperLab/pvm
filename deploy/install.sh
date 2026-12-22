@@ -132,6 +132,25 @@ write_env_file() {
 }
 
 # ------------------------------------------------------------------- install
+write_service_unit() {
+  local name=$1 line
+  local executable="$PREFIX/agentpvm" env_file="$ENV_FILE"
+  executable="${executable//\\/\\\\}"; executable="${executable//\"/\\\"}"; executable="${executable//%/%%}"
+  env_file="${env_file//%/%%}"
+  if [[ "$executable" != /* || "$env_file" != /* || "$executable$env_file" == *$'\n'* ]]; then
+    err "PREFIX and PVM_INSTALL_ENV_DIR must be absolute paths without newlines for systemd"
+    return 1
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+      EnvironmentFile=*) printf 'EnvironmentFile=%s\n' "$env_file" ;;
+      'ExecStart=/usr/local/bin/agentpvm '*) printf 'ExecStart=:"%s"%s\n' "$executable" "${line#ExecStart=/usr/local/bin/agentpvm}" ;;
+      *) printf '%s\n' "$line" ;;
+    esac
+  done < "$REPO_ROOT/deploy/systemd/$name" > "$UNIT_DIR/$name"
+  chmod 0644 "$UNIT_DIR/$name"
+}
+
 do_install() {
   need_root
   preflight
@@ -160,8 +179,8 @@ do_install() {
 
   if command -v systemctl >/dev/null 2>&1; then
     log "installing systemd units"
-    install -m 0644 "$REPO_ROOT/deploy/systemd/agentpvm-api.service"   "$UNIT_DIR/"
-    install -m 0644 "$REPO_ROOT/deploy/systemd/agentpvm-webui.service" "$UNIT_DIR/"
+    write_service_unit agentpvm-api.service
+    write_service_unit agentpvm-webui.service
     # patch ReadWritePaths in the installed copies when custom roots live outside /var/lib/pvm
     local rwp="/var/lib/pvm"
     for d in "$STATE_ROOT" "$AUDIT_ROOT" "$CGROUP_ROOT"; do
@@ -198,6 +217,48 @@ publish_file() {
   return 1
 }
 
+check_unit_paths() {
+  local unit=$1 load_state command config
+  if ! load_state="$(systemctl show --property=LoadState --value "$unit")"; then
+    [[ ! -f "$UNIT_DIR/$unit" ]]
+    return
+  fi
+  [[ "$load_state" != not-found ]] || return 0
+  command="$(systemctl show --property=ExecStart --value "$unit")" || return
+  config="$(systemctl show --property=EnvironmentFiles --value "$unit")" || return
+  if [[ "$command" != *"path=$PREFIX/agentpvm ; "* || $'\n'"$config"$'\n' != *$'\n'"$ENV_FILE (ignore_errors="*")"$'\n'* ]]; then
+    err "$unit does not load $PREFIX/agentpvm and $ENV_FILE"
+    return 1
+  fi
+}
+
+restart_ready() {
+  local unit=$1 url port command pid attempt
+  case "$unit" in
+    agentpvm-api.service) port=8080; url="${PVM_INSTALL_API_HEALTH_URL:-}" ;;
+    agentpvm-webui.service) port=3000; url="${PVM_INSTALL_WEBUI_HEALTH_URL:-}" ;;
+    *) return 1 ;;
+  esac
+  check_unit_paths "$unit" || return
+  command="$(systemctl show --property=ExecStart --value "$unit")" || return
+  if [[ "$command" =~ [[:space:]]--?port[=[:space:]]([0-9]+) ]]; then
+    port="${BASH_REMATCH[1]}"
+  fi
+  url="${url:-http://127.0.0.1:$port/healthz}"
+  systemctl restart "$unit" || return
+  for attempt in {1..20}; do
+    pid="$(systemctl show --property=MainPID --value "$unit")" || return
+    if [[ "$pid" =~ ^[1-9][0-9]*$ && "/proc/$pid/exe" -ef "$PREFIX/agentpvm" ]] &&
+        curl --noproxy '*' --max-time 1 -fsS -o /dev/null "$url" &&
+        [[ "$pid" == "$(systemctl show --property=MainPID --value "$unit")" ]]; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  err "$unit did not become ready at $url"
+  return 1
+}
+
 restore_release() {
   local backup=$1 unit
   publish_file "$backup/agentpvm" "$PREFIX/agentpvm" 0755 || return
@@ -212,7 +273,7 @@ restore_release() {
     systemctl daemon-reload || return
     while IFS= read -r unit; do
       case "$unit" in
-        agentpvm-api.service|agentpvm-webui.service) systemctl restart "$unit" || return ;;
+        agentpvm-api.service|agentpvm-webui.service) restart_ready "$unit" || return ;;
       esac
     done < "$backup/active-units"
   fi
@@ -224,6 +285,11 @@ do_upgrade() (
     [[ -f "$path" ]] || { err "missing installed file $path"; exit 1; }
   done
   command -v go >/dev/null 2>&1 || { err "upgrade requires a Go toolchain to build the replacement binaries"; exit 1; }
+  if command -v systemctl >/dev/null 2>&1; then
+    for unit in agentpvm-api.service agentpvm-webui.service; do
+      check_unit_paths "$unit"
+    done
+  fi
   umask 077
   mkdir -p "$ENV_DIR/upgrades"
   exec 9>"$ENV_DIR/upgrades/.lock"
@@ -243,13 +309,20 @@ do_upgrade() (
       cp -p -- "$UNIT_DIR/$unit" "$backup/"
     fi
     if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$unit"; then
+      command -v curl >/dev/null 2>&1 || { err "upgrade requires curl to check active services"; exit 1; }
       echo "$unit" >> "$backup/active-units"
     fi
   done
 
   # Preserve locally edited values and add defaults for newly available keys.
   awk -F= '
-    FILENAME == ARGV[1] { if ($0 ~ /^[A-Z_][A-Z0-9_]*=/) present[$1]=1; print; next }
+    FILENAME == ARGV[1] {
+      key=$1
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", key)
+      if (NF > 1 && key ~ /^[A-Z_][A-Z0-9_]*$/) present[key]=1
+      print
+      next
+    }
     /^[A-Z_][A-Z0-9_]*=/ && !present[$1] && $1 != "API_SECRET" && $2 != "__GENERATE_ME__" { print }
   ' "$ENV_FILE" "$REPO_ROOT/deploy/pvm.env.example" > "$stage/pvm.env"
 
@@ -261,8 +334,7 @@ do_upgrade() (
   publish_file "$stage/pvm.env" "$ENV_FILE" 0600
   if command -v systemctl >/dev/null 2>&1; then
     while IFS= read -r unit; do
-      systemctl restart "$unit"
-      systemctl is-active --quiet "$unit"
+      restart_ready "$unit"
     done < "$backup/active-units"
   fi
   trap - ERR
@@ -279,10 +351,20 @@ do_rollback() (
   esac
   exec 9>"$ENV_DIR/upgrades/.lock"
   flock -n 9 || { err "another PVM upgrade or rollback is active"; exit 1; }
-  local file
+  local file unit
   for file in agentpvm umlctl pvm.env active-units; do
     [[ -f "$backup/$file" ]] || { err "incomplete backup $backup"; exit 1; }
   done
+  if command -v systemctl >/dev/null 2>&1; then
+    while IFS= read -r unit; do
+      case "$unit" in
+        agentpvm-api.service|agentpvm-webui.service)
+          command -v curl >/dev/null 2>&1 || { err "rollback requires curl to check active services"; exit 1; }
+          check_unit_paths "$unit"
+          ;;
+      esac
+    done < "$backup/active-units"
+  fi
   restore_release "$backup"
   log "restored release from $backup"
 )

@@ -16,9 +16,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// jailEntryPath is where the workload binary is bind-mounted inside the jail
-// rootfs so it stays executable after pivot_root.
-const jailEntryPath = "/pvm/entry"
+// Keep the workload's basename for multicall binaries that dispatch by
+// executable path.
+const jailEntryDir = "/pvm/bin"
 
 // jailStage2Path is where stage 1 bind-mounts ITS OWN binary inside the
 // rootfs, so stage 2 can re-exec it through an in-jail path. A direct host
@@ -268,7 +268,8 @@ func stageBinds(cfg *jailHelperConfig) error {
 	// The workload binary lives on the host filesystem; bind it into the
 	// jail together with the read-only system trees its dynamic loader and
 	// shared libraries live in, so execve still works after pivot_root.
-	if err := bindFile(cfg.Target, filepath.Join(rootfs, jailEntryPath), true); err != nil {
+	entryPath := filepath.Join(jailEntryDir, filepath.Base(cfg.Target))
+	if err := bindFile(cfg.Target, filepath.Join(rootfs, entryPath), true); err != nil {
 		return fmt.Errorf("bind workload binary %s: %w", cfg.Target, err)
 	}
 	for _, dir := range []string{"/lib", "/lib64", "/usr/lib", "/usr/lib64", "/bin", "/sbin", "/usr/bin", "/usr/sbin"} {
@@ -373,8 +374,9 @@ func runJailHelper() error {
 		}
 	}
 
-	if err := syscall.Exec(jailEntryPath, argv, env); err != nil {
-		return fmt.Errorf("exec workload %s (in-jail %s): %w", cfg.Target, jailEntryPath, err)
+	entryPath := filepath.Join(jailEntryDir, filepath.Base(cfg.Target))
+	if err := syscall.Exec(entryPath, argv, env); err != nil {
+		return fmt.Errorf("exec workload %s (in-jail %s): %w", cfg.Target, entryPath, err)
 	}
 	return nil // unreachable
 }
@@ -422,7 +424,7 @@ func pivotIntoJail(cfg *jailHelperConfig) ([]string, error) {
 	// directories that actually exist in this rootfs: callers may construct
 	// a JailEnvironment without SetupJail, and Landlock fails hard when an
 	// allowed path cannot be opened after pivot_root.
-	allowed := []string{filepath.Dir(jailEntryPath)}
+	allowed := []string{filepath.Dir(jailEntryDir)}
 	for _, dir := range []string{"/lib", "/lib64", "/usr/lib", "/usr/lib64", "/bin", "/sbin", "/usr/bin", "/usr/sbin"} {
 		if fi, err := os.Stat(filepath.Join(rootfs, dir)); err == nil && fi.IsDir() {
 			allowed = append(allowed, dir)

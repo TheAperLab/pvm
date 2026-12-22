@@ -90,6 +90,36 @@ func TestClusterDiskAndLostWorkerRecovery(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+
+	t.Run("recover a park whose job writeback was interrupted", func(t *testing.T) {
+		receipt := ds.parkReceipt("park-operation")
+		if err := os.WriteFile(receipt, []byte("new stopped disk"), 0o400); err != nil {
+			t.Fatal(err)
+		}
+		newDigest, err := diskDigest(context.Background(), receipt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ds.transaction(true, func(db *clusterState) error {
+			db.Jobs["park-job"] = clusterJob{ID: "park-job", Phase: "running", Node: "lost",
+				Sandbox: "old", Action: "park", ActionID: "park-operation", Checkpoint: digest}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := request(http.MethodPost, "/jobs/park-job/recover", "", "cluster-admin"); got != http.StatusAccepted {
+			t.Fatalf("recover returned %d", got)
+		}
+		if err := ds.transaction(false, func(db *clusterState) error {
+			job := db.Jobs["park-job"]
+			if job.Phase != "queued" || job.Checkpoint != newDigest {
+				t.Fatalf("recovery chose the wrong checkpoint: %+v", job)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestClusterTransactionWaitsForConcurrentWriter(t *testing.T) {
@@ -176,14 +206,22 @@ func TestTaskMCPAndPersistentLifecycleDelivery(t *testing.T) {
 	defer s.Close()
 	t.Setenv("PVM_LIFECYCLE_WEBHOOK_URL", s.URL)
 	dir, _ := state.ContainerDir(st.ID)
+	at := time.Now().Add(-time.Minute).UTC()
+	st.Transitions = []state.Transition{{From: state.StatusReady, To: state.StatusRunning, At: at}}
+	if err := preserveLifecycleTransitions(st, dir); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.RemoveAll(dir); err != nil {
 		t.Fatal(err)
 	}
 	queueLifecycleDeletion(st.ID, st)
 	deliverLifecycleEvents()
 	deliverLifecycleEvents()
-	if len(received) != 1 {
+	if len(received) != 2 {
 		t.Fatalf("got %d webhook deliveries", len(received))
+	}
+	if event := <-received; event.Sandbox != st.ID || event.Phase != state.StatusRunning || !event.Time.Equal(at) {
+		t.Fatalf("outstanding lifecycle event changed: %+v", event)
 	}
 	if event := <-received; event.Sandbox != st.ID || event.Phase != state.StatusDestroy {
 		t.Fatalf("unexpected event %+v", event)

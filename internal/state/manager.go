@@ -182,6 +182,7 @@ type ContainerState struct {
 // restored process identity was persisted.
 type DeepResumeIntent struct {
 	BootID      string `json:"boot_id"`
+	Gated       bool   `json:"gated,omitempty"`
 	WorkerPID   int    `json:"worker_pid,omitempty"`
 	WorkerStart string `json:"worker_start,omitempty"`
 	Restored    bool   `json:"restored,omitempty"`

@@ -2,6 +2,7 @@ package container
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -11,6 +12,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 	"uml-container/internal/audit"
 	"uml-container/internal/cgroup"
@@ -165,9 +168,77 @@ type Booted struct {
 	logFile io.WriteCloser
 	// consoleOut/consoleErr are the rotating per-stream logs; closed with
 	// logFile in WaitExit / Boot error paths.
-	consoleOut io.WriteCloser
-	consoleErr io.WriteCloser
-	releaseTap func()
+	consoleOut     io.WriteCloser
+	consoleErr     io.WriteCloser
+	releaseTap     func()
+	releaseRuntime func()
+	pid            int
+	pidStart       string
+}
+
+var activeRuntimes sync.Map
+
+// RuntimeActive reports whether a launch or its cleanup is owned by this process.
+func RuntimeActive(id string) bool {
+	_, ok := activeRuntimes.Load(filepath.Join(state.Root(), id))
+	return ok
+}
+
+func claimRuntime(id string) (func(), error) {
+	key := filepath.Join(state.Root(), id)
+	if _, exists := activeRuntimes.LoadOrStore(key, true); exists {
+		return nil, fmt.Errorf("container %s is running or still being cleaned up", id)
+	}
+	return func() { activeRuntimes.Delete(key) }, nil
+}
+
+const privateRootfsBase = "private_rootfs_base"
+
+func preparePrivateRootfs(ctx context.Context, base, target string, st *state.ContainerState) (bool, error) {
+	info, err := os.Lstat(target)
+	if errors.Is(err, os.ErrNotExist) {
+		err := image.CloneRootfs(ctx, base, target)
+		return err == nil, err
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1 {
+		return false, fmt.Errorf("container: %s is not a private regular disk", target)
+	}
+	if st == nil || st.Status == state.StatusProvisioning || st.Status == state.StatusResuming {
+		return false, fmt.Errorf("container: cannot verify ownership of existing disk %s", target)
+	}
+	if previous := st.Metadata[privateRootfsBase]; previous != "" && base != target && previous != base {
+		return false, errors.New("container: requested base does not match the private disk")
+	}
+	return false, nil
+}
+
+func growTaskRootfs(ctx context.Context, target string, size int64, created bool) error {
+	if created {
+		return image.GrowExt4(ctx, target, size)
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		return err
+	}
+	if size <= info.Size() {
+		return image.GrowExt4(ctx, target, size)
+	}
+	stage, err := os.MkdirTemp(filepath.Dir(target), ".grow-rootfs-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	disk := filepath.Join(stage, "rootfs.img")
+	if err := image.CloneRootfs(ctx, target, disk); err != nil {
+		return err
+	}
+	if err := image.GrowExt4(ctx, disk, size); err != nil {
+		return err
+	}
+	return os.Rename(disk, target)
 }
 
 // closeConsoleLogs closes every console writer (idempotent, nil-safe).
@@ -214,7 +285,27 @@ func (m *Manager) Start(ctx context.Context, cfg *config.ContainerConfig) error 
 // the process has started. The caller MUST eventually call WaitExit to reap
 // the process, record the terminal status, and release the jail directory.
 func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (*Booted, error) {
+	if _, err := state.ContainerDir(cfg.ID); err != nil {
+		return nil, err
+	}
+	releaseRuntime, err := claimRuntime(cfg.ID)
+	if err != nil {
+		return nil, err
+	}
 	booted := false
+	defer func() {
+		if !booted {
+			releaseRuntime()
+		}
+	}()
+	st, loadErr := state.LoadState(cfg.ID)
+	previousState := st
+	if loadErr != nil {
+		st = &state.ContainerState{ID: cfg.ID, Name: cfg.Name, StartedAt: time.Now()}
+	}
+	if state.PIDIdentityOK(st) {
+		return nil, fmt.Errorf("container %s already has a live process", cfg.ID)
+	}
 	releaseTap, err := network.AcquireTapLease(state.Root(), cfg.NetworkTap)
 	if err != nil {
 		return nil, err
@@ -233,14 +324,23 @@ func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (*Boote
 			return nil, err
 		}
 		privateRootfs := filepath.Join(dir, "rootfs.img")
-		if err := image.CloneRootfs(ctx, cfg.Rootfs, privateRootfs); err != nil {
+		base, err := validateRootfs(cfg.Rootfs)
+		if err != nil {
+			return nil, err
+		}
+		created, err := preparePrivateRootfs(ctx, base, privateRootfs, previousState)
+		if err != nil {
 			return nil, err
 		}
 		defer func() {
-			if !booted {
+			if !booted && created {
 				_ = os.Remove(privateRootfs)
 			}
 		}()
+		if st.Metadata == nil {
+			st.Metadata = make(map[string]string)
+		}
+		st.Metadata[privateRootfsBase] = base
 		privateCfg := *cfg
 		privateCfg.Rootfs = privateRootfs
 		cfg = &privateCfg
@@ -293,10 +393,6 @@ func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (*Boote
 		ctx = context.WithValue(ctx, uml.KeyStderrWriter, consoleErr)
 	}
 
-	st, err := state.LoadState(cfg.ID)
-	if err != nil {
-		st = &state.ContainerState{ID: cfg.ID, Name: cfg.Name, StartedAt: time.Now()}
-	}
 	// legacy path writes legacy status strings; FSM is not engaged here.
 	previousStatus := st.Status
 	st.Status = state.StatusProvisioning
@@ -437,7 +533,8 @@ func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (*Boote
 		consoleSession.SetStdin(p.Stdin)
 	}
 	booted = true
-	return &Booted{Process: p, jail: jailEnv, logFile: logFile, consoleOut: consoleOut, consoleErr: consoleErr, releaseTap: releaseTap}, nil
+	return &Booted{Process: p, jail: jailEnv, logFile: logFile, consoleOut: consoleOut, consoleErr: consoleErr,
+		releaseTap: releaseTap, releaseRuntime: releaseRuntime, pid: st.PID, pidStart: st.Metadata[state.MetaPIDStart]}, nil
 }
 
 // WaitExit blocks until a Booted process exits, records the terminal legacy
@@ -447,6 +544,9 @@ func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (*Boote
 // path tore the sandbox down), the terminal status is skipped rather than
 // recreating a phantom state.json.
 func (m *Manager) WaitExit(id string, b *Booted) error {
+	if b.releaseRuntime != nil {
+		defer b.releaseRuntime()
+	}
 	if b.releaseTap != nil {
 		defer b.releaseTap()
 	}
@@ -462,11 +562,11 @@ func (m *Manager) WaitExit(id string, b *Booted) error {
 	// closed now that the process lifecycle is complete.
 	b.closeConsoleLogs()
 	st, lerr := state.LoadState(id)
-	if lerr == nil && st != nil {
+	if lerr == nil && st != nil && (b.pid == 0 || st.PID == b.pid && st.Metadata[state.MetaPIDStart] == b.pidStart) {
 		// Deep pause: the process death was INTENTIONAL (checkpointed and
 		// killed by lifecycle.DeepPause); the Suspended state must survive
 		// for the criu-restore resume — do not record a terminal status.
-		if st.Status.Terminal() || st.Status == state.StatusSuspended && st.Metadata["pause_mode"] == "deep" {
+		if st.Status.Terminal() || (st.Status == state.StatusSuspended || st.Status == state.StatusResuming) && st.Metadata["pause_mode"] == "deep" {
 			return err
 		}
 		previous := st.Status
@@ -490,7 +590,7 @@ func (m *Manager) WaitExit(id string, b *Booted) error {
 // transitions the FSM toward Completed/Failed.
 //
 // taskID, if empty, is derived from the spec's Runtime.Name.
-func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec) error {
+func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec) (retErr error) {
 	if s == nil {
 		return fmt.Errorf("container: nil TaskSpec")
 	}
@@ -514,6 +614,19 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 	// ledgers, no state, no attached volumes.
 	if err := s.Validate(); err != nil {
 		return fmt.Errorf("container: invalid task spec: %w", err)
+	}
+	releaseRuntime, err := claimRuntime(taskID)
+	if err != nil {
+		return err
+	}
+	defer releaseRuntime()
+	st, loadErr := state.LoadState(taskID)
+	if state.PIDIdentityOK(st) {
+		return fmt.Errorf("container %s already has a live process", taskID)
+	}
+	var previousState *state.ContainerState
+	if st != nil {
+		previousState = &state.ContainerState{Status: st.Status, Metadata: st.Metadata}
 	}
 	// Persist the canonical (already validated) spec next to the state: the
 	// artifact gate, TTL watchdog and other control planes re-read it
@@ -560,7 +673,6 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 
 	// Load/create lifecycle state early so any subsequent failure can flip it
 	// to Failed consistently (including the spec-evidence append below).
-	st, loadErr := state.LoadState(taskID)
 	if loadErr != nil {
 		// A non-nil error here means the state file exists but is corrupt or
 		// unreadable, NOT that the task is new (a missing file returns nil,
@@ -582,6 +694,7 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 	// /tasks/:id/*) can honor auto_resume/idle policy without the spec file.
 	st.IdleTimeout = s.Lifecycle.IdleTimeout
 	st.AutoResume = s.Lifecycle.AutoResume
+	st.VolumeBindings = nil
 	st.Status = state.StatusPending
 	state.SaveState(taskID, st)
 
@@ -660,7 +773,18 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 	if err := st.Transition(state.StatusProvisioning, state.ActorController, "start task"); err != nil {
 		return err
 	}
-	state.SaveState(taskID, st)
+	defer func() {
+		if retErr != nil && (st.Status == state.StatusProvisioning || st.Status == state.StatusReady) {
+			if err := st.Transition(state.StatusFailed, state.ActorController, retErr.Error()); err != nil {
+				retErr = errors.Join(retErr, err)
+			} else if err := state.SaveState(taskID, st); err != nil {
+				retErr = errors.Join(retErr, err)
+			}
+		}
+	}()
+	if err := state.SaveState(taskID, st); err != nil {
+		return err
+	}
 
 	// Provision the block device the kernel will mount. Two paths, selected by
 	// Kernel.UseVhostBlk:
@@ -833,16 +957,25 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 			return err
 		}
 		target := filepath.Join(dir, "rootfs.img")
-		if err := image.CloneRootfs(ctx, base, target); err != nil {
+		created, err := preparePrivateRootfs(ctx, base, target, previousState)
+		if err != nil {
 			cleanupVolumes()
 			return err
 		}
-		grownRootfs = target
-		if err := image.GrowExt4(ctx, grownRootfs, s.Workspace.RootfsSizeMB<<20); err != nil {
+		if created {
+			grownRootfs = target
+		}
+		if err := growTaskRootfs(ctx, target, s.Workspace.RootfsSizeMB<<20, created); err != nil {
 			cleanupVolumes()
 			return err
 		}
-		baseImage = grownRootfs
+		if st.Metadata == nil {
+			st.Metadata = make(map[string]string)
+		}
+		if base != target {
+			st.Metadata[privateRootfsBase] = base
+		}
+		baseImage = target
 	}
 	if baseImage != "" {
 		if s.Kernel.UseVhostBlk {

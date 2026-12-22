@@ -47,15 +47,29 @@ done
 echo "--- 7. systemd upgrade and rollback use staged binaries and preserve config"
 (
     stage=$(mktemp -d)
-    trap 'rm -rf "$stage"' EXIT
+    trap 'for pidfile in "$stage"/*.pid; do [ ! -f "$pidfile" ] || kill "$(cat "$pidfile")" 2>/dev/null || true; done; rm -rf "$stage"' EXIT
     mkdir -p "$stage"/{etc,bin,tools,units}
+    cat >"$stage/process.go" <<'EOF'
+package main
+
+import "time"
+
+func main() {
+	time.Sleep(time.Minute)
+}
+EOF
+    go build -o "$stage/process" "$stage/process.go"
+    export PVM_TEST_PROCESS="$stage/process"
     export PREFIX="$stage/bin" PVM_INSTALL_ENV_DIR="$stage/etc" PVM_INSTALL_UNIT_DIR="$stage/units"
     export PATH="$stage/tools:$PATH"
     export PVM_TEST_RESTART_FAILURE="$stage/restart-failure"
+    export PVM_TEST_UNIT_DIR="$stage"
+    export PVM_TEST_UNREADY="$stage/not-ready"
     for bin in agentpvm umlctl; do
-        printf 'old-%s\n' "$bin" > "$PREFIX/$bin"
+        cp "$PVM_TEST_PROCESS" "$PREFIX/$bin"
+        printf '\nold-%s\n' "$bin" >> "$PREFIX/$bin"
     done
-    printf 'API_SECRET=keep-test-key\nPVM_STATE_ROOT=/example/state' > "$PVM_INSTALL_ENV_DIR/pvm.env"
+    printf 'API_SECRET=keep-test-key\n  PVM_STATE_ROOT=/example/state' > "$PVM_INSTALL_ENV_DIR/pvm.env"
     cat >"$stage/tools/id" <<'EOF'
 #!/usr/bin/env bash
 echo 0
@@ -78,28 +92,61 @@ if [[ "$1" == version ]]; then
 fi
 while [[ "$1" != -o ]]; do shift; done
 out=$2
-for bin in agentpvm umlctl; do printf 'new-%s\n' "$bin" > "$out/$bin"; done
+for bin in agentpvm umlctl; do
+    cp "$PVM_TEST_PROCESS" "$out/$bin"
+    printf '\nnew-%s\n' "$bin" >> "$out/$bin"
+done
 EOF
     cat >"$stage/tools/systemctl" <<'EOF'
 #!/usr/bin/env bash
-if [[ "$1" == restart && -f "$PVM_TEST_RESTART_FAILURE" ]]; then
-    rm "$PVM_TEST_RESTART_FAILURE"
+set -eu
+unit=${!#}
+pidfile="$PVM_TEST_UNIT_DIR/$unit.pid"
+case "$1" in
+    show)
+        case "$2" in
+            --property=LoadState) echo loaded ;;
+            --property=ExecStart) printf '{ path=%s/agentpvm ; argv[]=agentpvm api -port 8080 ; }\n' "$PREFIX" ;;
+            --property=EnvironmentFiles) printf '%s/pvm.env (ignore_errors=no)\n' "$PVM_INSTALL_ENV_DIR" ;;
+            --property=MainPID) cat "$pidfile" ;;
+        esac
+        ;;
+    restart)
+        if [[ -f "$PVM_TEST_RESTART_FAILURE" ]]; then
+            rm "$PVM_TEST_RESTART_FAILURE"
+            exit 1
+        fi
+        [[ ! -f "$pidfile" ]] || kill "$(cat "$pidfile")" 2>/dev/null || true
+        "$PREFIX/agentpvm" 60 </dev/null >/dev/null 2>&1 9>&- &
+        echo "$!" > "$pidfile"
+        ;;
+esac
+EOF
+    cat >"$stage/tools/curl" <<'EOF'
+#!/usr/bin/env bash
+if [[ -f "$PVM_TEST_UNREADY" ]] && LC_ALL=C grep -aqx new-agentpvm "$PREFIX/agentpvm"; then
     exit 1
 fi
 EOF
     chmod +x "$stage/tools/"*
     bash deploy/install.sh --upgrade
-    grep -qx new-agentpvm "$PREFIX/agentpvm"
+    LC_ALL=C grep -aqx new-agentpvm "$PREFIX/agentpvm"
     grep -qx API_SECRET=keep-test-key "$PVM_INSTALL_ENV_DIR/pvm.env"
-    grep -qx PVM_STATE_ROOT=/example/state "$PVM_INSTALL_ENV_DIR/pvm.env"
+    grep -qx '  PVM_STATE_ROOT=/example/state' "$PVM_INSTALL_ENV_DIR/pvm.env"
+    test "$(grep -c 'PVM_STATE_ROOT=' "$PVM_INSTALL_ENV_DIR/pvm.env")" = 1
     grep -qx PVM_AUDIT_ROOT=/var/lib/pvm/audit "$PVM_INSTALL_ENV_DIR/pvm.env"
     backups=("$PVM_INSTALL_ENV_DIR"/upgrades/*/)
     bash deploy/install.sh --rollback "${backups[0]}"
-    grep -qx old-agentpvm "$PREFIX/agentpvm"
+    LC_ALL=C grep -aqx old-agentpvm "$PREFIX/agentpvm"
     touch "$PVM_TEST_RESTART_FAILURE"
     if bash deploy/install.sh --upgrade; then
         fail "failed service restart must fail the upgrade"
     fi
-    grep -qx old-agentpvm "$PREFIX/agentpvm"
+    LC_ALL=C grep -aqx old-agentpvm "$PREFIX/agentpvm"
+    touch "$PVM_TEST_UNREADY"
+    if bash deploy/install.sh --upgrade; then
+        fail "a running service without a healthy API must fail the upgrade"
+    fi
+    LC_ALL=C grep -aqx old-agentpvm "$PREFIX/agentpvm"
 )
 echo "✅ 51 deploy artifacts suite passed"

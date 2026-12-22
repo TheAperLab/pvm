@@ -126,4 +126,15 @@ func TestResumeReconciliationWaitsForExistingCRIUWorker(t *testing.T) {
 	if err != nil || loaded.Status != state.StatusResuming {
 		t.Fatalf("reconciliation mutated an active attempt: %+v %v", loaded, err)
 	}
+	st.DeepResume = &state.DeepResumeIntent{BootID: state.BootID(), Gated: true}
+	if err := state.SaveState(id, st); err != nil {
+		t.Fatal(err)
+	}
+	if err := New(nil).ReconcileResume(id); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = state.LoadState(id)
+	if err != nil || loaded.Status != state.StatusSuspended || loaded.DeepResume != nil {
+		t.Fatalf("unreleased restore should remain resumable: %+v %v", loaded, err)
+	}
 }

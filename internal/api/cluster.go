@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"uml-container/internal/cgroup"
+	"uml-container/internal/container"
 	"uml-container/internal/fsjson"
 	"uml-container/internal/image"
 	"uml-container/internal/lifecycle"
@@ -40,27 +41,30 @@ var (
 )
 
 type clusterNode struct {
-	Arch   string    `json:"arch"`
-	Slots  int       `json:"slots"`
-	Seen   time.Time `json:"seen"`
-	Drain  bool      `json:"drain"`
-	Fenced bool      `json:"fenced"`
+	Address string    `json:"address,omitempty"`
+	Arch    string    `json:"arch"`
+	Slots   int       `json:"slots"`
+	Seen    time.Time `json:"seen"`
+	Drain   bool      `json:"drain"`
+	Fenced  bool      `json:"fenced"`
 }
 
 type clusterJob struct {
-	ID         string `json:"id"`
-	Template   string `json:"template"`
-	Artifact   string `json:"artifact"`
-	Checkpoint string `json:"checkpoint,omitempty"`
-	Arch       string `json:"arch"`
-	CPU        int    `json:"cpu"`
-	MemoryMB   int64  `json:"memoryMB"`
-	Phase      string `json:"phase"`
-	Node       string `json:"node,omitempty"`
-	Sandbox    string `json:"sandbox,omitempty"`
-	Avoid      string `json:"avoid,omitempty"`
-	Action     string `json:"action,omitempty"`
-	Error      string `json:"error,omitempty"`
+	ID               string `json:"id"`
+	Template         string `json:"template"`
+	Artifact         string `json:"artifact"`
+	Checkpoint       string `json:"checkpoint,omitempty"`
+	Arch             string `json:"arch"`
+	CPU              int    `json:"cpu"`
+	MemoryMB         int64  `json:"memoryMB"`
+	Phase            string `json:"phase"`
+	Node             string `json:"node,omitempty"`
+	Sandbox          string `json:"sandbox,omitempty"`
+	Avoid            string `json:"avoid,omitempty"`
+	Action           string `json:"action,omitempty"`
+	ActionID         string `json:"action_id,omitempty"`
+	Error            string `json:"error,omitempty"`
+	LaunchNotStarted bool   `json:"launch_not_started,omitempty"`
 }
 
 type clusterState struct {
@@ -154,6 +158,10 @@ func diskDigest(ctx context.Context, disk string) (string, error) {
 }
 
 func (d *diskCluster) publish(ctx context.Context, source string) (string, error) {
+	return d.publishDisk(ctx, source, "")
+}
+
+func (d *diskCluster) publishDisk(ctx context.Context, source, parkReceipt string) (string, error) {
 	parent := filepath.Join(d.root, "disks")
 	temp, err := os.MkdirTemp(parent, ".publish-")
 	if err != nil {
@@ -164,28 +172,63 @@ func (d *diskCluster) publish(ctx context.Context, source string) (string, error
 	if err := image.CloneRootfs(ctx, source, disk); err != nil {
 		return "", err
 	}
-	digest, err := diskDigest(ctx, disk)
-	if err != nil {
+	if err := os.Chmod(disk, 0o400); err != nil {
 		return "", err
 	}
-	if err := os.Chmod(disk, 0o400); err != nil {
+	if parkReceipt != "" {
+		// Commit the stopped task's artifact under its operation ID first.
+		// A fenced worker's successor can find it even before the job writeback.
+		if err := os.Rename(disk, parkReceipt); err != nil {
+			return "", err
+		}
+		if err := syncClusterDir(parent); err != nil {
+			return "", err
+		}
+		return d.adoptParkReceipt(ctx, parkReceipt)
+	}
+	digest, err := diskDigest(ctx, disk)
+	if err != nil {
 		return "", err
 	}
 	if err := os.Rename(disk, d.blob(digest)); err != nil {
 		return "", err
 	}
-	dir, err := os.Open(parent)
+	return digest, syncClusterDir(parent)
+}
+
+func syncClusterDir(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}
+
+func (d *diskCluster) parkReceipt(actionID string) string {
+	if !clusterName.MatchString(actionID) {
+		return ""
+	}
+	return filepath.Join(d.root, "disks", ".park-"+actionID+".img")
+}
+
+func (d *diskCluster) adoptParkReceipt(ctx context.Context, receipt string) (string, error) {
+	digest, err := diskDigest(ctx, receipt)
 	if err != nil {
 		return "", err
 	}
-	defer dir.Close()
-	return digest, dir.Sync()
+	// The shared store may disallow hard links. The immutable receipt is also
+	// a valid source for the regular reflink-or-copy publication path.
+	if err := os.Link(receipt, d.blob(digest)); err != nil && !errors.Is(err, os.ErrExist) {
+		return d.publish(ctx, receipt)
+	}
+	return digest, syncClusterDir(filepath.Dir(receipt))
 }
 
 func chooseClusterNode(db *clusterState, job clusterJob, now time.Time) string {
 	load := make(map[string]int)
 	for _, j := range db.Jobs {
-		if j.Node != "" && j.Phase != "parked" {
+		if j.Node != "" && j.Phase != "parked" && !j.LaunchNotStarted {
 			load[j.Node]++
 		}
 	}
@@ -285,6 +328,30 @@ func registerDiskCluster(api *echo.Group, auto *lifecycle.Manager, templates *te
 	})
 	group.POST("/jobs/:id/:action", func(c echo.Context) error {
 		id, action := c.Param("id"), c.Param("action")
+		var recovery clusterJob
+		var recoveredPark string
+		if action == "recover" {
+			err := d.transaction(false, func(db *clusterState) error {
+				j, ok := db.Jobs[id]
+				if !ok {
+					return os.ErrNotExist
+				}
+				if j.Node == "" || !db.Nodes[j.Node].Fenced {
+					return errClusterConflict
+				}
+				recovery = j
+				return nil
+			})
+			if err != nil {
+				return clusterReply(c, err)
+			}
+			if receipt := d.parkReceipt(recovery.ActionID); recovery.Action == "park" && receipt != "" {
+				recoveredPark, err = d.adoptParkReceipt(c.Request().Context(), receipt)
+				if err != nil && !errors.Is(err, os.ErrNotExist) {
+					return clusterReply(c, err)
+				}
+			}
+		}
 		err := d.transaction(true, func(db *clusterState) error {
 			j, ok := db.Jobs[id]
 			if !ok {
@@ -296,15 +363,23 @@ func registerDiskCluster(api *echo.Group, auto *lifecycle.Manager, templates *te
 					return errClusterConflict
 				}
 				j.Action = action
+				if action == "park" {
+					j.ActionID = uuid.NewString()
+				}
 			case "resume", "recover":
 				// A lost heartbeat alone never authorizes another runtime.
 				if action == "resume" && j.Phase != "parked" ||
-					action == "recover" && (j.Node == "" || !db.Nodes[j.Node].Fenced || j.Checkpoint == "") {
+					action == "recover" && (j != recovery || !db.Nodes[j.Node].Fenced || j.Checkpoint == "" && recoveredPark == "") {
 					return errClusterConflict
 				}
+				if recoveredPark != "" {
+					j.Checkpoint = recoveredPark
+				}
 				j.Phase, j.Avoid, j.Node, j.Sandbox, j.Action, j.Error = "queued", j.Node, "", "", "", ""
+				j.ActionID = ""
+				j.LaunchNotStarted = false
 			case "forget":
-				if j.Phase != "parked" && j.Phase != "queued" && !db.Nodes[j.Node].Fenced {
+				if j.Phase != "parked" && j.Phase != "queued" && !j.LaunchNotStarted && !db.Nodes[j.Node].Fenced {
 					return errClusterConflict
 				}
 				delete(db.Jobs, id)
@@ -315,6 +390,9 @@ func registerDiskCluster(api *echo.Group, auto *lifecycle.Manager, templates *te
 			db.Jobs[id] = j
 			return nil
 		})
+		if err == nil && recoveredPark != "" {
+			_ = os.Remove(d.parkReceipt(recovery.ActionID))
+		}
 		return clusterReply(c, err)
 	})
 
@@ -355,6 +433,7 @@ func clusterReply(c echo.Context, err error) error {
 
 func (d *diskCluster) runWorker(worker string, slots int, lock *os.File, auto *lifecycle.Manager) {
 	defer lock.Close()
+	address := os.Getenv("PVM_CLUSTER_WORKER_ADDRESS")
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	done := make(chan struct{}, 1)
@@ -372,13 +451,17 @@ func (d *diskCluster) runWorker(worker string, slots int, lock *os.File, auto *l
 			if n.Fenced {
 				return errClusterConflict
 			}
-			n.Arch, n.Slots, n.Seen = runtime.GOARCH, slots, now
+			n.Address, n.Arch, n.Slots, n.Seen = address, runtime.GOARCH, slots, now
 			db.Nodes[worker] = n
 			if active {
 				return nil
 			}
 			for _, j := range db.Jobs {
 				if j.Node == worker && (j.Phase == "starting" || j.Phase == "running" && j.Action != "") {
+					if j.Action == "park" && j.ActionID == "" {
+						j.ActionID = uuid.NewString()
+						db.Jobs[j.ID] = j
+					}
 					pending = j
 					return nil
 				}
@@ -420,7 +503,7 @@ func (d *diskCluster) execute(job clusterJob, auto *lifecycle.Manager) {
 	next := job
 	var err error
 	if job.Phase == "starting" {
-		err = d.launch(ctx, job, auto)
+		next.LaunchNotStarted, err = d.launch(ctx, job, auto)
 		if err == nil {
 			next.Phase = "running"
 		} else {
@@ -434,7 +517,11 @@ func (d *diskCluster) execute(job clusterJob, auto *lifecycle.Manager) {
 		if err == nil && job.Action == "park" {
 			next.Phase = "parked"
 		}
-		next.Action = ""
+		if err == nil || job.Action != "park" {
+			next.Action, next.ActionID = "", ""
+		} else if _, statErr := os.Stat(d.parkReceipt(job.ActionID)); errors.Is(statErr, os.ErrNotExist) {
+			next.Action, next.ActionID = "", ""
+		}
 	}
 	next.Error = ""
 	if err != nil {
@@ -449,6 +536,9 @@ func (d *diskCluster) execute(job clusterJob, auto *lifecycle.Manager) {
 			db.Jobs[job.ID] = next
 			return nil
 		})
+		if err == nil && next.Phase == "parked" && job.ActionID != "" {
+			_ = os.Remove(d.parkReceipt(job.ActionID))
+		}
 		if err == nil || errors.Is(err, errClusterConflict) || errors.Is(err, fsjson.ErrDurability) {
 			return
 		}
@@ -457,32 +547,33 @@ func (d *diskCluster) execute(job clusterJob, auto *lifecycle.Manager) {
 	}
 }
 
-func (d *diskCluster) launch(ctx context.Context, job clusterJob, auto *lifecycle.Manager) error {
+// launch reports whether it established that no runtime was launched before returning an error.
+func (d *diskCluster) launch(ctx context.Context, job clusterJob, auto *lifecycle.Manager) (bool, error) {
 	dir, err := state.ContainerDir(job.Sandbox)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if st, err := state.LoadState(job.Sandbox); err == nil && st.Status == state.StatusRunning && state.PIDIdentityOK(st) && st.E2BSandbox {
-		return nil
+		return false, nil
 	}
 	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
-		return errors.New("previous sandbox launch requires inspection before retry")
+		return false, errors.New("previous sandbox launch requires inspection before retry")
 	}
 	digest := job.Artifact
 	if job.Checkpoint != "" {
 		digest = job.Checkpoint
 	}
 	if !clusterDigest.MatchString(digest) {
-		return errors.New("invalid cluster disk digest")
+		return true, errors.New("invalid cluster disk digest")
 	}
 	blob, err := d.cacheDisk(ctx, digest)
 	if err != nil {
-		return err
+		return true, err
 	}
 	_, err = bootE2BSandbox(ctx, auto, blob, &state.ContainerState{
 		ID: job.Sandbox, Template: job.Template, CPUCount: job.CPU, MemoryMB: job.MemoryMB,
 	}, 0, true)
-	return err
+	return false, err
 }
 
 func (d *diskCluster) cacheDisk(ctx context.Context, digest string) (string, error) {
@@ -520,9 +611,8 @@ func (d *diskCluster) capture(ctx context.Context, job clusterJob) (string, erro
 		return "", errors.New("only E2B sandboxes without external volumes can be checkpointed")
 	}
 	dir, _ := state.ContainerDir(job.Sandbox)
-	if raw, err := os.ReadFile(filepath.Join(dir, "live-volumes.json")); err != nil && !errors.Is(err, os.ErrNotExist) ||
-		err == nil && strings.TrimSpace(string(raw)) != "{}" {
-		return "", errors.New("detach live volumes before checkpoint")
+	if mounts, err := readLiveMounts(filepath.Join(dir, "live-volumes.json")); err != nil || len(mounts) > 0 {
+		return "", errors.New("detach live volumes and verify mount state before checkpoint")
 	}
 	cg := cgroup.NewManager()
 	events := filepath.Join(cg.CgroupRoot, job.Sandbox, "cgroup.events")
@@ -533,6 +623,10 @@ func (d *diskCluster) capture(ctx context.Context, job clusterJob) (string, erro
 		}
 		if !state.PIDIdentityOK(st) {
 			return "", errors.New("sandbox process identity is stale")
+		}
+		if err := container.RunLifecycleHook(ctx, job.Sandbox,
+			`test -r /proc/self/mountinfo && awk 'index($5, "/mnt/pvm-volumes/") == 1 { found = 1 } END { exit found }' /proc/self/mountinfo`); err != nil {
+			return "", errors.New("guest live mount state could not be verified")
 		}
 		freezeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
@@ -560,5 +654,13 @@ func (d *diskCluster) capture(ctx context.Context, job clusterJob) (string, erro
 	default:
 		return "", errors.New("sandbox has an incompatible lifecycle state")
 	}
-	return d.publish(ctx, filepath.Join(dir, "rootfs.img"))
+	source := filepath.Join(dir, "rootfs.img")
+	if receipt := d.parkReceipt(job.ActionID); job.Action == "park" && receipt != "" {
+		digest, err := d.adoptParkReceipt(ctx, receipt)
+		if !errors.Is(err, os.ErrNotExist) {
+			return digest, err
+		}
+		return d.publishDisk(ctx, source, receipt)
+	}
+	return d.publish(ctx, source)
 }

@@ -2,15 +2,54 @@ package snapshot
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+func TestTrackedMemoryDirDoesNotUseOlderSnapshot(t *testing.T) {
+	root := t.TempDir()
+	const process = "boot:pid:start"
+	for _, id := range []string{"snap-old", "snap-latest"} {
+		dir := filepath.Join(root, id)
+		if err := os.MkdirAll(MemoryImagesDir(dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(EventSnapshot{ID: id, Metadata: map[string]string{
+			"memory_state": string(MemoryFull), "memory_process": process,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "snapshot.json"), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := json.Marshal(memoryHead{Snapshot: "snap-latest", Process: process})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, memoryHeadFile), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	latest := filepath.Join(root, "snap-latest")
+	if got := trackedMemoryDir(root, process); got != MemoryImagesDir(latest) {
+		t.Fatalf("tracking head = %q", got)
+	}
+	if err := os.RemoveAll(latest); err != nil {
+		t.Fatal(err)
+	}
+	if got := trackedMemoryDir(root, process); got != "" {
+		t.Fatalf("deleted tracking head fell back to %q", got)
+	}
+}
 
 // procStateField returns field 3 (state) of /proc/<pid>/stat, e.g. "T" for a
 // stopped process, "R"/"S" for running/sleeping. Parsing mirrors procStartTime.
