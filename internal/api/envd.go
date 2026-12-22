@@ -21,6 +21,7 @@ package api
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha1"
 	"crypto/subtle"
 	"crypto/tls"
