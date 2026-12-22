@@ -209,13 +209,15 @@ do_install() {
 # Upgrades stage the new binaries before replacing the installed release.
 # The backup includes the two units and the exact environment in use.
 publish_file() {
-  local source=$1 target=$2 mode=$3 tmp
-  tmp="$(mktemp "$(dirname "$target")/.pvm-upgrade.XXXXXX")"
+  local source=$1 target=$2 mode=$3 tmp status
+  tmp="$(mktemp "$(dirname "$target")/.pvm-upgrade.XXXXXX")" || return
   if install -m "$mode" "$source" "$tmp" && mv -fT "$tmp" "$target"; then
     return 0
+  else
+    status=$?
   fi
-  rm -f -- "$tmp"
-  return 1
+  rm -f -- "$tmp" || true
+  return "$status"
 }
 
 check_unit_paths() {
@@ -283,6 +285,21 @@ check_rollback_state() {
   ' "$1"
 }
 
+publish_release() {
+  local backup=$1 unit
+  publish_file "$backup/agentpvm" "$PREFIX/agentpvm" 0755 || return
+  publish_file "$backup/umlctl" "$PREFIX/umlctl" 0755 || return
+  publish_file "$backup/pvm.env" "$ENV_FILE" 0600 || return
+  for unit in agentpvm-api.service agentpvm-webui.service; do
+    if [[ -f "$backup/$unit" ]]; then
+      publish_file "$backup/$unit" "$UNIT_DIR/$unit" 0644 || return
+    fi
+  done
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || return
+  fi
+}
+
 restore_release() {
   local backup=$1 unit pid entry state_root state_file failed=0
   local -a stopped=() state_roots=("$STATE_ROOT")
@@ -304,11 +321,13 @@ restore_release() {
         done < "/proc/$pid/environ"
         state_roots+=("$state_root")
       fi
-      if ! systemctl stop "$unit"; then
-        failed=1
+      stopped+=("$unit")
+      if systemctl stop "$unit"; then
+        continue
+      else
+        failed=$?
         break
       fi
-      stopped+=("$unit")
     done
   fi
   if (( failed == 0 )); then
@@ -323,20 +342,16 @@ restore_release() {
       done
     done
   fi
-  if (( failed != 0 )); then
-    for unit in "${stopped[@]}"; do systemctl start "$unit" || true; done
-    return 1
+  if (( failed == 0 )); then
+    publish_release "$backup" || failed=$?
   fi
-  publish_file "$backup/agentpvm" "$PREFIX/agentpvm" 0755 || return
-  publish_file "$backup/umlctl" "$PREFIX/umlctl" 0755 || return
-  publish_file "$backup/pvm.env" "$ENV_FILE" 0600 || return
-  for unit in agentpvm-api.service agentpvm-webui.service; do
-    if [[ -f "$backup/$unit" ]]; then
-      publish_file "$backup/$unit" "$UNIT_DIR/$unit" 0644 || return
-    fi
-  done
+  if (( failed != 0 )); then
+    for unit in "${stopped[@]}"; do
+      systemctl start "$unit" || err "failed to restart $unit after rollback error"
+    done
+    return "$failed"
+  fi
   if command -v systemctl >/dev/null 2>&1; then
-    systemctl daemon-reload || return
     while IFS= read -r unit; do
       case "$unit" in
         agentpvm-api.service|agentpvm-webui.service)

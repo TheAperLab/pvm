@@ -207,7 +207,7 @@ func buildE2BSandboxInfo(st *state.ContainerState) e2bSandboxInfoView {
 
 func sandboxMetadata(metadata map[string]string) map[string]string {
 	copy := maps.Clone(metadata)
-	for _, key := range []string{state.MetaPIDStart, state.MetaPIDBoot, "pause_mode", "pause_memory", "restored_pid", "_pre_pause_memory_max"} {
+	for _, key := range []string{state.MetaPIDStart, state.MetaPIDBoot, "pause_mode", "pause_memory", "pause_disk_synced", "restored_pid", "_pre_pause_memory_max", "pause_memory_max"} {
 		delete(copy, key)
 	}
 	return copy
@@ -911,13 +911,7 @@ func bootE2BSandbox(ctx context.Context, autoMgr *lifecycle.Manager, base string
 		if st.Metadata == nil {
 			st.Metadata = make(map[string]string)
 		}
-		for key, value := range options.Metadata {
-			switch key {
-			case state.MetaPIDStart, state.MetaPIDBoot, "pause_mode", "pause_memory", "pause_disk_synced", "restored_pid", "_pre_pause_memory_max":
-			default:
-				st.Metadata[key] = value
-			}
-		}
+		maps.Copy(st.Metadata, sandboxMetadata(options.Metadata))
 		st.Template, st.TemplateAlias = options.Template, options.TemplateAlias
 		st.CPUCount, st.MemoryMB = options.CPUCount, options.MemoryMB
 		st.MCP, st.Tenant, st.Caller = options.MCP, options.Tenant, options.Caller
@@ -1021,23 +1015,21 @@ func forkE2BSandbox(autoMgr *lifecycle.Manager) echo.HandlerFunc {
 			if !state.PIDIdentityOK(st) {
 				return e2bError(c, http.StatusConflict, errors.New("sandbox process is gone"))
 			}
-			paused := st.Status == state.StatusSuspended
-			if paused {
-				if err := cg.Thaw(id); err != nil {
-					return e2bError(c, http.StatusConflict, err)
+			syncGuest := func() error { return container.RunLifecycleHook(ctx, id, "sync") }
+			if st.Status == state.StatusSuspended {
+				if err := autoMgr.RunWhileShallowPaused(ctx, st, syncGuest); err != nil {
+					return e2bError(c, http.StatusConflict, fmt.Errorf("flush and refreeze guest filesystem before fork: %w", err))
 				}
-			}
-			syncErr := container.RunLifecycleHook(ctx, id, "sync")
-			wait, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			freezeErr := cg.FreezeAndWait(wait, id)
-			cancel()
-			if err := errors.Join(syncErr, freezeErr); err != nil {
-				if !paused {
-					err = errors.Join(err, cg.Thaw(id))
-				} else if freezeErr != nil {
-					err = errors.Join(err, cg.Freeze(id))
+			} else {
+				if err := syncGuest(); err != nil {
+					return e2bError(c, http.StatusConflict, fmt.Errorf("flush guest filesystem before fork: %w", err))
 				}
-				return e2bError(c, http.StatusConflict, fmt.Errorf("flush and freeze guest filesystem before fork: %w", err))
+				wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+				err := cg.FreezeAndWait(wait, id)
+				cancel()
+				if err != nil {
+					return e2bError(c, http.StatusConflict, errors.Join(err, cg.Thaw(id)))
+				}
 			}
 		}
 		err = image.CloneRootfs(ctx, filepath.Join(dir, "rootfs.img"), base)
@@ -1062,6 +1054,13 @@ func forkE2BSandbox(autoMgr *lifecycle.Manager) echo.HandlerFunc {
 			AutoResume: st.AutoResume, E2BAutoPause: st.E2BAutoPause,
 			RestartPolicy: st.RestartPolicy, RestartLimit: st.RestartLimit, PostStart: st.PostStart, PreStop: st.PreStop,
 		}
+		checkpoint, err := os.Open(base)
+		if err != nil {
+			return e2bError(c, http.StatusInternalServerError, err)
+		}
+		defer checkpoint.Close()
+		release()
+		base = fmt.Sprintf("/proc/self/fd/%d", checkpoint.Fd())
 		results := make([]result, 0, count)
 		for range count {
 			child, err := bootE2BSandbox(ctx, autoMgr, base, opts, duration, false)

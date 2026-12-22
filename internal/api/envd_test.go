@@ -468,6 +468,58 @@ func TestEnvdFrameWriteDeadline(t *testing.T) {
 	})
 }
 
+func TestEnvdHTTP2InputStreamOutlivesServerWriteTimeout(t *testing.T) {
+	const task = "envd-http2-input"
+	session := console.Default().Attach(task)
+	t.Cleanup(func() { console.Default().Detach(task) })
+	input, stdin := io.Pipe()
+	session.SetStdin(stdin)
+	defer input.Close()
+	defer stdin.Close()
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		envdStreamInput(w, r, task)
+	}))
+	const initialWriteTimeout = 250 * time.Millisecond
+	srv.EnableHTTP2 = true
+	srv.Config.WriteTimeout = initialWriteTimeout
+	srv.StartTLS()
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	body, writer := io.Pipe()
+	defer writer.Close()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.ProtoMajor != 2 || resp.StatusCode != http.StatusOK {
+		t.Fatalf("input stream returned %s over %s", resp.Status, resp.Proto)
+	}
+	for _, payload := range []string{`{"start":{"process":{"pid":1}}}`, `{"keepalive":{}}`} {
+		if _, err := writer.Write(envdEncodeEnvelope([]byte(payload), 0)); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(initialWriteTimeout)
+	}
+	if _, err := writer.Write(envdEncodeEnvelope([]byte("{}"), connectEndStreamFlag)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []byte{0, connectEndStreamFlag} {
+		flags, _, err := envdReadEnvelope(resp.Body)
+		if err != nil || flags != want {
+			t.Fatalf("input response flags = %d, %v, want %d", flags, err, want)
+		}
+	}
+}
+
 func TestEnvdCommandOutputArrivesBeforeExitThroughProxy(t *testing.T) {
 	mux := envdTestMux(t)
 	task := mustTask(t)

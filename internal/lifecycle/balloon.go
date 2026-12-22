@@ -16,7 +16,10 @@ package lifecycle
 // restart) can restore it.
 
 import (
+	"context"
+	"errors"
 	"strconv"
+	"time"
 
 	"uml-container/internal/cgroup"
 	"uml-container/internal/state"
@@ -26,6 +29,45 @@ import (
 // paused task had before BalloonPause lowered it. Its presence marks a task
 // as ballooned; RestorePauseBalloon removes it.
 const pauseMemoryMaxKey = "pause_memory_max"
+
+// RunWhileShallowPaused thaws a task for a guest operation and refreezes it
+// before returning. The caller serializes lifecycle changes for this task.
+func (m *Manager) RunWhileShallowPaused(ctx context.Context, st *state.ContainerState, run func() error) error {
+	id := st.ID
+	var restoreLimit func() error
+	if raw, ballooned := st.Metadata[pauseMemoryMaxKey]; ballooned {
+		orig, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return err
+		}
+		paused, err := m.cg.MemoryMax(id)
+		if err != nil {
+			return err
+		}
+		if err := m.cg.SetMemoryMax(id, orig); err != nil {
+			return err
+		}
+		restoreLimit = func() error { return m.cg.SetMemoryMax(id, paused) }
+	}
+	if err := m.cg.Thaw(id); err != nil {
+		if restoreLimit != nil {
+			err = errors.Join(err, restoreLimit())
+		}
+		return err
+	}
+	workErr := run()
+	wait, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := m.cg.FreezeAndWait(wait, id); err != nil {
+		// Retain the running memory limit until the freezer confirms that
+		// no guest process can allocate more memory.
+		return errors.Join(workErr, err, m.cg.Freeze(id))
+	}
+	if restoreLimit != nil {
+		workErr = errors.Join(workErr, restoreLimit())
+	}
+	return workErr
+}
 
 // BalloonPause lowers a Suspended task's cgroup memory.max to current usage,
 // without raising an existing lower limit, and persists the prior limit in

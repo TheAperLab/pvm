@@ -195,16 +195,23 @@ func Inspect(s *Store, id string) (*Record, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.FillImageStats(rec)
+	return rec, nil
+}
+
+// FillImageStats reads the image in a record the caller has already authorized.
+func (s *Store) FillImageStats(rec *Record) {
 	if rec.ImageSizeBytes == 0 && rec.ImagePath != "" && rec.Status == "READY" {
 		if err := fillImageStats(rec); err == nil {
-			_ = s.Update(id, func(r *Record) error {
-				r.ImageSizeBytes = rec.ImageSizeBytes
-				r.ImageSHA256 = rec.ImageSHA256
+			_ = s.Update(rec.TemplateID, func(r *Record) error {
+				if r.ImagePath == rec.ImagePath {
+					r.ImageSizeBytes = rec.ImageSizeBytes
+					r.ImageSHA256 = rec.ImageSHA256
+				}
 				return nil
 			})
 		}
 	}
-	return rec, nil
 }
 
 // SnapshotIDs lists a task's snapshots (for the promotion API's callers).

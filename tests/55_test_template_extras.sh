@@ -24,7 +24,9 @@ PORT=18055
 API="http://127.0.0.1:$PORT/api"
 AUTH="Authorization: Bearer secret"
 export API_SECRET="secret"
-export PVM_API_KEYS="owner-key:owner:tenant-a,other-key:other:tenant-b"
+owner_key=$(openssl rand -hex 16)
+other_key=$(openssl rand -hex 16)
+export PVM_API_KEYS="$owner_key:owner:tenant-a,$other_key:other:tenant-b"
 
 fail() { echo "❌ $1"; exit 1; }
 
@@ -108,8 +110,8 @@ else
 fi
 
 echo "--- 8. snapshot templates enforce tenant access and explicit sharing"
-OWNER_AUTH="Authorization: Bearer owner-key"
-OTHER_AUTH="Authorization: Bearer other-key"
+OWNER_AUTH="Authorization: Bearer $owner_key"
+OTHER_AUTH="Authorization: Bearer $other_key"
 curl -fsS "$API/templates/$TID/inspect" -H "$OWNER_AUTH" >/dev/null || fail "owner cannot inspect its template"
 CODE=$(curl -s -o /dev/null -w "%{http_code}" "$API/templates/golden" -H "$OTHER_AUTH")
 [ "$CODE" = "404" ] || fail "other tenant can read private template, status $CODE"

@@ -8,11 +8,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"uml-container/internal/cgroup"
+	"uml-container/internal/incident"
+	"uml-container/internal/lifecycle"
 	"uml-container/internal/state"
 	"uml-container/internal/template"
 
@@ -271,6 +275,115 @@ func TestDeadlineRunsWhenHookSlotsAreBusy(t *testing.T) {
 	})
 	if !ran {
 		t.Fatal("unrelated task deadline was deferred")
+	}
+}
+
+func TestReconcileOnlineCheckpointFreeze(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		expired    bool
+		stale      bool
+		wantFreeze string
+		wantStatus state.Status
+	}{
+		{name: "resume original runtime", wantFreeze: "0", wantStatus: state.StatusRunning},
+		{name: "keep expired runtime frozen", expired: true, wantFreeze: "1", wantStatus: state.StatusSuspended},
+		{name: "ignore replaced runtime", stale: true, wantFreeze: "1", wantStatus: state.StatusRunning},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			oldRoot := state.Root()
+			state.SetRoot(t.TempDir())
+			t.Cleanup(func() { state.SetRoot(oldRoot) })
+			root := t.TempDir()
+			t.Setenv("PVM_CGROUP_ROOT", root)
+			st := &state.ContainerState{ID: "checkpoint-src", Status: state.StatusRunning, StartedAt: time.Now().UTC(), E2BAutoPause: true}
+			state.StampPID(st, os.Getpid())
+			if tt.expired {
+				st.Deadline = time.Now().Add(-time.Minute)
+			}
+			if err := state.SaveState(st.ID, st); err != nil {
+				t.Fatal(err)
+			}
+			cgDir := filepath.Join(root, st.ID)
+			if err := os.Mkdir(cgDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			for name, value := range map[string]string{"cgroup.freeze": "1", "cgroup.procs": strconv.Itoa(st.PID)} {
+				if err := os.WriteFile(filepath.Join(cgDir, name), []byte(value), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stamp := stampTaskProcess(st)
+			if tt.stale {
+				stamp.StartedAt = stamp.StartedAt.Add(-time.Minute)
+			}
+			data, err := json.Marshal(stamp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			intent := filepath.Join(state.Root(), st.ID, clusterFreezeIntent)
+			if err := os.WriteFile(intent, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := finishClusterFreeze(lifecycle.New(cgroup.NewManager()), st.ID, intent); err != nil {
+				t.Fatal(err)
+			}
+			frozen, err := os.ReadFile(filepath.Join(cgDir, "cgroup.freeze"))
+			if err != nil || string(frozen) != tt.wantFreeze {
+				t.Fatalf("cgroup.freeze = %q, %v", frozen, err)
+			}
+			current, err := state.LoadState(st.ID)
+			if err != nil || current.Status != tt.wantStatus || clusterFreezePending(st.ID) {
+				t.Fatalf("state after checkpoint reconciliation = %+v, %v", current, err)
+			}
+		})
+	}
+}
+
+func TestBudgetIncidentRetriesForStoppedOriginalRuntime(t *testing.T) {
+	oldRoot := state.Root()
+	state.SetRoot(t.TempDir())
+	t.Cleanup(func() { state.SetRoot(oldRoot) })
+	st := &state.ContainerState{ID: "budget-stopped", Status: state.StatusStopped, StartedAt: time.Now().UTC()}
+	if err := state.SaveState(st.ID, st); err != nil {
+		t.Fatal(err)
+	}
+	stamp := stampTaskProcess(st)
+	file := budgetIncidentPath(filepath.Join(state.Root(), st.ID), stamp)
+	pending := budgetIncident{Runtime: stamp, Used: 2 << 20, Limit: 1 << 20}
+	data, err := json.Marshal(pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	called := make(chan string, 1)
+	RegisterIncidentController(incident.NewController(nil, nil, incident.Hooks{
+		Preserve: func(id string) error { called <- id; return nil },
+	}))
+	t.Cleanup(func() { RegisterIncidentController(nil) })
+	for range cap(budgetIncidentSlots) {
+		budgetIncidentSlots <- struct{}{}
+	}
+	checkNetworkBudget(st, 1)
+	for range cap(budgetIncidentSlots) {
+		<-budgetIncidentSlots
+	}
+	checkNetworkBudget(st, 1)
+	select {
+	case id := <-called:
+		if id != st.ID {
+			t.Fatalf("incident reported for %q", id)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("pending incident was not delivered after capacity returned")
+	}
+	lock := taskLock(st.ID)
+	defer lock()
+	data, err = os.ReadFile(file)
+	if err != nil || json.Unmarshal(data, &pending) != nil || !pending.Delivered {
+		t.Fatalf("budget incident acknowledgement = %s, %v", data, err)
 	}
 }
 

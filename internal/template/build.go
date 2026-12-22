@@ -153,7 +153,7 @@ func (b *Builder) Start(s *Store, id string) error {
 			delete(b.running, id)
 			b.mu.Unlock()
 		}()
-		b.run(s, id, rec.ImageRef)
+		b.run(s, rec)
 	}()
 	return nil
 }
@@ -227,7 +227,8 @@ func (b *Builder) Wait(s *Store, id string, timeout time.Duration) (*BuildStatus
 }
 
 // run drives one build to completion.
-func (b *Builder) run(s *Store, id, imageRef string) {
+func (b *Builder) run(s *Store, rec *Record) {
+	id, imageRef := rec.TemplateID, rec.ImageRef
 	started := time.Now().UTC()
 	buildID := id + "-" + fmt.Sprint(started.UnixNano())
 	phase, phaseStart := PhaseQueued, started
@@ -261,7 +262,19 @@ func (b *Builder) run(s *Store, id, imageRef string) {
 	}
 
 	// Rootfs-path class: bind an existing image file directly.
+	if rec.Tenant != "" && filepath.IsAbs(imageRef) {
+		path, err := s.ResolveTenantImagePath(imageRef)
+		if err != nil {
+			fail("tenant image path is outside the approved image root or is not a regular file")
+			return
+		}
+		imageRef = path
+	}
 	if fi, err := os.Stat(imageRef); err == nil && !fi.IsDir() {
+		if rec.Tenant != "" && !filepath.IsAbs(imageRef) {
+			fail("tenant image paths must be absolute")
+			return
+		}
 		progress(PhaseVerify, 50, "verifying rootfs path")
 		if fi.Size() == 0 {
 			fail("rootfs %s is empty", imageRef)
@@ -292,6 +305,25 @@ func (b *Builder) run(s *Store, id, imageRef string) {
 		return
 	}
 	b.finish(s, id, progress, fail)
+}
+
+// ResolveTenantImagePath limits local imports to approved, regular image files.
+func (s *Store) ResolveTenantImagePath(path string) (string, error) {
+	resolved, err := image.ResolveRootfsUnder(path, image.DefaultDir)
+	if err != nil {
+		return "", err
+	}
+	if s.OwnsImagePath(resolved) {
+		return "", fmt.Errorf("%w: path belongs to the template store", ErrInvalid)
+	}
+	fi, err := os.Stat(resolved)
+	if err != nil {
+		return "", err
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("%w: image must be a regular file", ErrInvalid)
+	}
+	return resolved, nil
 }
 
 // finish marks the template READY and fills missing version pins before

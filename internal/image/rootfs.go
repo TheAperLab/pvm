@@ -66,6 +66,43 @@ func IsCachedRootfs(path string) bool {
 	return strings.HasPrefix(name, "oci-") && strings.HasSuffix(name, "-ext4-v1.img")
 }
 
+// ResolveRootfsUnder validates a kernel-safe rootfs path under a trusted image root.
+func ResolveRootfsUnder(rootfs, root string) (string, error) {
+	if rootfs == "" {
+		return "", errors.New("rootfs is required")
+	}
+	if strings.ContainsAny(rootfs, " \t\n\r,") || strings.Contains(rootfs, ":") {
+		return "", errors.New("rootfs must not contain whitespace, comma, or colon")
+	}
+	if !filepath.IsAbs(rootfs) {
+		return "", errors.New("rootfs must be an absolute path")
+	}
+	clean := filepath.Clean(rootfs)
+	for _, part := range strings.Split(clean, string(filepath.Separator)) {
+		if part == ".." {
+			return "", errors.New("rootfs must not contain '..'")
+		}
+	}
+	// Resolve symlinks on BOTH sides BEFORE the containment check and return
+	// the resolved path. A raw-string prefix check would accept a symlinked
+	// rootfs name that later re-resolves elsewhere (symlink-swap window
+	// between validation and use); handing the caller the resolved trusted
+	// path closes that window — buildLegacyArgs/validateRootfs operate on
+	// exactly what was checked.
+	resolved, err := filepath.EvalSymlinks(clean)
+	if err != nil {
+		return "", fmt.Errorf("rootfs %s does not resolve: %w", clean, err)
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", fmt.Errorf("image dir %s does not resolve: %w", root, err)
+	}
+	if resolved != resolvedRoot && !strings.HasPrefix(resolved, resolvedRoot+string(filepath.Separator)) {
+		return "", fmt.Errorf("rootfs must live under %s", root)
+	}
+	return resolved, nil
+}
+
 // CloneRootfs makes an independent writable copy of a raw image. Raw bytes
 // are copied without opening a guest-controlled disk as a host image format.
 func CloneRootfs(ctx context.Context, source, target string) error {

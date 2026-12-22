@@ -688,6 +688,9 @@ func envdStreamInput(w http.ResponseWriter, r *http.Request, task string) {
 	response := http.NewResponseController(w)
 	_ = response.EnableFullDuplex()
 	prepareEnvdStream(w)
+	if err := flushEnvd(w, nil); err != nil {
+		return
+	}
 	end := func(code, message string) {
 		_ = sendEnvdFrame(w, map[string]any{"error": map[string]string{"code": code, "message": message}}, connectEndStreamFlag)
 	}
@@ -995,15 +998,21 @@ func envdRawFiles(w http.ResponseWriter, r *http.Request) {
 		envdError(w, http.StatusBadRequest, ferr.Error())
 		return
 	}
+	response := http.NewResponseController(w)
+	writer := envdFileWriter{ResponseWriter: w, response: response}
 	switch r.Method {
 	case http.MethodGet:
-		http.ServeFile(w, r, p)
+		http.ServeFile(writer, r, p)
 	case http.MethodPost:
 		const maxUpload = 256 << 20
 		if r.ContentLength > maxUpload {
 			envdError(w, http.StatusRequestEntityTooLarge, "file exceeds upload limit")
 			return
 		}
+		// The response can wait for a healthy upload. Arm its write deadline
+		// when headers or response bytes are sent.
+		_ = response.SetWriteDeadline(time.Time{})
+		w = writer
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			envdError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -1021,7 +1030,8 @@ func envdRawFiles(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if _, err := io.Copy(dst, http.MaxBytesReader(w, r.Body, maxUpload)); err != nil {
+		body := http.MaxBytesReader(writer.ResponseWriter, r.Body, maxUpload)
+		if _, err := io.Copy(dst, envdFileReader{Reader: body, response: response}); err != nil {
 			_ = dst.Close()
 			var tooLarge *http.MaxBytesError
 			if errors.As(err, &tooLarge) {
@@ -1043,6 +1053,35 @@ func envdRawFiles(w http.ResponseWriter, r *http.Request) {
 	default:
 		envdError(w, http.StatusMethodNotAllowed, "GET/POST only")
 	}
+}
+
+type envdFileReader struct {
+	io.Reader
+	response *http.ResponseController
+}
+
+func (r envdFileReader) Read(p []byte) (int, error) {
+	if err := r.response.SetReadDeadline(time.Now().Add(envdReadTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return 0, err
+	}
+	return r.Reader.Read(p)
+}
+
+type envdFileWriter struct {
+	http.ResponseWriter
+	response *http.ResponseController
+}
+
+func (w envdFileWriter) WriteHeader(status int) {
+	_ = w.response.SetWriteDeadline(time.Now().Add(envdWriteTimeout))
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w envdFileWriter) Write(p []byte) (int, error) {
+	if err := w.response.SetWriteDeadline(time.Now().Add(envdWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return 0, err
+	}
+	return w.ResponseWriter.Write(p)
 }
 
 // --- helpers ---

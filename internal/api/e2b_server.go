@@ -227,7 +227,13 @@ func NewE2BServer() (*echo.Echo, error) {
 			Ephemeral: req.Ephemeral,
 		}
 
-		if err := mgr.Start(context.Background(), cfg); err != nil {
+		unlock := taskLock(cfg.ID)
+		booted, err := mgr.Boot(context.Background(), cfg)
+		unlock()
+		if err == nil {
+			err = mgr.WaitExit(cfg.ID, booted)
+		}
+		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
 
@@ -1599,11 +1605,19 @@ func NewE2BServer() (*echo.Echo, error) {
 		if req.ImageRef == "" {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "image_ref required"})
 		}
+		tenant := contextString(c, "tenant")
+		if tenant != "" && (filepath.IsAbs(req.ImageRef) || strings.HasPrefix(req.ImageRef, "./") || strings.HasPrefix(req.ImageRef, "../")) {
+			resolved, err := tmplStore.ResolveTenantImagePath(req.ImageRef)
+			if err != nil {
+				return c.JSON(http.StatusBadRequest, map[string]string{"error": "image_ref must refer to an approved image file"})
+			}
+			req.ImageRef = resolved
+		}
 		// Creation starts a template's lifecycle in PENDING: a record becomes
 		// READY (and may claim an alias — see Store.SetAlias/Create) only after
 		// its image build completes, so a freshly registered template must not
 		// be handed to sandbox launches yet.
-		rec := template.Record{TemplateID: template.GenerateTemplateID(), Alias: req.Alias, ImageRef: req.ImageRef, Status: "PENDING", Kind: "template"}
+		rec := template.Record{TemplateID: template.GenerateTemplateID(), Alias: req.Alias, ImageRef: req.ImageRef, Tenant: tenant, Status: "PENDING", Kind: "template"}
 		if err := tmplStore.Create(rec); err != nil {
 			switch {
 			case errors.Is(err, template.ErrInvalid):
@@ -1644,9 +1658,10 @@ func NewE2BServer() (*echo.Echo, error) {
 			list = []template.Record{}
 		}
 		visible := list[:0]
+		tenant := contextString(c, "tenant")
 		for _, rec := range list {
-			if canUseTemplate(&rec, contextString(c, "tenant"), false) {
-				visible = append(visible, rec)
+			if view, err := templateForTenant(tmplStore, &rec, tenant, false); err == nil {
+				visible = append(visible, *view)
 			}
 		}
 		list = visible
@@ -1710,7 +1725,7 @@ func NewE2BServer() (*echo.Echo, error) {
 			}
 		}
 		if _, err := getAuthorizedTemplate(tmplStore, resolved, contextString(c, "tenant"), true); err != nil {
-			return echo.ErrNotFound
+			return templateReadError(c, err)
 		}
 		if err := tmplStore.SetAlias(resolved, req.Alias); err != nil {
 			switch {
@@ -1735,13 +1750,10 @@ func NewE2BServer() (*echo.Echo, error) {
 	api.GET("/templates/:id/build", func(c echo.Context) error {
 		resolved, err := tmplStore.ResolveIdentifier(c.Param("id"))
 		if err != nil {
-			if errors.Is(err, template.ErrNotFound) {
-				return c.JSON(http.StatusNotFound, map[string]string{"error": err.Error()})
-			}
-			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return templateReadError(c, err)
 		}
 		if _, err := getAuthorizedTemplate(tmplStore, resolved, contextString(c, "tenant"), false); err != nil {
-			return echo.ErrNotFound
+			return templateReadError(c, err)
 		}
 		b := template.DefaultBuilder()
 		var st *template.BuildStatus
@@ -1764,14 +1776,11 @@ func NewE2BServer() (*echo.Echo, error) {
 	api.POST("/templates/:id/rebuild", func(c echo.Context) error {
 		resolved, err := tmplStore.ResolveIdentifier(c.Param("id"))
 		if err != nil {
-			if errors.Is(err, template.ErrNotFound) {
-				return c.JSON(http.StatusNotFound, map[string]string{"error": err.Error()})
-			}
-			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return templateReadError(c, err)
 		}
 		rec, err := getAuthorizedTemplate(tmplStore, resolved, contextString(c, "tenant"), true)
 		if err != nil {
-			return echo.ErrNotFound
+			return templateReadError(c, err)
 		}
 		if rec.Status == "READY" {
 			return c.JSON(http.StatusConflict, map[string]string{"error": "template is READY; nothing to rebuild"})
@@ -1801,7 +1810,7 @@ func NewE2BServer() (*echo.Echo, error) {
 			}
 		}
 		if _, err := getAuthorizedTemplate(tmplStore, resolved, contextString(c, "tenant"), true); err != nil {
-			return echo.ErrNotFound
+			return templateReadError(c, err)
 		}
 		if err := tmplStore.Delete(resolved); err != nil {
 			switch {
@@ -2269,46 +2278,7 @@ func redactionPolicyView() map[string]interface{} {
 // an injection primitive (extra kernel parameters, another task's disk, ...).
 // It returns the symlink-RESOLVED trusted path for the caller to use.
 func validateAPIRootfs(rootfs string) (string, error) {
-	return validateRootfsUnder(rootfs, image.DefaultDir)
-}
-
-// validateRootfsUnder is validateAPIRootfs with an injectable root, so the
-// symlink-resolution semantics are testable without the (root-owned)
-// production image dir. Error messages name the given root.
-func validateRootfsUnder(rootfs, root string) (string, error) {
-	if rootfs == "" {
-		return "", errors.New("rootfs is required")
-	}
-	if strings.ContainsAny(rootfs, " \t\n\r,") || strings.Contains(rootfs, ":") {
-		return "", errors.New("rootfs must not contain whitespace, comma, or colon")
-	}
-	if !filepath.IsAbs(rootfs) {
-		return "", errors.New("rootfs must be an absolute path")
-	}
-	clean := filepath.Clean(rootfs)
-	for _, part := range strings.Split(clean, string(filepath.Separator)) {
-		if part == ".." {
-			return "", errors.New("rootfs must not contain '..'")
-		}
-	}
-	// Resolve symlinks on BOTH sides BEFORE the containment check and return
-	// the resolved path. A raw-string prefix check would accept a symlinked
-	// rootfs name that later re-resolves elsewhere (symlink-swap window
-	// between validation and use); handing the caller the resolved trusted
-	// path closes that window — buildLegacyArgs/validateRootfs operate on
-	// exactly what was checked.
-	resolved, err := filepath.EvalSymlinks(clean)
-	if err != nil {
-		return "", fmt.Errorf("rootfs %s does not resolve: %w", clean, err)
-	}
-	resolvedRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return "", fmt.Errorf("image dir %s does not resolve: %w", root, err)
-	}
-	if resolved != resolvedRoot && !strings.HasPrefix(resolved, resolvedRoot+string(filepath.Separator)) {
-		return "", fmt.Errorf("rootfs must live under %s", root)
-	}
-	return resolved, nil
+	return image.ResolveRootfsUnder(rootfs, image.DefaultDir)
 }
 
 // taskTransitionMu gives per-task mutual exclusion for the /transition

@@ -61,10 +61,12 @@ EOF
     go build -o "$stage/process" "$stage/process.go"
     export PVM_TEST_PROCESS="$stage/process"
     export PREFIX="$stage/bin" PVM_INSTALL_ENV_DIR="$stage/etc" PVM_INSTALL_UNIT_DIR="$stage/units"
+    export PVM_TEST_REAL_INSTALL="$(command -v install)"
     export PATH="$stage/tools:$PATH"
     export PVM_TEST_RESTART_FAILURE="$stage/restart-failure"
     export PVM_TEST_UNIT_DIR="$stage" PVM_TEST_RESTART_LOG="$stage/restarts"
     export PVM_TEST_UNREADY="$stage/not-ready"
+    export PVM_TEST_PUBLISH_FAILURE="$stage/publish-failure"
     export PVM_STATE_ROOT="$stage/state"
     export PVM_INSTALL_API_HEALTH_URL=http://127.0.0.1:8080/healthz
     export PVM_INSTALL_WEBUI_HEALTH_URL=http://127.0.0.1:3000/healthz
@@ -141,6 +143,13 @@ case "$1" in
         ;;
 esac
 EOF
+    cat >"$stage/tools/install" <<'EOF'
+#!/usr/bin/env bash
+if [[ -f "$PVM_TEST_PUBLISH_FAILURE" ]]; then
+    exit 17
+fi
+exec "$PVM_TEST_REAL_INSTALL" "$@"
+EOF
     cat >"$stage/tools/curl" <<'EOF'
 #!/usr/bin/env bash
 if [[ -f "$PVM_TEST_UNREADY" ]] && LC_ALL=C grep -aqx new-agentpvm "$PREFIX/agentpvm"; then
@@ -165,6 +174,15 @@ EOF
     fi
     LC_ALL=C grep -aqx new-agentpvm "$PREFIX/agentpvm"
     printf '{\n  "status": "running",\n  "metadata": {"status": "resuming"}\n}\n' > "$state_file"
+    : > "$PVM_TEST_RESTART_LOG"
+    touch "$PVM_TEST_PUBLISH_FAILURE"
+    result=0
+    bash deploy/install.sh --rollback "${backups[0]}" || result=$?
+    [ "$result" = 17 ] || fail "rollback lost the file publication error, status $result"
+    grep -Fxq 'start agentpvm-api.service' "$PVM_TEST_RESTART_LOG" || fail "API stayed stopped after publication error"
+    grep -Fxq 'start agentpvm-webui.service' "$PVM_TEST_RESTART_LOG" || fail "WebUI stayed stopped after publication error"
+    LC_ALL=C grep -aqx new-agentpvm "$PREFIX/agentpvm"
+    rm -f "$PVM_TEST_PUBLISH_FAILURE"
     bash deploy/install.sh --rollback "${backups[0]}"
     LC_ALL=C grep -aqx old-agentpvm "$PREFIX/agentpvm"
     touch "$PVM_TEST_RESTART_FAILURE"

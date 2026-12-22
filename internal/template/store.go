@@ -295,7 +295,10 @@ func (s *Store) getLocked(id string) (*Record, error) {
 	}
 	data, err := os.ReadFile(filepath.Join(dir, "meta.json"))
 	if err != nil {
-		return nil, fmt.Errorf("%w: %q", ErrNotFound, id)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: %q", ErrNotFound, id)
+		}
+		return nil, err
 	}
 	var rec Record
 	if err := json.Unmarshal(data, &rec); err != nil {
@@ -320,12 +323,12 @@ func (s *Store) getByAliasLocked(alias string) (*Record, error) {
 		return nil, fmt.Errorf("%w: alias %q", ErrNotFound, alias)
 	}
 	rec, err := s.getLocked(id)
-	if err != nil {
+	if errors.Is(err, ErrNotFound) {
 		// Record vanished on disk (deleted externally); drop the stale entry.
 		delete(s.aliases, alias)
 		return nil, fmt.Errorf("%w: alias %q", ErrNotFound, alias)
 	}
-	return rec, nil
+	return rec, err
 }
 
 // ResolveIdentifier returns the template ID for either a raw id (tpl-/snap-)

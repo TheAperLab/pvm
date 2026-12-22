@@ -16,6 +16,7 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -33,6 +34,7 @@ import (
 	"uml-container/internal/cgroup"
 	"uml-container/internal/console"
 	"uml-container/internal/container"
+	"uml-container/internal/fsjson"
 	"uml-container/internal/lifecycle"
 	"uml-container/internal/metrics"
 	"uml-container/internal/network/egress"
@@ -49,6 +51,29 @@ var maintenanceSlots = make(chan struct{}, 4)
 var deadlineSlots = make(chan struct{}, 8)
 var pendingBudgetIncidents sync.Map
 var budgetIncidentSlots = make(chan struct{}, 4)
+
+type taskProcessStamp struct {
+	PID       int       `json:"pid"`
+	PIDStart  string    `json:"pid_start"`
+	BootID    string    `json:"boot_id"`
+	StartedAt time.Time `json:"started_at"`
+}
+
+func stampTaskProcess(st *state.ContainerState) taskProcessStamp {
+	return taskProcessStamp{st.PID, st.Metadata[state.MetaPIDStart], st.Metadata[state.MetaPIDBoot], st.StartedAt.UTC()}
+}
+
+type budgetIncident struct {
+	Runtime   taskProcessStamp `json:"runtime"`
+	Used      int64            `json:"used"`
+	Limit     int64            `json:"limit"`
+	Delivered bool             `json:"delivered"`
+}
+
+func budgetIncidentPath(dir string, stamp taskProcessStamp) string {
+	ticks, _ := strconv.ParseUint(stamp.PIDStart, 10, 64)
+	return filepath.Join(dir, fmt.Sprintf(".net-budget-%d-%d-%d.json", stamp.StartedAt.UnixNano(), stamp.PID, ticks))
+}
 
 // startWatchdog launches the sweeper (idempotent, process-wide). The
 // sweeper observes watchdogStop so a torn-down test server can park it
@@ -142,15 +167,14 @@ func sweepDeadlines(autoMgr *lifecycle.Manager) {
 			continue
 		}
 		s := loadTaskSpec(st.ID)
-		if s != nil && s.Budget.MaxNetworkMB > 0 && st.Status == state.StatusRunning {
-			if g := egressFor(st.ID); g != nil {
-				limit := int64(s.Budget.MaxNetworkMB) * 1024 * 1024
-				if used := g.BytesUsed(st.ID); used > limit && !budgetFlagExists(st.ID) {
-					// Contain traffic independently of deadline or maintenance work.
-					g.SetPolicy(st.ID, &egress.Policy{})
-					queueBudgetIncident(st.ID, used, limit)
-				}
-			}
+		var budgetMB int64
+		if s != nil {
+			budgetMB = int64(s.Budget.MaxNetworkMB)
+		}
+		checkNetworkBudget(st, budgetMB)
+		if st.E2BSandbox && clusterFreezePending(st.ID) {
+			queueDeadlineWork(st.ID, func(bool) { reconcileClusterFreeze(autoMgr, st.ID) })
+			continue
 		}
 		if st.Status == state.StatusResuming {
 			queueMaintenance(st.ID, func() { _ = autoMgr.ReconcileResume(st.ID) })
@@ -184,25 +208,86 @@ func sweepDeadlines(autoMgr *lifecycle.Manager) {
 	}
 }
 
-func queueBudgetIncident(id string, used, limit int64) {
+func checkNetworkBudget(st *state.ContainerState, budgetMB int64) {
+	dir, err := state.ContainerDir(st.ID)
+	if err != nil {
+		return
+	}
+	stamp := stampTaskProcess(st)
+	// A previous process's pending report cannot overwrite the new process's file.
+	file := budgetIncidentPath(dir, stamp)
+	var pending budgetIncident
+	data, readErr := os.ReadFile(file)
+	if readErr == nil && json.Unmarshal(data, &pending) == nil && pending.Runtime == stamp {
+		if !pending.Delivered {
+			queueBudgetIncident(st.ID, file, pending)
+		}
+		return
+	}
+	if st.Status != state.StatusRunning || budgetMB <= 0 {
+		return
+	}
+	g := egressFor(st.ID)
+	if g == nil {
+		return
+	}
+	limit := budgetMB * 1024 * 1024
+	used := g.BytesUsed(st.ID)
+	if used <= limit {
+		return
+	}
+	// Containment does not depend on the task lock or a report worker.
+	g.SetPolicy(st.ID, &egress.Policy{})
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		log.Printf("watchdog: read budget incident for %s: %v", st.ID, readErr)
+		return
+	}
+	pending = budgetIncident{Runtime: stamp, Used: used, Limit: limit}
+	if err := fsjson.Write(file, pending); err != nil && !errors.Is(err, fsjson.ErrDurability) {
+		log.Printf("watchdog: save budget incident for %s: %v", st.ID, err)
+		return
+	}
+	queueBudgetIncident(st.ID, file, pending)
+}
+
+func queueBudgetIncident(id, file string, pending budgetIncident) {
 	root := state.Root()
-	key := filepath.Join(root, id)
-	if _, exists := pendingBudgetIncidents.LoadOrStore(key, true); exists {
+	if _, exists := pendingBudgetIncidents.LoadOrStore(file, true); exists {
 		return
 	}
 	select {
 	case budgetIncidentSlots <- struct{}{}:
 		go func() {
-			defer pendingBudgetIncidents.Delete(key)
+			defer pendingBudgetIncidents.Delete(file)
 			defer func() { <-budgetIncidentSlots }()
-			if state.Root() == root && !budgetFlagExists(id) {
-				writeBudgetFlag(id, used, limit)
-				_, _ = reportIncident("medium", id, "budget:network-exceeded",
-					fmt.Sprintf("egress upload %d bytes > limit %d bytes", used, limit))
+			release := takeTaskLock(id, true)
+			if release == nil {
+				return
+			}
+			defer release()
+			if state.Root() != root {
+				return
+			}
+			st, err := state.LoadState(id)
+			if err != nil || stampTaskProcess(st) != pending.Runtime || st.Status == state.StatusResuming {
+				return
+			}
+			if st.Status == state.StatusRunning && !st.Deadline.IsZero() && time.Now().After(st.Deadline) {
+				return
+			}
+			data, err := os.ReadFile(file)
+			if err != nil || json.Unmarshal(data, &pending) != nil || pending.Runtime != stampTaskProcess(st) || pending.Delivered {
+				return
+			}
+			_, _ = reportIncident("medium", id, "budget:network-exceeded",
+				fmt.Sprintf("egress upload %d bytes > limit %d bytes", pending.Used, pending.Limit))
+			pending.Delivered = true
+			if err := fsjson.Write(file, pending); err != nil {
+				log.Printf("watchdog: acknowledge budget incident for %s: %v", id, err)
 			}
 		}()
 	default:
-		pendingBudgetIncidents.Delete(key)
+		pendingBudgetIncidents.Delete(file)
 	}
 }
 
@@ -380,24 +465,34 @@ func applySandboxDeadline(autoMgr *lifecycle.Manager, id string, now time.Time, 
 	if st.Status == state.StatusResuming {
 		return
 	}
+	if err := expireSandbox(autoMgr, st, runHook, false); err != nil {
+		log.Printf("watchdog: expire sandbox %s: %v", id, err)
+	}
+}
+
+func expireSandbox(autoMgr *lifecycle.Manager, st *state.ContainerState, runHook, keepFrozenOnFailure bool) error {
 	if !st.E2BAutoPause {
 		killTask(st, "refresh-deadline", runHook)
-		return
+		return nil
 	}
 	if st.Status != state.StatusRunning || !state.PIDIdentityOK(st) {
-		return
+		return nil
 	}
+	id := st.ID
 	cg := cgroup.NewManager()
 	if err := cg.Freeze(id); err != nil {
-		return
+		return err
 	}
-	if err := st.Transition(state.StatusSuspended, state.ActorController, "sandbox timeout: paused"); err == nil {
-		if err := state.SaveState(id, st); err == nil {
-			autoMgr.Disarm(id)
-			return
-		}
+	err := st.Transition(state.StatusSuspended, state.ActorController, "sandbox timeout: paused")
+	if err == nil {
+		err = state.SaveState(id, st)
 	}
-	_ = cg.Thaw(id)
+	if err == nil {
+		autoMgr.Disarm(id)
+	} else if !keepFrozenOnFailure {
+		err = errors.Join(err, cg.Thaw(id))
+	}
+	return err
 }
 
 // killTask performs the terminal transition + process kill + audit row.
@@ -468,24 +563,6 @@ func killTask(st *state.ContainerState, reason string, runHook bool) {
 	metricTokensMinted.Delete(taskID)
 	metricTokensRevoked.Delete(taskID)
 	log.Printf("watchdog: task %s killed (%s)", taskID, reason)
-}
-
-func budgetFlagExists(taskID string) bool {
-	dir, err := state.ContainerDir(taskID)
-	if err != nil {
-		return false
-	}
-	_, err = os.Stat(filepath.Join(dir, ".net-budget-hit"))
-	return err == nil
-}
-
-func writeBudgetFlag(taskID string, used, limit int64) {
-	dir, err := state.ContainerDir(taskID)
-	if err != nil {
-		return
-	}
-	_ = os.WriteFile(filepath.Join(dir, ".net-budget-hit"),
-		[]byte(strconv.FormatInt(used, 10)+"/"+strconv.FormatInt(limit, 10)), 0o600)
 }
 
 // taskMetricsView backs GET /api/tasks/:id/metrics. Field names follow the

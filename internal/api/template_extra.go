@@ -37,10 +37,51 @@ func canUseTemplate(rec *template.Record, tenant string, write bool) bool {
 
 func getAuthorizedTemplate(store *template.Store, id, tenant string, write bool) (*template.Record, error) {
 	rec, err := store.Get(id)
-	if err == nil && !canUseTemplate(rec, tenant, write) {
+	if err != nil {
+		return nil, err
+	}
+	return templateForTenant(store, rec, tenant, write)
+}
+
+func templateForTenant(store *template.Store, rec *template.Record, tenant string, write bool) (*template.Record, error) {
+	if !canUseTemplate(rec, tenant, write) {
 		return nil, template.ErrNotFound
 	}
-	return rec, err
+	if tenant == "" {
+		return rec, nil
+	}
+	var path string
+	var err error
+	switch {
+	case strings.HasPrefix(rec.ImageRef, "snapshot:"):
+		if rec.ImagePath != "" {
+			path, err = store.ResolveSnapshotImage(rec)
+		}
+	case rec.ImagePath != "":
+		path, err = store.ResolveTenantImagePath(rec.ImagePath)
+	case filepath.IsAbs(rec.ImageRef):
+		_, err = store.ResolveTenantImagePath(rec.ImageRef)
+	}
+	if err != nil {
+		return nil, template.ErrNotFound
+	}
+	if path == "" {
+		return rec, nil
+	}
+	view := *rec
+	view.ImagePath = path
+	return &view, nil
+}
+
+func templateReadError(c echo.Context, err error) error {
+	switch {
+	case errors.Is(err, template.ErrNotFound):
+		return c.JSON(http.StatusNotFound, map[string]string{"error": "template not found"})
+	case errors.Is(err, template.ErrInvalid):
+		return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+	default:
+		return echo.NewHTTPError(http.StatusInternalServerError, "template storage could not be read").SetInternal(err)
+	}
 }
 
 func registerTemplateExtras(api *echo.Group, tmplStore *template.Store) {
@@ -100,15 +141,10 @@ func registerTemplateExtras(api *echo.Group, tmplStore *template.Store) {
 		// for the sibling GET routes.
 		id := c.Param("id")
 		rec, err := getAuthorizedTemplate(tmplStore, id, contextString(c, "tenant"), false)
-		if err == nil {
-			rec, err = template.Inspect(tmplStore, rec.TemplateID)
-		}
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) || errors.Is(err, template.ErrNotFound) {
-				return c.JSON(http.StatusNotFound, map[string]string{"error": "template not found"})
-			}
-			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return templateReadError(c, err)
 		}
+		tmplStore.FillImageStats(rec)
 		return c.JSON(http.StatusOK, rec)
 	})
 
@@ -133,7 +169,7 @@ func registerTemplateExtras(api *echo.Group, tmplStore *template.Store) {
 
 		rec, err := getAuthorizedTemplate(tmplStore, c.Param("id"), contextString(c, "tenant"), false)
 		if err != nil {
-			return c.JSON(http.StatusNotFound, map[string]string{"error": "template not found"})
+			return templateReadError(c, err)
 		}
 		if rec.Status != "READY" || rec.ImagePath == "" {
 			return c.JSON(http.StatusConflict, map[string]string{"error": "template is not READY"})

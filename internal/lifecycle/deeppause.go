@@ -84,7 +84,9 @@ func (m *Manager) DeepPause(taskID string) error {
 	}
 	diskSynced := false
 	if session, err := console.Default().Get(taskID); err == nil {
-		result, err := session.Exec(context.Background(), "sync", 5*time.Second)
+		syncCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		result, err := session.Exec(syncCtx, "sync", 5*time.Second)
+		cancel()
 		diskSynced = err == nil && result.ExitCode == 0
 	}
 	restart := true

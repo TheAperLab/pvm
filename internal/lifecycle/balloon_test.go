@@ -1,6 +1,7 @@
 package lifecycle
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -88,6 +89,47 @@ func TestBalloonPauseResumeRoundTrip(t *testing.T) {
 			}
 			if _, ok := st.Metadata[pauseMemoryMaxKey]; ok || st.Status != state.StatusRunning {
 				t.Fatalf("resume did not clear balloon and reach Running: %+v", st)
+			}
+		})
+	}
+}
+
+func TestTemporaryThawRestoresPauseMemoryLimit(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		err  error
+	}{
+		{name: "successful guest operation"},
+		{name: "cancelled guest operation", err: context.Canceled},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m, id := newPauseFixture(t, state.StatusSuspended)
+			if err := m.BalloonPause(id); err != nil {
+				t.Fatal(err)
+			}
+			st, err := state.LoadState(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writePauseControl(t, m, id, "cgroup.events", "frozen 1\n")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			err = m.RunWhileShallowPaused(ctx, st, func() error {
+				assertPauseControl(t, m, id, "memory.max", "1024")
+				assertPauseControl(t, m, id, "cgroup.freeze", "0")
+				if tt.err != nil {
+					cancel()
+				}
+				return tt.err
+			})
+			if !errors.Is(err, tt.err) {
+				t.Fatalf("temporary thaw = %v, want %v", err, tt.err)
+			}
+			assertPauseControl(t, m, id, "memory.max", "256")
+			assertPauseControl(t, m, id, "cgroup.freeze", "1")
+			st, err = state.LoadState(id)
+			if err != nil || st.Status != state.StatusSuspended || st.Metadata[pauseMemoryMaxKey] != "1024" {
+				t.Fatalf("temporary thaw changed pause state: %+v, %v", st, err)
 			}
 		})
 	}

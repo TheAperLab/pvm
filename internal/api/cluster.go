@@ -532,7 +532,7 @@ func (d *diskCluster) execute(job clusterJob, auto *lifecycle.Manager) {
 			next.Phase = "failed"
 		}
 	} else {
-		next.Checkpoint, err = d.capture(ctx, job)
+		next.Checkpoint, err = d.capture(ctx, job, auto)
 		if err != nil {
 			next.Checkpoint = job.Checkpoint
 		}
@@ -625,7 +625,95 @@ func (d *diskCluster) cacheDisk(ctx context.Context, digest string) (string, err
 	return disk, os.Rename(incoming, disk)
 }
 
-func (d *diskCluster) capture(ctx context.Context, job clusterJob) (string, error) {
+const clusterFreezeIntent = ".cluster-freeze.json"
+
+func lockClusterFreeze(dir string) (func(), error) {
+	file, err := os.OpenFile(filepath.Join(dir, ".cluster-freeze.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return func() { _ = file.Close() }, nil
+}
+
+func clusterFreezePending(id string) bool {
+	dir, err := state.ContainerDir(id)
+	if err != nil {
+		return false
+	}
+	_, err = os.Stat(filepath.Join(dir, clusterFreezeIntent))
+	return !errors.Is(err, os.ErrNotExist)
+}
+
+// reconcileClusterFreeze is retried by the watchdog even after the worker
+// process that owned the cluster job is gone. It only acts on the local guest.
+func reconcileClusterFreeze(auto *lifecycle.Manager, id string) {
+	dir, err := state.ContainerDir(id)
+	if err != nil {
+		return
+	}
+	unlock, err := lockClusterFreeze(dir)
+	if err != nil {
+		return
+	}
+	defer unlock()
+	if err := finishClusterFreeze(auto, id, filepath.Join(dir, clusterFreezeIntent)); err != nil {
+		log.Printf("cluster: reconcile online checkpoint for %s: %v", id, err)
+	}
+}
+
+func finishClusterFreeze(auto *lifecycle.Manager, id, intent string) error {
+	raw, err := os.ReadFile(intent)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var stamp taskProcessStamp
+	if err := json.Unmarshal(raw, &stamp); err != nil {
+		return err
+	}
+	st, err := state.LoadState(id)
+	if err != nil {
+		return err
+	}
+	if stampTaskProcess(st) == stamp && st.Status == state.StatusRunning && state.PIDIdentityOK(st) {
+		cg := cgroup.NewManager()
+		member, err := cg.ContainsPID(id, st.PID)
+		if err != nil {
+			return err
+		}
+		if !member {
+			return errors.New("checkpoint source no longer belongs to its task cgroup")
+		}
+		now := time.Now().UTC()
+		if !st.Deadline.IsZero() && !now.Before(st.Deadline) {
+			// The guest is frozen. Enforce expiry before any thaw.
+			if err := expireSandbox(auto, st, false, true); err != nil {
+				return err
+			}
+			current, err := state.LoadState(id)
+			if err != nil {
+				return err
+			}
+			if current.Status == state.StatusRunning {
+				return errors.New("expired checkpoint source is still running")
+			}
+		} else if err := cg.Thaw(id); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(intent); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return syncClusterDir(filepath.Dir(intent))
+}
+
+func (d *diskCluster) capture(ctx context.Context, job clusterJob, auto *lifecycle.Manager) (string, error) {
 	release := taskLock(job.Sandbox)
 	defer release()
 	st, err := state.LoadState(job.Sandbox)
@@ -646,12 +734,26 @@ func (d *diskCluster) capture(ctx context.Context, job clusterJob) (string, erro
 		if !state.PIDIdentityOK(st) {
 			return "", errors.New("sandbox process identity is stale")
 		}
-		if err := container.RunLifecycleHook(ctx, job.Sandbox,
+		if member, err := cg.ContainsPID(st.ID, st.PID); err != nil || !member {
+			return "", errors.New("sandbox process is outside its task cgroup")
+		}
+		localCtx := ctx
+		if !st.Deadline.IsZero() {
+			var cancel context.CancelFunc
+			localCtx, cancel = context.WithDeadline(ctx, st.Deadline)
+			defer cancel()
+		}
+		if localCtx.Err() != nil {
+			applySandboxDeadline(auto, st.ID, time.Now().UTC(), false)
+			return "", localCtx.Err()
+		}
+		if err := container.RunLifecycleHook(localCtx, job.Sandbox,
 			`test -r /proc/self/mountinfo && awk 'index($5, "/mnt/pvm-volumes/") == 1 { found = 1 } END { exit found }' /proc/self/mountinfo`); err != nil {
+			if !st.Deadline.IsZero() && !time.Now().Before(st.Deadline) {
+				applySandboxDeadline(auto, st.ID, time.Now().UTC(), false)
+			}
 			return "", errors.New("guest live mount state could not be verified")
 		}
-		freezeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
 		// Create the private local snapshot while frozen, then do the potentially
 		// slow shared-storage transfer with the guest running.
 		tmp, err := os.MkdirTemp(dir, ".cluster-checkpoint-")
@@ -660,14 +762,45 @@ func (d *diskCluster) capture(ctx context.Context, job clusterJob) (string, erro
 		}
 		defer os.RemoveAll(tmp)
 		checkpoint := filepath.Join(tmp, "rootfs.img")
-		err = cg.FreezeAndWait(freezeCtx, job.Sandbox)
-		if err == nil {
-			err = image.CloneRootfs(ctx, filepath.Join(dir, "rootfs.img"), checkpoint)
-		}
-		if err := errors.Join(err, cg.Thaw(job.Sandbox)); err != nil {
+		intent := filepath.Join(dir, clusterFreezeIntent)
+		unlockFreeze, err := lockClusterFreeze(dir)
+		if err != nil {
 			return "", err
 		}
-		return d.publish(ctx, checkpoint)
+		defer func() {
+			if unlockFreeze != nil {
+				unlockFreeze()
+			}
+		}()
+		if err := finishClusterFreeze(auto, st.ID, intent); err != nil {
+			return "", err
+		}
+		if err := localCtx.Err(); err != nil {
+			return "", err
+		}
+		if err := fsjson.Write(intent, stampTaskProcess(st)); err != nil {
+			return "", err
+		}
+		freezeCtx, cancel := context.WithTimeout(localCtx, 5*time.Second)
+		err = cg.FreezeAndWait(freezeCtx, job.Sandbox)
+		cancel()
+		if err == nil {
+			err = image.CloneRootfs(localCtx, filepath.Join(dir, "rootfs.img"), checkpoint)
+		}
+		if err := errors.Join(err, finishClusterFreeze(auto, st.ID, intent), localCtx.Err()); err != nil {
+			return "", err
+		}
+		unlockFreeze()
+		unlockFreeze = nil
+		local, err := os.Open(checkpoint)
+		if err != nil {
+			return "", err
+		}
+		defer local.Close()
+		release()
+		// The open descriptor keeps the completed local copy available even
+		// if deadline processing removes the task during the shared publish.
+		return d.publish(ctx, fmt.Sprintf("/proc/self/fd/%d", local.Fd()))
 	case state.StatusExited, state.StatusStopped:
 		raw, err := os.ReadFile(events)
 		if err != nil || !slices.Contains(strings.Split(string(raw), "\n"), "populated 0") {
