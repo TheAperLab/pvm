@@ -45,8 +45,10 @@ var metricMemoryReclaim = metrics.Counter("pvm_memory_reclaim_attempts_total", "
 var taskActivity sync.Map
 var pendingRestarts sync.Map
 var restartSlots = make(chan struct{}, 2)
-var pendingDeadlines sync.Map
+var maintenanceSlots = make(chan struct{}, 4)
 var deadlineSlots = make(chan struct{}, 8)
+var pendingBudgetIncidents sync.Map
+var budgetIncidentSlots = make(chan struct{}, 4)
 
 // startWatchdog launches the sweeper (idempotent, process-wide). The
 // sweeper observes watchdogStop so a torn-down test server can park it
@@ -139,15 +141,19 @@ func sweepDeadlines(autoMgr *lifecycle.Manager) {
 		if st == nil {
 			continue
 		}
-		if _, busy := pendingDeadlines.Load(filepath.Join(state.Root(), st.ID)); busy {
-			continue
+		s := loadTaskSpec(st.ID)
+		if s != nil && s.Budget.MaxNetworkMB > 0 && st.Status == state.StatusRunning {
+			if g := egressFor(st.ID); g != nil {
+				limit := int64(s.Budget.MaxNetworkMB) * 1024 * 1024
+				if used := g.BytesUsed(st.ID); used > limit && !budgetFlagExists(st.ID) {
+					// Contain traffic independently of deadline or maintenance work.
+					g.SetPolicy(st.ID, &egress.Policy{})
+					queueBudgetIncident(st.ID, used, limit)
+				}
+			}
 		}
 		if st.Status == state.StatusResuming {
-			queueDeadlineWork(st.ID, func() {
-				release := taskLock(st.ID)
-				defer release()
-				_ = autoMgr.ReconcileResume(st.ID)
-			})
+			queueMaintenance(st.ID, func() { _ = autoMgr.ReconcileResume(st.ID) })
 			continue
 		}
 		if st.E2BSandbox && st.RestartPolicy == "on-failure" && (st.Deadline.IsZero() || now.Before(st.Deadline)) {
@@ -155,78 +161,95 @@ func sweepDeadlines(autoMgr *lifecycle.Manager) {
 				queueSandboxRestart(autoMgr, st.ID, now)
 			}
 		}
-		alive := st.Status == state.StatusRunning || st.Status == state.StatusSuspended ||
-			st.Status == state.StatusReady || st.Status == state.StatusResuming ||
-			st.Status == state.StatusPending || st.Status == state.StatusProvisioning
-		if !alive {
+		switch st.Status {
+		case state.StatusRunning, state.StatusSuspended, state.StatusReady, state.StatusPending, state.StatusProvisioning:
+		default:
 			continue
 		}
-
-		// 1) E2B refresh deadline.
 		if !st.Deadline.IsZero() && now.After(st.Deadline) {
-			queueDeadlineWork(st.ID, func() { applySandboxDeadline(autoMgr, st.ID, now) })
+			queueDeadlineWork(st.ID, func(hook bool) { applySandboxDeadline(autoMgr, st.ID, now, hook) })
 			continue
 		}
-
-		// One spec read per task per sweep: both TTL and budget checks below
-		// consume it (loaded only after the deadline check so tasks about to
-		// die skip the disk read entirely).
-		s := loadTaskSpec(st.ID)
-		// 2) lifecycle.ttl.
-		if s != nil && s.Lifecycle.TTL != "" && st.Status == state.StatusRunning {
-			if ttl, perr := time.ParseDuration(s.Lifecycle.TTL); perr == nil && ttl > 0 {
-				start := st.StartedAt
-				if !start.IsZero() && now.After(start.Add(ttl)) {
-					queueDeadlineWork(st.ID, func() { applyTaskTTL(st.ID, now) })
-					continue
-				}
+		if s != nil && st.Status == state.StatusRunning {
+			if ttl, err := time.ParseDuration(s.Lifecycle.TTL); err == nil && ttl > 0 && !st.StartedAt.IsZero() && now.Sub(st.StartedAt) > ttl {
+				queueDeadlineWork(st.ID, func(hook bool) { applyTaskTTL(st.ID, now, hook) })
+				continue
 			}
 		}
 		if s != nil && s.Lifecycle.ReclaimMemoryMB > 0 {
-			queueDeadlineWork(st.ID, func() {
+			queueMaintenance(st.ID, func() {
 				tryIdleReclaim(st.ID, now, s.Lifecycle.ReclaimMemoryMB, s.Lifecycle.ReclaimAfter)
 			})
 		}
-
-		// 3) budget.max_network_mb (upload direction, gateway-accounted).
-		if s != nil && s.Budget.MaxNetworkMB > 0 && st.Status == state.StatusRunning {
-			if g := egressFor(st.ID); g != nil {
-				limit := int64(s.Budget.MaxNetworkMB) * 1024 * 1024
-				if used := g.BytesUsed(st.ID); used > limit && !budgetFlagExists(st.ID) {
-					writeBudgetFlag(st.ID, used, limit)
-					_, _ = reportIncident("medium", st.ID, "budget:network-exceeded",
-						fmt.Sprintf("egress upload %d bytes > limit %d bytes", used, limit))
-					// Containment: deny-all further egress for this task.
-					g.SetPolicy(st.ID, &egress.Policy{})
-				}
-			}
-		}
 	}
 }
 
-func queueDeadlineWork(id string, work func()) {
+func queueBudgetIncident(id string, used, limit int64) {
 	root := state.Root()
 	key := filepath.Join(root, id)
-	if _, exists := pendingDeadlines.LoadOrStore(key, true); exists {
+	if _, exists := pendingBudgetIncidents.LoadOrStore(key, true); exists {
 		return
 	}
 	select {
-	case deadlineSlots <- struct{}{}:
+	case budgetIncidentSlots <- struct{}{}:
+		go func() {
+			defer pendingBudgetIncidents.Delete(key)
+			defer func() { <-budgetIncidentSlots }()
+			if state.Root() == root && !budgetFlagExists(id) {
+				writeBudgetFlag(id, used, limit)
+				_, _ = reportIncident("medium", id, "budget:network-exceeded",
+					fmt.Sprintf("egress upload %d bytes > limit %d bytes", used, limit))
+			}
+		}()
 	default:
-		pendingDeadlines.Delete(key)
-		return
+		pendingBudgetIncidents.Delete(key)
 	}
-	go func() {
-		defer func() { pendingDeadlines.Delete(key); <-deadlineSlots }()
-		if state.Root() == root {
-			work()
-		}
-	}()
 }
 
-func applyTaskTTL(id string, now time.Time) {
-	release := taskLock(id)
-	defer release()
+func queueDeadlineWork(id string, work func(runHook bool)) {
+	release := takeTaskLock(id, true)
+	if release == nil {
+		return
+	}
+	root := state.Root()
+	select {
+	case deadlineSlots <- struct{}{}:
+		go func() {
+			defer release()
+			defer func() { <-deadlineSlots }()
+			if state.Root() == root {
+				work(true)
+			}
+		}()
+	default:
+		// Optional guest cleanup cannot consume time beyond a hard deadline
+		// when every hook worker is already busy.
+		defer release()
+		work(false)
+	}
+}
+
+func queueMaintenance(id string, work func()) {
+	release := takeTaskLock(id, true)
+	if release == nil {
+		return
+	}
+	root := state.Root()
+	select {
+	case maintenanceSlots <- struct{}{}:
+		go func() {
+			defer release()
+			defer func() { <-maintenanceSlots }()
+			if state.Root() == root {
+				work()
+			}
+		}()
+	default:
+		release()
+	}
+}
+
+func applyTaskTTL(id string, now time.Time, runHook bool) {
 	st, err := state.LoadState(id)
 	if err != nil || st.Status != state.StatusRunning {
 		return
@@ -236,17 +259,11 @@ func applyTaskTTL(id string, now time.Time) {
 		return
 	}
 	if ttl, err := time.ParseDuration(s.Lifecycle.TTL); err == nil && ttl > 0 && now.Sub(st.StartedAt) > ttl {
-		pid := 0
-		if state.PIDIdentityOK(st) {
-			pid = st.PID
-		}
-		killTask(id, pid, "ttl-expired")
+		killTask(st, "ttl-expired", runHook)
 	}
 }
 
 func tryIdleReclaim(id string, now time.Time, mb int64, after string) {
-	release := taskLock(id)
-	defer release()
 	st, err := state.LoadState(id)
 	if err != nil || (st.Status != state.StatusRunning && st.Status != state.StatusSuspended) || !state.PIDIdentityOK(st) {
 		return
@@ -355,9 +372,7 @@ func runPreStop(ctx context.Context, st *state.ContainerState) {
 	}
 }
 
-func applySandboxDeadline(autoMgr *lifecycle.Manager, id string, now time.Time) {
-	release := taskLock(id)
-	defer release()
+func applySandboxDeadline(autoMgr *lifecycle.Manager, id string, now time.Time, runHook bool) {
 	st, err := state.LoadState(id)
 	if err != nil || st.Status.Terminal() || st.Deadline.IsZero() || !now.After(st.Deadline) {
 		return
@@ -366,11 +381,7 @@ func applySandboxDeadline(autoMgr *lifecycle.Manager, id string, now time.Time) 
 		return
 	}
 	if !st.E2BAutoPause {
-		pid := 0
-		if state.PIDIdentityOK(st) {
-			pid = st.PID
-		}
-		killTask(st.ID, pid, "refresh-deadline")
+		killTask(st, "refresh-deadline", runHook)
 		return
 	}
 	if st.Status != state.StatusRunning || !state.PIDIdentityOK(st) {
@@ -390,40 +401,49 @@ func applySandboxDeadline(autoMgr *lifecycle.Manager, id string, now time.Time) 
 }
 
 // killTask performs the terminal transition + process kill + audit row.
-func killTask(taskID string, pid int, reason string) {
-	st, err := state.LoadState(taskID)
-	if err != nil {
-		return
+func killTask(st *state.ContainerState, reason string, runHook bool) {
+	taskID, pid := st.ID, st.PID
+	if !state.PIDIdentityOK(st) {
+		pid = 0
 	}
 	pidfd := -1
-	if pid > 0 && st.PID == pid && state.PIDIdentityOK(st) {
-		pidfd, err = unix.PidfdOpen(pid, 0)
-		if err == nil {
+	if pid > 0 && st.Metadata[state.MetaPIDStart] != "" {
+		fd, err := unix.PidfdOpen(pid, 0)
+		switch {
+		case err == nil:
+			pidfd = fd
 			defer unix.Close(pidfd)
 			if !state.PIDIdentityOK(st) {
 				pid = 0
 			}
-		} else if errors.Is(err, unix.ESRCH) {
+		case errors.Is(err, unix.ESRCH):
 			pid = 0
-		} else if !errors.Is(err, unix.ENOSYS) {
+		case !errors.Is(err, unix.ENOSYS):
 			log.Printf("watchdog: identify %s for termination: %v", taskID, err)
 			return
 		}
-	} else {
-		pid = 0
 	}
-	runPreStop(context.Background(), st)
+	if runHook {
+		runPreStop(context.Background(), st)
+	}
 	if pid > 0 && pidfd >= 0 {
 		if err := unix.PidfdSendSignal(pidfd, unix.SIGKILL, nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {
 			log.Printf("watchdog: terminate %s: %v", taskID, err)
 			return
 		}
 	} else if pid > 0 && state.PIDIdentityOK(st) {
-		if err := killProcessTree(pid); err != nil {
-			log.Printf("watchdog: terminate %s: %v", taskID, err)
+		cg := cgroup.NewManager()
+		member, err := cg.ContainsPID(taskID, pid)
+		if err != nil || !member {
+			log.Printf("watchdog: cannot confirm process membership for %s", taskID)
+			return
+		}
+		if err := cg.Kill(taskID); err != nil {
+			log.Printf("watchdog: terminate cgroup %s: %v", taskID, err)
 			return
 		}
 	}
+
 	metricWatchdogKills.Inc(reason)
 	taskActivity.Delete(taskID)
 	console.Default().Detach(taskID)

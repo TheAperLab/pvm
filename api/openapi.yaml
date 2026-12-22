@@ -18,12 +18,10 @@ externalDocs:
   url: https://github.com/NekoSekaiMoe/pvm/blob/main/deploy/README.md
 
 servers:
-  - url: http://localhost:8080
-    description: API server (agentpvm api)
-  - url: http://localhost:3000
-    description: WebUI server (agentpvm webui; same routes)
-  - url: http://localhost:49983
-    description: envd Connect-JSON compatibility (no auth per E2B semantics)
+  - url: https://{host}:8080
+    description: Management API with TLS. Use HTTP only for a local loopback deployment without TLS.
+    variables:
+      host: { default: localhost }
 
 security:
   - bearerAuth: []
@@ -54,7 +52,7 @@ paths:
     get:
       tags: [observability]
       summary: Liveness probe (no auth)
-      security: []
+      security: [{}]
       responses:
         "200":
           description: Service is up
@@ -71,7 +69,7 @@ paths:
     get:
       tags: [observability]
       summary: Build/version info (no auth)
-      security: []
+      security: [{}]
       responses:
         "200":
           description: Version payload
@@ -1328,8 +1326,10 @@ paths:
                 task: { type: string }
                 snapshot_id: { type: string, description: empty = the task's newest snapshot }
                 alias: { type: string }
+                shared: { type: boolean, default: false, description: The master API key may make a promoted template available to all tenants. }
       responses:
         "201": { $ref: "#/components/responses/OkJson" }
+        "403": { description: Only the master API key can share a snapshot template. }
         "404": { $ref: "#/components/responses/NotFound" }
         "500": { $ref: "#/components/responses/Error" }
 
@@ -1846,6 +1846,11 @@ paths:
 
   # ---------------------------------------------------------------- envd compat
   /process.Process/SendInput:
+    servers: &envdServers
+      - url: https://{host}:49983
+        description: envd with TLS. For local loopback HTTP deployments, use the local listener.
+        variables:
+          host: { default: localhost }
     post:
       tags: [envd]
       summary: Write input to the sandbox console
@@ -1867,6 +1872,7 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/NotFound" }
   /process.Process/StreamInput:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: Stream input to the sandbox console
@@ -1894,10 +1900,11 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/NotFound" }
   /process.Process/Start:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — start a process in the sandbox
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -1920,10 +1927,11 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
 
   /process.Process/Get:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — get process info by handle
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -1938,10 +1946,11 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
 
   /process.Process/Wait:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — wait for process exit
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -1963,10 +1972,11 @@ paths:
                   exited: { type: boolean }
 
   /process.Process/Kill:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — kill a process
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -1980,10 +1990,11 @@ paths:
         "200": { $ref: "#/components/responses/OkJson" }
 
   /process.Process/SendStdin:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — write stdin to a process
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -1998,18 +2009,20 @@ paths:
         "200": { $ref: "#/components/responses/OkJson" }
 
   /process.Process/List:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — list processes
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       responses:
         "200": { $ref: "#/components/responses/OkJson" }
 
   /process.Process/Connect:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — attach to an existing process
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -2023,10 +2036,11 @@ paths:
         "200": { $ref: "#/components/responses/OkJson" }
 
   /filesystem.Filesystem/List:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — list a directory
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -2040,10 +2054,11 @@ paths:
         "200": { $ref: "#/components/responses/OkJson" }
 
   /filesystem.Filesystem/Stat:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — stat a path
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -2058,10 +2073,11 @@ paths:
         "404": { $ref: "#/components/responses/NotFound" }
 
   /filesystem.Filesystem/Read:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — read a file (base64 body)
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -2075,10 +2091,11 @@ paths:
         "200": { $ref: "#/components/responses/OkJson" }
 
   /filesystem.Filesystem/Write:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — write a file (base64 body)
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -2093,10 +2110,11 @@ paths:
         "200": { $ref: "#/components/responses/OkJson" }
 
   /filesystem.Filesystem/Mkdir:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — create a directory
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -2110,10 +2128,11 @@ paths:
         "200": { $ref: "#/components/responses/OkJson" }
 
   /filesystem.Filesystem/Remove:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — remove a path
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -2128,10 +2147,11 @@ paths:
         "200": { $ref: "#/components/responses/OkJson" }
 
   /filesystem.Filesystem/Rename:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — rename a path
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -2146,9 +2166,11 @@ paths:
         "200": { $ref: "#/components/responses/OkJson" }
 
   /filesystem.Filesystem/WatchDir:
+    servers: *envdServers
     post:
       tags: [envd]
       summary: envd compat — watch a directory (streamed frames)
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       requestBody:
         required: true
         content:
@@ -2168,10 +2190,11 @@ paths:
               schema: { type: string, format: binary }
 
   /files:
+    servers: *envdServers
     get:
       tags: [envd]
       summary: envd compat — raw file download (envd redirect style)
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       parameters:
         - { name: path, in: query, required: true, schema: { type: string } }
         - { name: username, in: query, schema: { type: string } }
@@ -2185,7 +2208,7 @@ paths:
     put:
       tags: [envd]
       summary: envd compat — raw file upload
-      security: []
+      security: [{ bearerAuth: [] }, { envdAccessToken: [] }]
       parameters:
         - { name: path, in: query, required: true, schema: { type: string } }
         - { name: username, in: query, schema: { type: string } }

@@ -39,6 +39,7 @@ sudo systemctl enable --now agentpvm-api agentpvm-webui
 | `sudo ./deploy/install.sh --rollback /etc/pvm/upgrades/<备份>` | 恢复二进制、配置、服务文件和备份记录中的运行服务 |
 
 自定义 `PREFIX` 或 `PVM_INSTALL_ENV_DIR` 时，升级前须让已加载的 systemd unit 指向同一套二进制和配置文件。自定义监听地址或启用 HTTPS 时，可通过 `PVM_INSTALL_API_HEALTH_URL` 和 `PVM_INSTALL_WEBUI_HEALTH_URL` 指定就绪探测地址。
+若存在处于 `resuming` 的任务，回滚会保留当前版本，以便当前版本先完成恢复协调。
 | `./deploy/install.sh --uninstall` | 移除二进制与 systemd 单元（保留 `/etc/pvm/pvm.env` 与状态数据） |
 | `./deploy/install.sh --docker` | 打印 Docker Compose 用法 |
 | `./deploy/install.sh --help` | 帮助 |
@@ -140,6 +141,6 @@ deploy/
 
 跨节点恢复会返回新 worker 和新 sandbox ID。客户端在新 worker 的地址上重新连接。内存和外部卷随同节点恢复使用原运行时。共享磁盘按摘要保存，worker 首次读取后保留校验过的本地副本。
 
-`deploy/helm/picovm` 包含 API Deployment 和可选的 UML worker StatefulSet。安装时提供镜像、API Secret 和控制面数据 PVC。启用 worker 时另外提供 RWX 共享 PVC、本机内核路径、cgroup v2，以及 `tls.existingSecret` 指向的 TLS Secret。证书须覆盖客户端使用的控制面 Service 和各 worker Pod DNS 名称，客户端须信任签发 CA。管理 API 和 envd RPC 使用 HTTPS，envd 版本端口使用 WSS。裸机可用 `PVM_TLS_CERT_FILE` 和 `PVM_TLS_KEY_FILE` 配置同样的传输保护。
+`deploy/helm/picovm` 包含 API Deployment 和可选的 UML worker StatefulSet。安装时提供镜像、API Secret、控制面数据 PVC 和 `tls.existingSecret` 指定的 TLS Secret。启用 worker 时另外提供 RWX 共享 PVC、本机内核路径和 cgroup v2。证书须覆盖客户端使用的控制面 Service 和各 worker Pod DNS 名称，客户端须信任签发 CA。管理 API 和 envd RPC 使用 HTTPS，envd 版本端口使用 WSS。裸机可用 `PVM_TLS_CERT_FILE` 和 `PVM_TLS_KEY_FILE` 配置同样的传输保护。Go SDK 连接启用了 TLS 的本机 envd 时，可调用 `NewEnvdClient(host, task).WithHTTPS()`。
 
-Helm worker 以 Pod UID 注册节点，`/api/cluster` 的节点记录通过 `address` 给出 DNS 地址。替换同一 ordinal 后，用旧任务记录中的节点 ID 执行隔离和恢复。用 `workers.partition` 控制发布到哪些 ordinal。升级 worker 前通过 API 排空，停驻需要保留的任务后再降低 partition。
+Helm worker 使用 Pod UID 作为逻辑名称，每次 worker 进程重启都会获得新的节点注册。`/api/cluster` 的节点记录通过 `worker` 给出逻辑名称，通过 `address` 给出 DNS 地址。处理故障任务时，用旧任务记录中的节点 ID 执行隔离和恢复。用 `workers.partition` 控制发布到哪些 ordinal。升级 worker 前通过 API 排空，停驻需要保留的任务后再降低 partition。

@@ -19,6 +19,7 @@ package lifecycle
 // DeepPause call — the caller can fall back to the shallow freeze.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -28,6 +29,7 @@ import (
 	"syscall"
 	"time"
 
+	"uml-container/internal/console"
 	"uml-container/internal/snapshot"
 	"uml-container/internal/state"
 )
@@ -57,6 +59,13 @@ func (m *Manager) DeepPause(taskID string) error {
 	if !state.PIDIdentityOK(st) {
 		return fmt.Errorf("lifecycle: deep pause %s: process identity changed", taskID)
 	}
+	member, err := m.cg.ContainsPID(taskID, st.PID)
+	if err != nil || !member {
+		return fmt.Errorf("lifecycle: deep pause %s requires the original process in its task cgroup", taskID)
+	}
+	if _, err := os.Stat(filepath.Join(m.cg.CgroupRoot, taskID, "cgroup.kill")); err != nil {
+		return fmt.Errorf("lifecycle: deep pause %s requires cgroup.kill: %w", taskID, err)
+	}
 	dir, err := state.ContainerDir(taskID)
 	if err != nil {
 		return err
@@ -72,6 +81,11 @@ func (m *Manager) DeepPause(taskID string) error {
 	defer os.RemoveAll(staging)
 	if err := snapshot.RecordCheckpointRuntime(staging); err != nil {
 		return err
+	}
+	diskSynced := false
+	if session, err := console.Default().Get(taskID); err == nil {
+		result, err := session.Exec(context.Background(), "sync", 5*time.Second)
+		diskSynced = err == nil && result.ExitCode == 0
 	}
 	restart := true
 	defer func() {
@@ -95,6 +109,10 @@ func (m *Manager) DeepPause(taskID string) error {
 	}
 	st.Metadata["pause_mode"] = "deep"
 	st.Metadata["pause_memory"] = memDir
+	delete(st.Metadata, "pause_disk_synced")
+	if diskSynced {
+		st.Metadata["pause_disk_synced"] = "true"
+	}
 	if err := st.Transition(state.StatusSuspended, state.ActorSystem, "deep pause: checkpoint published"); err != nil {
 		return err
 	}
@@ -102,12 +120,13 @@ func (m *Manager) DeepPause(taskID string) error {
 		return err
 	}
 	restart = false
-	if state.PIDIdentityOK(st) {
-		if err := syscall.Kill(st.PID, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-			// Keep the stopped process and durable snapshot available for
-			// reconciliation rather than resuming onto conflicting state.
-			return fmt.Errorf("lifecycle: deep pause %s: terminate checkpointed process: %w", taskID, err)
-		}
+	if err := m.cg.Kill(taskID); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("lifecycle: deep pause %s: terminate checkpointed cgroup: %w", taskID, err)
+	}
+	wait, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := m.cg.WaitEmpty(wait, taskID); err != nil {
+		return fmt.Errorf("lifecycle: deep pause %s: wait for checkpointed processes: %w", taskID, err)
 	}
 	m.Disarm(taskID)
 	m.releaseQuota(taskID)
@@ -155,6 +174,11 @@ func (m *Manager) DeepResume(taskID string) error {
 	}
 	if st.PID > 0 && state.PIDIdentityOK(st) {
 		return fmt.Errorf("lifecycle: deep resume %s: original process still exists", taskID)
+	}
+	wait, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := m.cg.WaitEmpty(wait, taskID); err != nil {
+		return fmt.Errorf("lifecycle: deep resume %s: previous cgroup is not empty: %w", taskID, err)
 	}
 	if err := state.VerifyVolumeBindings(st.VolumeBindings); err != nil {
 		return fmt.Errorf("lifecycle: deep resume %s: %w", taskID, err)
@@ -304,6 +328,7 @@ func (m *Manager) finishDeepResume(st *state.ContainerState) error {
 	st.DeepResume = nil
 	delete(st.Metadata, "pause_mode")
 	delete(st.Metadata, "pause_memory")
+	delete(st.Metadata, "pause_disk_synced")
 	if err := st.Transition(state.StatusRunning, state.ActorSystem, "deep resume complete"); err != nil {
 		return err
 	}

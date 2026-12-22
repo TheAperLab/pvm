@@ -52,6 +52,13 @@ func Clone(sourceID, newID string) error {
 	defer cloneMu.Unlock()
 	eventSnapshotMu.Lock()
 	defer eventSnapshotMu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	unlock, err := lockCloneFiles(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	srcDir, err := state.ContainerDir(sourceID)
 	if err != nil {
@@ -74,10 +81,10 @@ func Clone(sourceID, newID string) error {
 		return fmt.Errorf("snapshot: failed to create target directory %q: %w", dstDir, err)
 	}
 
-	cloneOk := false
+	cloneOk, refRegistered := false, false
 	defer func() {
-		if !cloneOk {
-			os.RemoveAll(dstDir)
+		if !cloneOk && os.RemoveAll(dstDir) == nil && refRegistered {
+			unregisterCloneRef(sourceID, newID)
 		}
 	}()
 
@@ -111,12 +118,12 @@ func Clone(sourceID, newID string) error {
 		// srcDir: CreateOverlay records an ABSOLUTE backing path there, and
 		// copyFile byte-copies the source's own backing reference. Record the
 		// parent link so deleting the source container is vetoed while this
-		// clone lives (PrepareDelete), instead of silently corrupting it.
+		// clone lives (RemoveContainer).
 		if err := registerCloneRef(sourceID, newID); err != nil {
 			return fmt.Errorf("snapshot: register clone reference: %w", err)
 		}
+		refRegistered = true
 		if err := os.WriteFile(filepath.Join(dstDir, cloneParentFile), []byte(sourceID), 0644); err != nil {
-			unregisterCloneRef(sourceID, newID)
 			return fmt.Errorf("snapshot: record clone parent: %w", err)
 		}
 	}

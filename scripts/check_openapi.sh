@@ -65,14 +65,14 @@ while IFS= read -r template; do
 
     while IFS= read -r name; do
         [[ -z "$name" ]] && continue
-        if ! echo "$local_template" | grep -qxF "$name"; then
+        if ! grep -qxF -- "$name" <<< "$local_template"; then
             ERRORS+=("$template: in:path 参数 [$name] 未出现在路径模板中")
         fi
     done <<< "$local_declared"
 
     while IFS= read -r name; do
         [[ -z "$name" ]] && continue
-        if ! echo "$local_declared" | grep -qxF "$name"; then
+        if ! grep -qxF -- "$name" <<< "$local_declared"; then
             ERRORS+=("$template: 路径模板参数 [$name] 从未声明为 in:path 参数")
         fi
     done <<< "$local_template"

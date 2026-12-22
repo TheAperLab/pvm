@@ -30,6 +30,7 @@ import (
 	"uml-container/internal/network"
 	"uml-container/internal/network/dnslearn"
 	"uml-container/internal/network/egress"
+	"uml-container/internal/snapshot"
 	"uml-container/internal/spec"
 	"uml-container/internal/state"
 	"uml-container/internal/uidalloc"
@@ -45,6 +46,9 @@ const (
 	KeyVolumeHost  ContextKey = "volume_host"
 	KeyVolumeGuest ContextKey = "volume_guest"
 )
+
+// ErrGuestNotLaunched reports a boot failure before a guest process existed.
+var ErrGuestNotLaunched = errors.New("container: guest did not launch")
 
 // Manager launches UML sandboxes. It has two entry points:
 //   - Start: the legacy/umlctl path. Takes a flat config.ContainerConfig and
@@ -215,7 +219,7 @@ func preparePrivateRootfs(ctx context.Context, base, target string, st *state.Co
 	return false, nil
 }
 
-func growTaskRootfs(ctx context.Context, target string, size int64, created bool) error {
+func growTaskRootfs(ctx context.Context, id, target string, size int64, created bool) error {
 	if created {
 		return image.GrowExt4(ctx, target, size)
 	}
@@ -238,7 +242,7 @@ func growTaskRootfs(ctx context.Context, target string, size int64, created bool
 	if err := image.GrowExt4(ctx, disk, size); err != nil {
 		return err
 	}
-	return os.Rename(disk, target)
+	return snapshot.ReplaceRootfs(ctx, id, disk)
 }
 
 // closeConsoleLogs closes every console writer (idempotent, nil-safe).
@@ -284,7 +288,7 @@ func (m *Manager) Start(ctx context.Context, cfg *config.ContainerConfig) error 
 // cgroup setup, and the Running state transition, then RETURNS as soon as
 // the process has started. The caller MUST eventually call WaitExit to reap
 // the process, record the terminal status, and release the jail directory.
-func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (*Booted, error) {
+func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (_ *Booted, retErr error) {
 	if _, err := state.ContainerDir(cfg.ID); err != nil {
 		return nil, err
 	}
@@ -306,6 +310,12 @@ func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (*Boote
 	if state.PIDIdentityOK(st) {
 		return nil, fmt.Errorf("container %s already has a live process", cfg.ID)
 	}
+	launchAttempted := false
+	defer func() {
+		if retErr != nil && !launchAttempted {
+			retErr = fmt.Errorf("%w: %w", ErrGuestNotLaunched, retErr)
+		}
+	}()
 	releaseTap, err := network.AcquireTapLease(state.Root(), cfg.NetworkTap)
 	if err != nil {
 		return nil, err
@@ -459,6 +469,7 @@ func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (*Boote
 		consoleSession = console.Default().Attach(cfg.ID)
 		ctx = context.WithValue(ctx, uml.KeyConsoleTee, consoleSession)
 	}
+	launchAttempted = true
 	pid, p, err := m.Launcher.Start(ctx, cfg.Kernel, args, logFile)
 	// Stamp the pid WITH its /proc starttime: later control paths
 	// (deep pause checkpoint+kill) refuse to act on a recycled pid.
@@ -475,6 +486,10 @@ func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (*Boote
 		}
 		st.Status = state.StatusExited
 		state.SaveState(cfg.ID, st)
+		if _, local := m.Launcher.(*uml.DefaultLauncher); local && pid == 0 && p == nil {
+			// The default launcher only returns an error before cmd.Start succeeds.
+			launchAttempted = false
+		}
 		return nil, err
 	}
 
@@ -965,7 +980,7 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 		if created {
 			grownRootfs = target
 		}
-		if err := growTaskRootfs(ctx, target, s.Workspace.RootfsSizeMB<<20, created); err != nil {
+		if err := growTaskRootfs(ctx, taskID, target, s.Workspace.RootfsSizeMB<<20, created); err != nil {
 			cleanupVolumes()
 			return err
 		}
@@ -1902,6 +1917,10 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 	waitErr := m.Launcher.Wait(p)
 
 	cleanupVolumes()
+	if lifecycle.IsDeepPaused(taskID) {
+		// The checkpoint owns the task state once deep pause terminates the guest.
+		return nil
+	}
 
 	if waitErr != nil {
 		_ = st.Transition(state.StatusFailed, state.ActorAgent, "exited with error: "+waitErr.Error())

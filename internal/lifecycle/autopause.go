@@ -225,6 +225,10 @@ func (m *Manager) pause(taskID string, gen uint64) {
 	// Deep mode: checkpoint + kill instead of the shallow freeze.
 	if m.deepPauseWanted(taskID) {
 		if derr := m.DeepPause(taskID); derr != nil {
+			if IsDeepPaused(taskID) {
+				fmt.Printf("Warning: deep autopause for %s committed the checkpoint but could not finish teardown: %v\n", taskID, derr)
+				return
+			}
 			// Actually fall back to the shallow freeze below (the log has
 			// always claimed it): without criu the old retry-only path left
 			// the task Running forever, pausing nothing every 30s.

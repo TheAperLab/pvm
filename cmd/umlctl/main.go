@@ -247,13 +247,8 @@ func main() {
 			fmt.Println("Cleaning up container state and files...")
 			// A clone's overlay backing reaches into this container's dir;
 			// keep the files while clones still branch from it.
-			if perr := snapshot.PrepareDelete(*name); perr != nil {
+			if perr := snapshot.RemoveContainer(ctx, *name); perr != nil {
 				fmt.Printf("Warning: keeping container %s files: %v\n", *name, perr)
-			} else {
-				dir, err := state.ContainerDir(*name)
-				if err == nil {
-					os.RemoveAll(dir)
-				}
 			}
 		}
 

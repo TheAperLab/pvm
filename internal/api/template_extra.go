@@ -5,6 +5,7 @@ package api
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net/http"
@@ -23,6 +24,25 @@ import (
 	"github.com/labstack/echo/v4"
 )
 
+func canUseTemplate(rec *template.Record, tenant string, write bool) bool {
+	if tenant == "" || !strings.HasPrefix(rec.ImageRef, "snapshot:") {
+		return true
+	}
+	if rec.Shared && !write {
+		return true
+	}
+	// A legacy promotion with no recorded tenant remains operator-only.
+	return rec.Tenant == tenant
+}
+
+func getAuthorizedTemplate(store *template.Store, id, tenant string, write bool) (*template.Record, error) {
+	rec, err := store.Get(id)
+	if err == nil && !canUseTemplate(rec, tenant, write) {
+		return nil, template.ErrNotFound
+	}
+	return rec, err
+}
+
 func registerTemplateExtras(api *echo.Group, tmplStore *template.Store) {
 	// POST /api/templates/from-snapshot — promote a task snapshot into a
 	// READY template (flattened standalone image).
@@ -31,9 +51,27 @@ func registerTemplateExtras(api *echo.Group, tmplStore *template.Store) {
 			Task       string `json:"task"`
 			SnapshotID string `json:"snapshot_id"`
 			Alias      string `json:"alias"`
+			Shared     bool   `json:"shared"`
 		}
 		if err := c.Bind(&req); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+		}
+		unlock := taskLock(req.Task)
+		defer unlock()
+		st, err := state.LoadState(req.Task)
+		tenant := contextString(c, "tenant")
+		if tenant != "" && (err != nil || st.Tenant != tenant) {
+			return echo.ErrNotFound
+		}
+		owner := ""
+		if err == nil {
+			owner = st.Tenant
+		}
+		if req.Shared {
+			master := os.Getenv("API_SECRET")
+			if master == "" || subtle.ConstantTimeCompare([]byte(requestKey(c.Request())), []byte(master)) != 1 {
+				return echo.ErrForbidden
+			}
 		}
 		if req.SnapshotID == "" {
 			// Without an explicit snapshot, promote the task's NEWEST one.
@@ -43,7 +81,7 @@ func registerTemplateExtras(api *echo.Group, tmplStore *template.Store) {
 			}
 			req.SnapshotID = ids[len(ids)-1]
 		}
-		rec, err := template.CreateFromSnapshot(c.Request().Context(), tmplStore, req.Task, req.SnapshotID, req.Alias)
+		rec, err := template.CreateSnapshotTemplate(c.Request().Context(), tmplStore, req.Task, req.SnapshotID, req.Alias, owner, req.Shared)
 		if err != nil {
 			if errors.Is(err, template.ErrSnapshotNotFound) {
 				return c.JSON(http.StatusNotFound, map[string]string{"error": err.Error()})
@@ -60,7 +98,11 @@ func registerTemplateExtras(api *echo.Group, tmplStore *template.Store) {
 	api.GET("/templates/:id/inspect", func(c echo.Context) error {
 		// Record + image stats; the SHARED store keeps the alias index fresh
 		// for the sibling GET routes.
-		rec, err := template.Inspect(tmplStore, c.Param("id"))
+		id := c.Param("id")
+		rec, err := getAuthorizedTemplate(tmplStore, id, contextString(c, "tenant"), false)
+		if err == nil {
+			rec, err = template.Inspect(tmplStore, rec.TemplateID)
+		}
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, template.ErrNotFound) {
 				return c.JSON(http.StatusNotFound, map[string]string{"error": "template not found"})
@@ -89,11 +131,8 @@ func registerTemplateExtras(api *echo.Group, tmplStore *template.Store) {
 			}
 		}
 
-		rec, err := tmplStore.Get(c.Param("id"))
+		rec, err := getAuthorizedTemplate(tmplStore, c.Param("id"), contextString(c, "tenant"), false)
 		if err != nil {
-			if errors.Is(err, template.ErrNotFound) {
-				return c.JSON(http.StatusNotFound, map[string]string{"error": "template not found"})
-			}
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "template not found"})
 		}
 		if rec.Status != "READY" || rec.ImagePath == "" {

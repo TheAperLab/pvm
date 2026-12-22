@@ -41,6 +41,7 @@ var (
 )
 
 type clusterNode struct {
+	Worker  string    `json:"worker,omitempty"`
 	Address string    `json:"address,omitempty"`
 	Arch    string    `json:"arch"`
 	Slots   int       `json:"slots"`
@@ -283,7 +284,7 @@ func registerDiskCluster(api *echo.Group, auto *lifecycle.Manager, templates *te
 			(req.Arch != "" && req.Arch != runtime.GOARCH) {
 			return echo.NewHTTPError(http.StatusBadRequest, "invalid sandbox resources or template architecture")
 		}
-		base, id, _, err := resolveE2BTemplate(templates, req.Template)
+		base, id, _, err := resolveE2BTemplate(templates, req.Template, "")
 		if err != nil {
 			return echo.NewHTTPError(http.StatusNotFound, "template unavailable")
 		}
@@ -412,7 +413,12 @@ func registerDiskCluster(api *echo.Group, auto *lifecycle.Manager, templates *te
 		_ = lock.Close()
 		return fmt.Errorf("cluster worker %s is already active: %w", worker, err)
 	}
-	go d.runWorker(worker, slots, lock, auto)
+	instance, err := d.registerWorkerInstance(worker, slots)
+	if err != nil {
+		_ = lock.Close()
+		return err
+	}
+	go d.runWorker(instance, lock, auto)
 	return nil
 }
 
@@ -431,9 +437,25 @@ func clusterReply(c echo.Context, err error) error {
 	}
 }
 
-func (d *diskCluster) runWorker(worker string, slots int, lock *os.File, auto *lifecycle.Manager) {
+// registerWorkerInstance gives a restarted worker its own registration while
+// keeping jobs and fencing decisions bound to the original worker process.
+func (d *diskCluster) registerWorkerInstance(worker string, slots int) (string, error) {
+	instance := worker
+	err := d.transaction(true, func(db *clusterState) error {
+		if _, exists := db.Nodes[worker]; exists {
+			instance = worker + "-" + uuid.NewString()
+		}
+		db.Nodes[instance] = clusterNode{
+			Worker: worker, Address: os.Getenv("PVM_CLUSTER_WORKER_ADDRESS"),
+			Arch: runtime.GOARCH, Slots: slots, Seen: time.Now().UTC(),
+		}
+		return nil
+	})
+	return instance, err
+}
+
+func (d *diskCluster) runWorker(worker string, lock *os.File, auto *lifecycle.Manager) {
 	defer lock.Close()
-	address := os.Getenv("PVM_CLUSTER_WORKER_ADDRESS")
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	done := make(chan struct{}, 1)
@@ -451,7 +473,7 @@ func (d *diskCluster) runWorker(worker string, slots int, lock *os.File, auto *l
 			if n.Fenced {
 				return errClusterConflict
 			}
-			n.Address, n.Arch, n.Slots, n.Seen = address, runtime.GOARCH, slots, now
+			n.Seen = now
 			db.Nodes[worker] = n
 			if active {
 				return nil
@@ -573,7 +595,7 @@ func (d *diskCluster) launch(ctx context.Context, job clusterJob, auto *lifecycl
 	_, err = bootE2BSandbox(ctx, auto, blob, &state.ContainerState{
 		ID: job.Sandbox, Template: job.Template, CPUCount: job.CPU, MemoryMB: job.MemoryMB,
 	}, 0, true)
-	return false, err
+	return errors.Is(err, errSandboxNotLaunched), err
 }
 
 func (d *diskCluster) cacheDisk(ctx context.Context, digest string) (string, error) {

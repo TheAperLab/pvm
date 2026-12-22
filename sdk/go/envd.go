@@ -80,6 +80,16 @@ func (e *EnvdClient) WithAccessToken(token string) *EnvdClient {
 	return &copy
 }
 
+// WithHTTPS selects HTTPS for a loopback envd listener configured with TLS.
+// The server certificate is verified against the client's trusted roots.
+func (e *EnvdClient) WithHTTPS() *EnvdClient {
+	copy := *e
+	if host, ok := strings.CutPrefix(e.base, "http://"); ok {
+		copy.base = "https://" + host
+	}
+	return &copy
+}
+
 // NewEnvdClient builds a client for host (default 127.0.0.1). host may
 // carry a port; only a port-less host gets DefaultEnvdPort appended.
 // Loopback hosts speak plain http (envd convention); anything

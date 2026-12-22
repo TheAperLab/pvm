@@ -4,7 +4,7 @@ image:
 apiSecretName: ""
 apiSecretKey: API_SECRET
 tls:
-  # Required with remote workers. The Secret contains tls.crt and tls.key.
+  # Required for the management API. The Secret contains tls.crt and tls.key.
   existingSecret: ""
 controller:
   # The PVC holds templates and built images.

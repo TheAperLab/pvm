@@ -133,7 +133,7 @@ write_env_file() {
 
 # ------------------------------------------------------------------- install
 write_service_unit() {
-  local name=$1 line
+  local name=$1 rwp=$2 line tmp
   local executable="$PREFIX/agentpvm" env_file="$ENV_FILE"
   executable="${executable//\\/\\\\}"; executable="${executable//\"/\\\"}"; executable="${executable//%/%%}"
   env_file="${env_file//%/%%}"
@@ -141,14 +141,21 @@ write_service_unit() {
     err "PREFIX and PVM_INSTALL_ENV_DIR must be absolute paths without newlines for systemd"
     return 1
   fi
-  while IFS= read -r line; do
-    case "$line" in
-      EnvironmentFile=*) printf 'EnvironmentFile=%s\n' "$env_file" ;;
-      'ExecStart=/usr/local/bin/agentpvm '*) printf 'ExecStart=:"%s"%s\n' "$executable" "${line#ExecStart=/usr/local/bin/agentpvm}" ;;
-      *) printf '%s\n' "$line" ;;
-    esac
-  done < "$REPO_ROOT/deploy/systemd/$name" > "$UNIT_DIR/$name"
-  chmod 0644 "$UNIT_DIR/$name"
+  tmp="$(mktemp "$UNIT_DIR/.pvm-unit.XXXXXX")" || return
+  if {
+    while IFS= read -r line; do
+      case "$line" in
+        EnvironmentFile=*) printf 'EnvironmentFile=%s\n' "$env_file" ;;
+        'ExecStart=/usr/local/bin/agentpvm '*) printf 'ExecStart=:"%s"%s\n' "$executable" "${line#ExecStart=/usr/local/bin/agentpvm}" ;;
+        ReadWritePaths=*) printf 'ReadWritePaths=%s\n' "$rwp" ;;
+        *) printf '%s\n' "$line" ;;
+      esac
+    done < "$REPO_ROOT/deploy/systemd/$name"
+  } > "$tmp" && chmod 0644 "$tmp" && mv -fT -- "$tmp" "$UNIT_DIR/$name"; then
+    return 0
+  fi
+  rm -f -- "$tmp"
+  return 1
 }
 
 do_install() {
@@ -179,9 +186,7 @@ do_install() {
 
   if command -v systemctl >/dev/null 2>&1; then
     log "installing systemd units"
-    write_service_unit agentpvm-api.service
-    write_service_unit agentpvm-webui.service
-    # patch ReadWritePaths in the installed copies when custom roots live outside /var/lib/pvm
+    # Include custom roots outside the default writable directory.
     local rwp="/var/lib/pvm"
     for d in "$STATE_ROOT" "$AUDIT_ROOT" "$CGROUP_ROOT"; do
       case "$d" in
@@ -189,12 +194,8 @@ do_install() {
         *) rwp="$rwp $d" ;;
       esac
     done
-    if [[ "$rwp" != "/var/lib/pvm" ]]; then
-      for d in "$UNIT_DIR/agentpvm-api.service" "$UNIT_DIR/agentpvm-webui.service"; do
-        sed -i "s|^ReadWritePaths=.*|ReadWritePaths=$rwp|" "$d"
-      done
-      log "patched ReadWritePaths in installed units: $rwp"
-    fi
+    write_service_unit agentpvm-api.service "$rwp"
+    write_service_unit agentpvm-webui.service "$rwp"
     systemctl daemon-reload
     systemctl enable agentpvm-api.service agentpvm-webui.service
     log "enabled agentpvm-api.service agentpvm-webui.service (not started — run: systemctl start agentpvm-api agentpvm-webui)"
@@ -259,8 +260,73 @@ restart_ready() {
   return 1
 }
 
+check_rollback_state() {
+  # Read the top-level status from state.SaveState's JSON. Consume quoted
+  # strings as whole tokens so nested metadata cannot impersonate that field.
+  awk '
+    { json = json $0 "\n" }
+    END {
+      while (match(json, /"([^"\\]|\\.)*"|[][{}:,]|[^[:space:]]/)) {
+        token = substr(json, RSTART, RLENGTH)
+        json = substr(json, RSTART + RLENGTH)
+        if (depth == 1 && (prev == "{" || prev == ",") && token == "\"status\"") {
+          if (!match(json, /^[[:space:]]*:[[:space:]]*"[a-z_]+"/)) exit 2
+          status = substr(json, RSTART, RLENGTH)
+          if (status ~ /"resuming"$/) exit 1
+        }
+        if (token == "{" || token == "[") depth++
+        if (token == "}" || token == "]") depth--
+        prev = token
+      }
+      if (depth != 0 || status == "") exit 2
+    }
+  ' "$1"
+}
+
 restore_release() {
-  local backup=$1 unit
+  local backup=$1 unit pid entry state_root state_file failed=0
+  local -a stopped=() state_roots=("$STATE_ROOT")
+  local -A restarted=()
+  # A running compatible server owns any in-flight restore. Close the
+  # writers before checking the persisted state and before swapping binaries.
+  if command -v systemctl >/dev/null 2>&1; then
+    for unit in agentpvm-api.service agentpvm-webui.service; do
+      if ! systemctl is-active --quiet "$unit"; then
+        continue
+      fi
+      pid="$(systemctl show --property=MainPID --value "$unit")" || pid=
+      if [[ "$pid" =~ ^[1-9][0-9]*$ && -r "/proc/$pid/environ" ]]; then
+        state_root=/var/lib/uml-container/containers
+        while IFS= read -r -d '' entry; do
+          case "$entry" in
+            PVM_STATE_ROOT=?*) state_root="${entry#PVM_STATE_ROOT=}" ;;
+          esac
+        done < "/proc/$pid/environ"
+        state_roots+=("$state_root")
+      fi
+      if ! systemctl stop "$unit"; then
+        failed=1
+        break
+      fi
+      stopped+=("$unit")
+    done
+  fi
+  if (( failed == 0 )); then
+    for state_root in "${state_roots[@]}"; do
+      for state_file in "$state_root"/*/state.json; do
+        [[ -f "$state_file" ]] || continue
+        if ! check_rollback_state "$state_file"; then
+          err "cannot roll back with an unverified or in-progress restore in $state_file"
+          failed=1
+          break 2
+        fi
+      done
+    done
+  fi
+  if (( failed != 0 )); then
+    for unit in "${stopped[@]}"; do systemctl start "$unit" || true; done
+    return 1
+  fi
   publish_file "$backup/agentpvm" "$PREFIX/agentpvm" 0755 || return
   publish_file "$backup/umlctl" "$PREFIX/umlctl" 0755 || return
   publish_file "$backup/pvm.env" "$ENV_FILE" 0600 || return
@@ -273,10 +339,16 @@ restore_release() {
     systemctl daemon-reload || return
     while IFS= read -r unit; do
       case "$unit" in
-        agentpvm-api.service|agentpvm-webui.service) restart_ready "$unit" || return ;;
+        agentpvm-api.service|agentpvm-webui.service)
+          if [[ -z "${restarted[$unit]+set}" ]]; then
+            restarted[$unit]=1
+            restart_ready "$unit" || failed=1
+          fi
+          ;;
       esac
-    done < "$backup/active-units"
+    done < <(cat "$backup/active-units"; printf '%s\n' "${stopped[@]}")
   fi
+  return "$failed"
 }
 
 do_upgrade() (
@@ -365,6 +437,7 @@ do_rollback() (
       esac
     done < "$backup/active-units"
   fi
+  load_env_file
   restore_release "$backup"
   log "restored release from $backup"
 )

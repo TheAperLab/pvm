@@ -2,10 +2,7 @@
 {{- $image := printf "%s:%s" (required "image.repository is required" .Values.image.repository) (required "image.tag is required" .Values.image.tag) -}}
 {{- $secret := required "apiSecretName is required" .Values.apiSecretName -}}
 {{- $controllerClaim := required "controller.existingClaim is required" .Values.controller.existingClaim -}}
-{{- $tlsSecret := .Values.tls.existingSecret -}}
-{{- if gt (int .Values.workers.replicas) 0 -}}
-{{- $tlsSecret = required "tls.existingSecret is required for UML workers" $tlsSecret -}}
-{{- end -}}
+{{- $tlsSecret := required "tls.existingSecret is required for the management API" .Values.tls.existingSecret -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -52,12 +49,10 @@ spec:
           env:
             - name: PVM_API_ADDR
               value: "0.0.0.0"
-            {{- if $tlsSecret }}
             - name: PVM_TLS_CERT_FILE
               value: /pvm-tls/tls.crt
             - name: PVM_TLS_KEY_FILE
               value: /pvm-tls/tls.key
-            {{- end }}
             - name: API_SECRET
               valueFrom:
                 secretKeyRef:
@@ -78,15 +73,13 @@ spec:
             httpGet:
               path: /healthz
               port: http
-              scheme: {{ ternary "HTTPS" "HTTP" (not (empty $tlsSecret)) }}
+              scheme: HTTPS
           volumeMounts:
             - name: data
               mountPath: /var/lib/uml-container
-            {{- if $tlsSecret }}
             - name: tls
               mountPath: /pvm-tls
               readOnly: true
-            {{- end }}
             {{- if .Values.cluster.existingClaim }}
             - name: cluster
               mountPath: /cluster
@@ -95,11 +88,9 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: {{ $controllerClaim | quote }}
-        {{- if $tlsSecret }}
         - name: tls
           secret:
             secretName: {{ $tlsSecret | quote }}
-        {{- end }}
         {{- if .Values.cluster.existingClaim }}
         - name: cluster
           persistentVolumeClaim:

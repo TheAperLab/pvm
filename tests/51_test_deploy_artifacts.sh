@@ -48,7 +48,7 @@ echo "--- 7. systemd upgrade and rollback use staged binaries and preserve confi
 (
     stage=$(mktemp -d)
     trap 'for pidfile in "$stage"/*.pid; do [ ! -f "$pidfile" ] || kill "$(cat "$pidfile")" 2>/dev/null || true; done; rm -rf "$stage"' EXIT
-    mkdir -p "$stage"/{etc,bin,tools,units}
+    mkdir -p "$stage"/{etc,bin,tools,units,state/restore-task}
     cat >"$stage/process.go" <<'EOF'
 package main
 
@@ -63,13 +63,27 @@ EOF
     export PREFIX="$stage/bin" PVM_INSTALL_ENV_DIR="$stage/etc" PVM_INSTALL_UNIT_DIR="$stage/units"
     export PATH="$stage/tools:$PATH"
     export PVM_TEST_RESTART_FAILURE="$stage/restart-failure"
-    export PVM_TEST_UNIT_DIR="$stage"
+    export PVM_TEST_UNIT_DIR="$stage" PVM_TEST_RESTART_LOG="$stage/restarts"
     export PVM_TEST_UNREADY="$stage/not-ready"
+    export PVM_STATE_ROOT="$stage/state"
+    export PVM_INSTALL_API_HEALTH_URL=http://127.0.0.1:8080/healthz
+    export PVM_INSTALL_WEBUI_HEALTH_URL=http://127.0.0.1:3000/healthz
+    (
+        source deploy/install.sh --help >/dev/null
+        for unit in agentpvm-api.service agentpvm-webui.service; do
+            printf 'preserve me\n' > "$stage/$unit.original"
+            ln -s "$stage/$unit.original" "$UNIT_DIR/$unit"
+            write_service_unit "$unit" "/var/lib/pvm $stage/state"
+            test ! -L "$UNIT_DIR/$unit"
+            grep -Fxq 'preserve me' "$stage/$unit.original"
+            grep -Fxq "ReadWritePaths=/var/lib/pvm $stage/state" "$UNIT_DIR/$unit"
+        done
+    )
     for bin in agentpvm umlctl; do
         cp "$PVM_TEST_PROCESS" "$PREFIX/$bin"
         printf '\nold-%s\n' "$bin" >> "$PREFIX/$bin"
     done
-    printf 'API_SECRET=keep-test-key\n  PVM_STATE_ROOT=/example/state' > "$PVM_INSTALL_ENV_DIR/pvm.env"
+    printf 'API_SECRET=keep-test-key\n  PVM_STATE_ROOT=%s/state' "$stage" > "$PVM_INSTALL_ENV_DIR/pvm.env"
     cat >"$stage/tools/id" <<'EOF'
 #!/usr/bin/env bash
 echo 0
@@ -111,7 +125,8 @@ case "$1" in
             --property=MainPID) cat "$pidfile" ;;
         esac
         ;;
-    restart)
+    restart|start)
+        printf '%s %s\n' "$1" "$unit" >> "$PVM_TEST_RESTART_LOG"
         if [[ -f "$PVM_TEST_RESTART_FAILURE" ]]; then
             rm "$PVM_TEST_RESTART_FAILURE"
             exit 1
@@ -120,6 +135,10 @@ case "$1" in
         "$PREFIX/agentpvm" 60 </dev/null >/dev/null 2>&1 9>&- &
         echo "$!" > "$pidfile"
         ;;
+    stop)
+        [[ ! -f "$pidfile" ]] || kill "$(cat "$pidfile")" 2>/dev/null || true
+        rm -f "$pidfile"
+        ;;
 esac
 EOF
     cat >"$stage/tools/curl" <<'EOF'
@@ -127,15 +146,25 @@ EOF
 if [[ -f "$PVM_TEST_UNREADY" ]] && LC_ALL=C grep -aqx new-agentpvm "$PREFIX/agentpvm"; then
     exit 1
 fi
+if [[ -f "$PVM_TEST_UNREADY.rollback" && "${!#}" == "$PVM_INSTALL_API_HEALTH_URL" ]]; then
+    exit 1
+fi
 EOF
     chmod +x "$stage/tools/"*
     bash deploy/install.sh --upgrade
     LC_ALL=C grep -aqx new-agentpvm "$PREFIX/agentpvm"
     grep -qx API_SECRET=keep-test-key "$PVM_INSTALL_ENV_DIR/pvm.env"
-    grep -qx '  PVM_STATE_ROOT=/example/state' "$PVM_INSTALL_ENV_DIR/pvm.env"
+    grep -Fxq "  PVM_STATE_ROOT=$stage/state" "$PVM_INSTALL_ENV_DIR/pvm.env"
     test "$(grep -c 'PVM_STATE_ROOT=' "$PVM_INSTALL_ENV_DIR/pvm.env")" = 1
     grep -qx PVM_AUDIT_ROOT=/var/lib/pvm/audit "$PVM_INSTALL_ENV_DIR/pvm.env"
     backups=("$PVM_INSTALL_ENV_DIR"/upgrades/*/)
+    state_file="$stage/state/restore-task/state.json"
+    printf '{"status":\n "resuming", "metadata":{"status":"running"}}\n' > "$state_file"
+    if bash deploy/install.sh --rollback "${backups[0]}"; then
+        fail "rollback replaced the current release during a restore"
+    fi
+    LC_ALL=C grep -aqx new-agentpvm "$PREFIX/agentpvm"
+    printf '{\n  "status": "running",\n  "metadata": {"status": "resuming"}\n}\n' > "$state_file"
     bash deploy/install.sh --rollback "${backups[0]}"
     LC_ALL=C grep -aqx old-agentpvm "$PREFIX/agentpvm"
     touch "$PVM_TEST_RESTART_FAILURE"
@@ -148,5 +177,11 @@ EOF
         fail "a running service without a healthy API must fail the upgrade"
     fi
     LC_ALL=C grep -aqx old-agentpvm "$PREFIX/agentpvm"
+    : > "$PVM_TEST_RESTART_LOG"
+    touch "$PVM_TEST_UNREADY.rollback"
+    if bash deploy/install.sh --rollback "${backups[0]}"; then
+        fail "rollback must report an unhealthy service"
+    fi
+    grep -Fxq 'restart agentpvm-webui.service' "$PVM_TEST_RESTART_LOG" || fail "rollback skipped WebUI after an unhealthy API"
 )
 echo "✅ 51 deploy artifacts suite passed"

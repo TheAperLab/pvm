@@ -128,8 +128,8 @@ func liveVolumeRequest(c echo.Context) error {
 	mount, known := mounts[vol]
 	var command string
 	if detach {
-		command = "if mountpoint -q '" + target + "'; then umount '" + target + "' || exit; fi; " +
-			"awk -v target='" + target + "' '$5 == target { found = 1 } END { exit found }' /proc/self/mountinfo"
+		command = "(if mountpoint -q '" + target + "'; then umount '" + target + "' || exit; fi; " +
+			"test -r /proc/self/mountinfo && awk -v target='" + target + "' '$5 == target { found = 1 } END { exit found }' /proc/self/mountinfo)"
 	} else {
 		source := configuredVolume("PVM_NFS_EXPORTS", vol)
 		if !nfsSource(source) {

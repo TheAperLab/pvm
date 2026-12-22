@@ -358,7 +358,7 @@ func registerE2BCompat(e *echo.Echo, reg *KeyRegistry, autoMgr *lifecycle.Manage
 				return e2bError(c, http.StatusBadRequest, errors.New("rootfsSize must be a positive aligned size, for example 2Gi"))
 			}
 		}
-		base, templateID, alias, err := resolveE2BTemplate(templates, req.TemplateID)
+		base, templateID, alias, err := resolveE2BTemplate(templates, req.TemplateID, contextString(c, "tenant"))
 		if err != nil {
 			code := http.StatusBadRequest
 			if errors.Is(err, template.ErrNotFound) {
@@ -443,7 +443,7 @@ func registerE2BCompat(e *echo.Echo, reg *KeyRegistry, autoMgr *lifecycle.Manage
 		if st.Status == state.StatusResuming {
 			return e2bError(c, http.StatusConflict, errors.New("sandbox restore is in progress"))
 		}
-		if err := snapshot.PrepareDelete(id); err != nil {
+		if err := snapshot.CheckDelete(id); err != nil {
 			if errors.Is(err, snapshot.ErrHasClones) {
 				return e2bError(c, http.StatusConflict, err)
 			}
@@ -469,7 +469,10 @@ func registerE2BCompat(e *echo.Echo, reg *KeyRegistry, autoMgr *lifecycle.Manage
 		if err := preserveLifecycleTransitions(st, dir); err != nil {
 			return e2bError(c, http.StatusInternalServerError, fmt.Errorf("preserve lifecycle events: %w", err))
 		}
-		if err := os.RemoveAll(dir); err != nil {
+		if err := snapshot.RemoveContainer(c.Request().Context(), id); err != nil {
+			if errors.Is(err, snapshot.ErrHasClones) {
+				return e2bError(c, http.StatusConflict, err)
+			}
 			return c.JSON(http.StatusInternalServerError, map[string]string{
 				"message": fmt.Sprintf("failed to remove sandbox directory: %v", err),
 			})
@@ -811,9 +814,12 @@ func listE2Bv2Sandboxes(c echo.Context) error {
 	return c.JSON(http.StatusOK, page)
 }
 
-func resolveE2BTemplate(store *template.Store, id string) (rootfs, templateID, alias string, err error) {
+func resolveE2BTemplate(store *template.Store, id, tenant string) (rootfs, templateID, alias string, err error) {
 	if filepath.IsAbs(id) {
 		rootfs, err = validateAPIRootfs(id)
+		if err == nil && tenant != "" && store.OwnsImagePath(rootfs) {
+			return "", "", "", template.ErrNotFound
+		}
 		return rootfs, id, "", err
 	}
 	if strings.ContainsAny(id, `/\`) {
@@ -823,7 +829,7 @@ func resolveE2BTemplate(store *template.Store, id string) (rootfs, templateID, a
 	if err != nil {
 		return "", "", "", err
 	}
-	record, err := store.Get(templateID)
+	record, err := getAuthorizedTemplate(store, templateID, tenant, false)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -837,7 +843,16 @@ func resolveE2BTemplate(store *template.Store, id string) (rootfs, templateID, a
 	return rootfs, templateID, record.Alias, err
 }
 
-func bootE2BSandbox(ctx context.Context, autoMgr *lifecycle.Manager, base string, options *state.ContainerState, idleFor time.Duration, neverExpire bool) (*state.ContainerState, error) {
+var errSandboxNotLaunched = errors.New("sandbox did not start")
+
+func bootE2BSandbox(ctx context.Context, autoMgr *lifecycle.Manager, base string, options *state.ContainerState, idleFor time.Duration, neverExpire bool) (_ *state.ContainerState, retErr error) {
+	launchAttempted, reservedDir := false, false
+	defer func() {
+		if retErr != nil && (errors.Is(retErr, container.ErrGuestNotLaunched) ||
+			!launchAttempted && (reservedDir || !errors.Is(retErr, os.ErrExist))) {
+			retErr = fmt.Errorf("%w: %w", errSandboxNotLaunched, retErr)
+		}
+	}()
 	id := options.ID
 	if id == "" {
 		id = "sbx" + strings.ReplaceAll(uuid.NewString(), "-", "")
@@ -852,6 +867,7 @@ func bootE2BSandbox(ctx context.Context, autoMgr *lifecycle.Manager, base string
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		return nil, err
 	}
+	reservedDir = true
 	keep := false
 	defer func() {
 		if !keep {
@@ -880,6 +896,7 @@ func bootE2BSandbox(ctx context.Context, autoMgr *lifecycle.Manager, base string
 	mgr := container.NewManager(nil)
 	mgr.Autopause = autoMgr
 	cfg := e2bBootConfig(id, disk, options)
+	launchAttempted = true
 	b, err := mgr.Boot(context.WithoutCancel(ctx), cfg)
 	if err != nil {
 		return nil, err
@@ -896,7 +913,7 @@ func bootE2BSandbox(ctx context.Context, autoMgr *lifecycle.Manager, base string
 		}
 		for key, value := range options.Metadata {
 			switch key {
-			case state.MetaPIDStart, state.MetaPIDBoot, "pause_mode", "pause_memory", "restored_pid", "_pre_pause_memory_max":
+			case state.MetaPIDStart, state.MetaPIDBoot, "pause_mode", "pause_memory", "pause_disk_synced", "restored_pid", "_pre_pause_memory_max":
 			default:
 				st.Metadata[key] = value
 			}
@@ -989,19 +1006,38 @@ func forkE2BSandbox(autoMgr *lifecycle.Manager) echo.HandlerFunc {
 		base := filepath.Join(staging, "rootfs.img")
 		ctx := c.Request().Context()
 		cg := cgroup.NewManager()
-		if st.Status == state.StatusRunning {
+		deepPaused := st.Status == state.StatusSuspended && st.Metadata["pause_mode"] == "deep"
+		if deepPaused {
+			if st.Metadata["pause_disk_synced"] != "true" {
+				return e2bError(c, http.StatusConflict, errors.New("resume the source sandbox before forking an unflushed deep checkpoint"))
+			}
+			wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err := cg.WaitEmpty(wait, id)
+			cancel()
+			if err != nil {
+				return e2bError(c, http.StatusConflict, err)
+			}
+		} else {
 			if !state.PIDIdentityOK(st) {
 				return e2bError(c, http.StatusConflict, errors.New("sandbox process is gone"))
 			}
-			if err := container.RunLifecycleHook(ctx, id, "sync"); err != nil {
-				return e2bError(c, http.StatusConflict, fmt.Errorf("flush guest filesystem before fork: %w", err))
+			paused := st.Status == state.StatusSuspended
+			if paused {
+				if err := cg.Thaw(id); err != nil {
+					return e2bError(c, http.StatusConflict, err)
+				}
 			}
-			wait, cancel := context.WithTimeout(ctx, 5*time.Second)
-			err := cg.FreezeAndWait(wait, id)
+			syncErr := container.RunLifecycleHook(ctx, id, "sync")
+			wait, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			freezeErr := cg.FreezeAndWait(wait, id)
 			cancel()
-			if err != nil {
-				_ = cg.Thaw(id)
-				return e2bError(c, http.StatusConflict, err)
+			if err := errors.Join(syncErr, freezeErr); err != nil {
+				if !paused {
+					err = errors.Join(err, cg.Thaw(id))
+				} else if freezeErr != nil {
+					err = errors.Join(err, cg.Freeze(id))
+				}
+				return e2bError(c, http.StatusConflict, fmt.Errorf("flush and freeze guest filesystem before fork: %w", err))
 			}
 		}
 		err = image.CloneRootfs(ctx, filepath.Join(dir, "rootfs.img"), base)

@@ -661,6 +661,25 @@ func TestNewEnvdClient_SchemeSelection(t *testing.T) {
 	}
 }
 
+func TestEnvdClientWithHTTPSOnLoopback(t *testing.T) {
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || r.URL.Path != "/files" {
+			t.Errorf("unexpected request: TLS=%t path=%q", r.TLS != nil, r.URL.Path)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer ts.Close()
+	client := NewEnvdClient(strings.TrimPrefix(ts.URL, "https://"), "task-1")
+	client.http.Transport = ts.Client().Transport
+	secure := client.WithHTTPS()
+	if !strings.HasPrefix(client.base, "http://") || secure.base != ts.URL {
+		t.Fatalf("bases = %q, %q", client.base, secure.base)
+	}
+	if err := secure.WriteFile(context.Background(), "/tmp/f", []byte("data")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestEnvdClient_WriteFileStatus verifies >= 400 responses surface as errors
 // carrying the path and status code (previously silently returned nil).
 func TestEnvdClient_WriteFileStatus(t *testing.T) {

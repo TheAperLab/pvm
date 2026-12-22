@@ -193,6 +193,9 @@ func NewE2BServer() (*echo.Echo, error) {
 		if err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 		}
+		if contextString(c, "tenant") != "" && tmplStore.OwnsImagePath(resolvedRootfs) {
+			return echo.ErrNotFound
+		}
 		req.Rootfs = resolvedRootfs
 
 		mgr := container.NewManager(nil)
@@ -314,9 +317,9 @@ func NewE2BServer() (*echo.Echo, error) {
 		}
 		// A clone's overlay backing reaches INTO this container's directory
 		// (absolute backing path recorded in the qcow2 header). Refuse to
-		// delete while live clones branch from it; PrepareDelete also drops
-		// this container's own marker from its parent when it IS a clone.
-		if err := snapshot.PrepareDelete(id); err != nil {
+		// delete while live clones branch from it. RemoveContainer drops the
+		// clone's parent reference after removing its storage.
+		if err := snapshot.CheckDelete(id); err != nil {
 			if errors.Is(err, snapshot.ErrHasClones) {
 				return c.JSON(http.StatusConflict, map[string]string{"error": err.Error()})
 			}
@@ -325,7 +328,10 @@ func NewE2BServer() (*echo.Echo, error) {
 		if err := preserveLifecycleTransitions(st, dir); err != nil {
 			return echo.NewHTTPError(http.StatusInternalServerError, "failed to preserve lifecycle events").SetInternal(err)
 		}
-		if err := os.RemoveAll(dir); err != nil {
+		if err := snapshot.RemoveContainer(c.Request().Context(), id); err != nil {
+			if errors.Is(err, snapshot.ErrHasClones) {
+				return echo.NewHTTPError(http.StatusConflict, err.Error())
+			}
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("failed to remove container dir: %v", err)})
 		}
 
@@ -1637,6 +1643,13 @@ func NewE2BServer() (*echo.Echo, error) {
 		if list == nil {
 			list = []template.Record{}
 		}
+		visible := list[:0]
+		for _, rec := range list {
+			if canUseTemplate(&rec, contextString(c, "tenant"), false) {
+				visible = append(visible, rec)
+			}
+		}
+		list = visible
 		if limit != 0 {
 			c.Response().Header().Set("X-Total-Count", strconv.Itoa(len(list)))
 			start := min(offset, len(list))
@@ -1661,7 +1674,7 @@ func NewE2BServer() (*echo.Echo, error) {
 				return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			}
 		}
-		rec, err := tmplStore.Get(resolved)
+		rec, err := getAuthorizedTemplate(tmplStore, resolved, contextString(c, "tenant"), false)
 		if err != nil {
 			switch {
 			case errors.Is(err, template.ErrInvalid):
@@ -1696,6 +1709,9 @@ func NewE2BServer() (*echo.Echo, error) {
 				return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			}
 		}
+		if _, err := getAuthorizedTemplate(tmplStore, resolved, contextString(c, "tenant"), true); err != nil {
+			return echo.ErrNotFound
+		}
 		if err := tmplStore.SetAlias(resolved, req.Alias); err != nil {
 			switch {
 			case errors.Is(err, template.ErrInvalid):
@@ -1724,6 +1740,9 @@ func NewE2BServer() (*echo.Echo, error) {
 			}
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 		}
+		if _, err := getAuthorizedTemplate(tmplStore, resolved, contextString(c, "tenant"), false); err != nil {
+			return echo.ErrNotFound
+		}
 		b := template.DefaultBuilder()
 		var st *template.BuildStatus
 		if w := c.QueryParam("wait"); w != "" {
@@ -1750,9 +1769,9 @@ func NewE2BServer() (*echo.Echo, error) {
 			}
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
 		}
-		rec, err := tmplStore.Get(resolved)
+		rec, err := getAuthorizedTemplate(tmplStore, resolved, contextString(c, "tenant"), true)
 		if err != nil {
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return echo.ErrNotFound
 		}
 		if rec.Status == "READY" {
 			return c.JSON(http.StatusConflict, map[string]string{"error": "template is READY; nothing to rebuild"})
@@ -1780,6 +1799,9 @@ func NewE2BServer() (*echo.Echo, error) {
 			default:
 				return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			}
+		}
+		if _, err := getAuthorizedTemplate(tmplStore, resolved, contextString(c, "tenant"), true); err != nil {
+			return echo.ErrNotFound
 		}
 		if err := tmplStore.Delete(resolved); err != nil {
 			switch {
@@ -1898,8 +1920,14 @@ func NewE2BServer() (*echo.Echo, error) {
 		return c.JSON(http.StatusOK, st)
 	})
 
-	// Serve the embedded Nuxt UI for all other routes
+	// Serve the embedded Nuxt UI while preserving API errors.
 	e.Use(middleware.StaticWithConfig(middleware.StaticConfig{
+		Skipper: func(c echo.Context) bool {
+			path := c.Request().URL.Path
+			return path == "/api" || strings.HasPrefix(path, "/api/") ||
+				path == "/sandboxes" || strings.HasPrefix(path, "/sandboxes/") ||
+				path == "/v2/sandboxes" || strings.HasPrefix(path, "/v2/sandboxes/")
+		},
 		Root:       ".",
 		Filesystem: webui.GetPublicFS(),
 		HTML5:      true,
@@ -2305,6 +2333,10 @@ type taskLockEntry struct {
 // release function. The outer mutex is held only briefly to look up / create
 // the entry and bump its holder count; the last releaser deletes the entry.
 func taskLock(id string) (release func()) {
+	return takeTaskLock(id, false)
+}
+
+func takeTaskLock(id string, try bool) (release func()) {
 	taskTransitionMu.Lock()
 	entry, ok := taskTransitionLocks[id]
 	if !ok {
@@ -2313,17 +2345,27 @@ func taskLock(id string) (release func()) {
 	}
 	entry.holders++
 	taskTransitionMu.Unlock()
-	entry.mu.Lock()
+	dropRef := func() {
+		taskTransitionMu.Lock()
+		entry.holders--
+		if entry.holders == 0 {
+			delete(taskTransitionLocks, id)
+		}
+		taskTransitionMu.Unlock()
+	}
+	if try {
+		if !entry.mu.TryLock() {
+			dropRef()
+			return nil
+		}
+	} else {
+		entry.mu.Lock()
+	}
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			entry.mu.Unlock()
-			taskTransitionMu.Lock()
-			entry.holders--
-			if entry.holders == 0 {
-				delete(taskTransitionLocks, id)
-			}
-			taskTransitionMu.Unlock()
+			dropRef()
 		})
 	}
 }

@@ -60,38 +60,53 @@ func TestSetupBridge_InvalidCIDR(t *testing.T) {
 }
 
 func TestTapLeaseSerializesReuse(t *testing.T) {
-	root := t.TempDir()
 	const tap = "pvm-test-tap"
-	first, err := AcquireTapLease(root, tap)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if release, err := AcquireTapLease(root, tap); err == nil {
+	t.Run("concurrent lease and reuse after release", func(t *testing.T) {
+		root := t.TempDir()
+		first, err := AcquireTapLease(root, tap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if release, err := AcquireTapLease(root, tap); err == nil {
+			release()
+			first()
+			t.Fatal("simultaneously leased the same TAP")
+		}
+		first()
+		second, err := AcquireTapLease(root, tap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		second()
+	})
+	t.Run("quarantined lease", func(t *testing.T) {
+		root := t.TempDir()
+		release, err := AcquireTapLease(root, tap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = QuarantineTap(root, tap)
 		release()
-		t.Fatal("simultaneously leased the same TAP")
-	}
-	first()
-	second, err := AcquireTapLease(root, tap)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := QuarantineTap(root, tap); err != nil {
-		t.Fatal(err)
-	}
-	second()
-	if release, err := AcquireTapLease(root, tap); err == nil {
-		release()
-		t.Fatal("reused a quarantined TAP")
-	}
-	dir := filepath.Join(root, ".tap-leases")
-	if err := os.Remove(filepath.Join(dir, tap+".quarantine")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, tap+".in-use"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if release, err := AcquireTapLease(root, tap); err == nil {
-		release()
-		t.Fatal("reused a TAP left behind by an interrupted owner")
-	}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if release, err := AcquireTapLease(root, tap); err == nil {
+			release()
+			t.Fatal("reused a quarantined TAP")
+		}
+	})
+	t.Run("interrupted lease", func(t *testing.T) {
+		root := t.TempDir()
+		dir := filepath.Join(root, ".tap-leases")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, tap+".in-use"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if release, err := AcquireTapLease(root, tap); err == nil {
+			release()
+			t.Fatal("reused a TAP left behind by an interrupted owner")
+		}
+	})
 }

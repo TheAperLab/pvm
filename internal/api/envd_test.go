@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -429,6 +430,42 @@ func TestEnvdAuth_OpenWhenNoSecret(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("no-secret mode stays open (loopback binding), got %d", rec.Code)
 	}
+}
+
+type envdDeadlineWriter struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+	flushErr error
+}
+
+func (w *envdDeadlineWriter) SetWriteDeadline(deadline time.Time) error {
+	w.deadline = deadline
+	return nil
+}
+
+func (w *envdDeadlineWriter) FlushError() error {
+	if !w.deadline.After(time.Now()) {
+		return errors.New("flush has no write deadline")
+	}
+	return w.flushErr
+}
+
+func TestEnvdFrameWriteDeadline(t *testing.T) {
+	t.Run("clear deadline after a successful frame", func(t *testing.T) {
+		w := &envdDeadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+		if err := sendEnvdFrame(w, "output", 0); err != nil {
+			t.Fatal(err)
+		}
+		if !w.deadline.IsZero() {
+			t.Fatal("the next frame inherited the previous write deadline")
+		}
+	})
+	t.Run("surface a failed flush", func(t *testing.T) {
+		w := &envdDeadlineWriter{ResponseRecorder: httptest.NewRecorder(), flushErr: os.ErrDeadlineExceeded}
+		if err := sendEnvdFrame(w, "output", 0); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("frame write error = %v, want deadline exceeded", err)
+		}
+	})
 }
 
 func TestEnvdCommandOutputArrivesBeforeExitThroughProxy(t *testing.T) {

@@ -48,6 +48,8 @@ import (
 const (
 	envdDefaultPort   = 49983
 	envdDefaultWSPort = 49982
+	envdReadTimeout   = 2 * time.Minute
+	envdWriteTimeout  = 10 * time.Second
 
 	connectCompressedFlag = 0x01
 	connectEndStreamFlag  = 0x02
@@ -116,7 +118,10 @@ func startEnvdListeners(autoMgr *lifecycle.Manager) error {
 		fmt.Fprintf(w, `{"status":"ok","service":"envd"}`)
 	})
 	serve := func(ln net.Listener, handler http.Handler) {
-		srv := &http.Server{Handler: handler}
+		srv := &http.Server{
+			Handler: handler, ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout: envdReadTimeout, WriteTimeout: 2 * time.Minute, IdleTimeout: time.Minute,
+		}
 		if tlsConfig != nil {
 			srv.TLSConfig = tlsConfig.Clone()
 			_ = srv.ServeTLS(ln, "", "")
@@ -250,6 +255,7 @@ func envdVersionWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
+	_ = conn.SetWriteDeadline(time.Now().Add(envdWriteTimeout))
 
 	accept := base64.StdEncoding.EncodeToString(sha1Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")))
 	fmt.Fprintf(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", accept)
@@ -260,10 +266,12 @@ func envdVersionWS(w http.ResponseWriter, r *http.Request) {
 	// Ping/pong/close loop: read frames, answer pings, exit on close/EOF.
 	buf := bufio.NewReader(rw)
 	for {
+		_ = conn.SetReadDeadline(time.Now().Add(envdReadTimeout))
 		opcode, payload, err := readWSFrame(buf)
 		if err != nil {
 			return
 		}
+		_ = conn.SetWriteDeadline(time.Now().Add(envdWriteTimeout))
 		switch opcode {
 		case 0x8: // close
 			writeWSFrame(rw, 0x8, nil)
@@ -559,7 +567,13 @@ func envdProcessStart(w http.ResponseWriter, r *http.Request, task string) {
 	}
 
 	prepareEnvdStream(w)
-	send := func(v any, flags byte) error { return sendEnvdFrame(w, v, flags) }
+	var writeErr error
+	send := func(v any, flags byte) error {
+		if writeErr == nil {
+			writeErr = sendEnvdFrame(w, v, flags)
+		}
+		return writeErr
+	}
 	if err := send(map[string]any{"event": map[string]any{"start": map[string]int{"pid": 1}}}, 0); err != nil {
 		return
 	}
@@ -602,12 +616,25 @@ func sendEnvdFrame(w http.ResponseWriter, payload any, flags byte) error {
 	if err != nil {
 		return err
 	}
-	if _, err := w.Write(envdEncodeEnvelope(raw, flags)); err != nil {
+	return flushEnvd(w, envdEncodeEnvelope(raw, flags))
+}
+
+func flushEnvd(w http.ResponseWriter, data []byte) error {
+	response := http.NewResponseController(w)
+	err := response.SetWriteDeadline(time.Now().Add(envdWriteTimeout))
+	if err != nil && !errors.Is(err, http.ErrNotSupported) {
 		return err
 	}
-	if flusher, ok := w.(http.Flusher); ok {
-		flusher.Flush()
+	if len(data) > 0 {
+		if _, err := w.Write(data); err != nil {
+			return err
+		}
 	}
+	if err := response.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	// Keep healthy long-lived streams open between writes.
+	_ = response.SetWriteDeadline(time.Time{})
 	return nil
 }
 
@@ -658,12 +685,15 @@ func envdStreamInput(w http.ResponseWriter, r *http.Request, task string) {
 		return
 	}
 	stdin := sess.Stdin()
+	response := http.NewResponseController(w)
+	_ = response.EnableFullDuplex()
 	prepareEnvdStream(w)
 	end := func(code, message string) {
 		_ = sendEnvdFrame(w, map[string]any{"error": map[string]string{"code": code, "message": message}}, connectEndStreamFlag)
 	}
 	started := false
 	for {
+		_ = response.SetReadDeadline(time.Now().Add(envdReadTimeout))
 		flags, payload, err := envdReadEnvelope(r.Body)
 		if errors.Is(err, io.EOF) || (err == nil && flags == connectEndStreamFlag) {
 			if !started {
@@ -907,8 +937,8 @@ func envdWatchDir(w http.ResponseWriter, r *http.Request, ws, rel string) {
 		return
 	}
 	prepareEnvdStream(w)
-	if flusher, ok := w.(http.Flusher); ok {
-		flusher.Flush()
+	if err := flushEnvd(w, nil); err != nil {
+		return
 	}
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()

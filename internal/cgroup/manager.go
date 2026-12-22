@@ -351,3 +351,69 @@ func (m *Manager) Thaw(containerID string) error {
 	freezeFile := filepath.Join(cgPath, "cgroup.freeze")
 	return os.WriteFile(freezeFile, []byte("0"), 0644)
 }
+
+// ContainsPID checks membership in the task's host-managed cgroup.
+func (m *Manager) ContainsPID(id string, pid int) (bool, error) {
+	if !validContainerID.MatchString(id) || pid <= 0 {
+		return false, fmt.Errorf("invalid cgroup or process identity")
+	}
+	data, err := os.ReadFile(filepath.Join(m.CgroupRoot, id, "cgroup.procs"))
+	if err != nil {
+		return false, err
+	}
+	for _, member := range strings.Fields(string(data)) {
+		if member == strconv.Itoa(pid) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// Kill terminates the task cgroup and its descendants without signalling a numeric PID.
+func (m *Manager) Kill(id string) error {
+	if !validContainerID.MatchString(id) {
+		return fmt.Errorf("invalid container ID")
+	}
+	file, err := os.OpenFile(filepath.Join(m.CgroupRoot, id, "cgroup.kill"), os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	_, err = file.WriteString("1")
+	closeErr := file.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
+}
+
+// WaitEmpty waits for cgroup v2 to confirm that the entire task subtree is empty.
+func (m *Manager) WaitEmpty(ctx context.Context, id string) error {
+	if !validContainerID.MatchString(id) {
+		return fmt.Errorf("invalid container ID")
+	}
+	dir := filepath.Join(m.CgroupRoot, id)
+	events := filepath.Join(dir, "cgroup.events")
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		data, err := os.ReadFile(events)
+		if os.IsNotExist(err) {
+			if _, statErr := os.Stat(dir); os.IsNotExist(statErr) {
+				return nil
+			}
+		}
+		if err != nil {
+			return err
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			if line == "populated 0" {
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
+	}
+}

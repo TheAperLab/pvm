@@ -81,6 +81,11 @@ func snapshotDisk(snapDir string) (string, error) {
 // template. The snapshot is left untouched (templates are independent
 // copies).
 func CreateFromSnapshot(ctx context.Context, s *Store, taskID, snapshotID, alias string) (*Record, error) {
+	return CreateSnapshotTemplate(ctx, s, taskID, snapshotID, alias, "", false)
+}
+
+// CreateSnapshotTemplate publishes the image and its access metadata together.
+func CreateSnapshotTemplate(ctx context.Context, s *Store, taskID, snapshotID, alias, tenant string, shared bool) (*Record, error) {
 	if taskID == "" {
 		return nil, fmt.Errorf("template: task id required")
 	}
@@ -124,6 +129,8 @@ func CreateFromSnapshot(ctx context.Context, s *Store, taskID, snapshotID, alias
 		Status:     "READY",
 		ImageRef:   fmt.Sprintf("snapshot:%s/%s", taskID, snapshotID),
 		ImagePath:  dest,
+		Tenant:     tenant,
+		Shared:     shared,
 		CreatedAt:  time.Now().UTC(),
 	}
 	if err := fillImageStats(&rec); err != nil {

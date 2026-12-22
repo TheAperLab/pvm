@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -152,6 +153,124 @@ func TestClusterTransactionWaitsForConcurrentWriter(t *testing.T) {
 	}
 	if err := <-done; err != nil {
 		t.Fatalf("second writer did not retry: %v", err)
+	}
+}
+
+func TestClusterWorkerRestartKeepsOriginalJobFenced(t *testing.T) {
+	ds, err := openDiskCluster(filepath.Join(t.TempDir(), "cluster"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := ds.registerWorkerInstance("pod-a", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ds.transaction(true, func(db *clusterState) error {
+		node := db.Nodes[first]
+		node.Fenced = true
+		node.Seen = node.Seen.Add(-time.Hour)
+		db.Nodes[first] = node
+		db.Jobs["job"] = clusterJob{Node: first, Phase: "running"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	second, err := ds.registerWorkerInstance("pod-a", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ds.transaction(false, func(db *clusterState) error {
+		old, current := db.Nodes[first], db.Nodes[second]
+		if first == second || !old.Fenced || current.Fenced || current.Worker != "pod-a" || current.Seen.Sub(old.Seen) < time.Hour {
+			t.Fatalf("restart registrations = %q %+v, %q %+v", first, old, second, current)
+		}
+		if db.Jobs["job"].Node != first {
+			t.Fatal("restart moved the original job to the new worker")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBootSandboxDistinguishesUnlaunchedFromExisting(t *testing.T) {
+	oldRoot := state.Root()
+	state.SetRoot(t.TempDir())
+	t.Cleanup(func() { state.SetRoot(oldRoot) })
+	opts := &state.ContainerState{ID: "sbx-fixture"}
+	missing := filepath.Join(state.Root(), "missing.img")
+	_, err := bootE2BSandbox(context.Background(), nil, missing, opts, 0, true)
+	if !errors.Is(err, errSandboxNotLaunched) {
+		t.Fatalf("pre-launch failure = %v", err)
+	}
+	dir := filepath.Join(state.Root(), opts.ID)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatalf("pre-launch failure left its reservation: %v", err)
+	}
+	_, err = bootE2BSandbox(context.Background(), nil, missing, opts, 0, true)
+	if !errors.Is(err, os.ErrExist) || errors.Is(err, errSandboxNotLaunched) {
+		t.Fatalf("existing directory failure = %v", err)
+	}
+
+	base := filepath.Join(state.Root(), "fixture.img")
+	if err := os.WriteFile(base, []byte("disk fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PVM_KERNEL", filepath.Join(state.Root(), "missing-kernel"))
+	_, err = bootE2BSandbox(context.Background(), nil, base, &state.ContainerState{ID: "sbx-no-kernel"}, 0, true)
+	if !errors.Is(err, errSandboxNotLaunched) {
+		t.Fatalf("boot manager failure before guest launch = %v", err)
+	}
+}
+
+func TestSnapshotTemplateAccess(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		ref    string
+		owner  string
+		tenant string
+		shared bool
+		write  bool
+		allow  bool
+	}{
+		{name: "owner manages private", ref: "snapshot:one", owner: "a", tenant: "a", write: true, allow: true},
+		{name: "another tenant cannot read private", ref: "snapshot:one", owner: "a", tenant: "b"},
+		{name: "another tenant can read shared", ref: "snapshot:one", owner: "a", tenant: "b", shared: true, allow: true},
+		{name: "another tenant cannot manage shared", ref: "snapshot:one", owner: "a", tenant: "b", shared: true, write: true},
+		{name: "legacy promotion is private", ref: "snapshot:one", tenant: "a"},
+		{name: "operator can manage legacy", ref: "snapshot:one", write: true, allow: true},
+		{name: "regular image remains accessible", ref: "ubuntu:latest", tenant: "b", allow: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &template.Record{ImageRef: tc.ref, Tenant: tc.owner, Shared: tc.shared}
+			if allowed := canUseTemplate(rec, tc.tenant, tc.write); allowed != tc.allow {
+				t.Fatalf("access = %t, want %t", allowed, tc.allow)
+			}
+		})
+	}
+}
+
+func TestDeadlineRunsWhenHookSlotsAreBusy(t *testing.T) {
+	for range cap(deadlineSlots) {
+		deadlineSlots <- struct{}{}
+	}
+	t.Cleanup(func() {
+		for range cap(deadlineSlots) {
+			<-deadlineSlots
+		}
+	})
+	busy := taskLock("busy-maintenance")
+	defer busy()
+	queueDeadlineWork("busy-maintenance", func(bool) { t.Error("deadline took a held task lock") })
+	ran := false
+	queueDeadlineWork("expired-unrelated", func(hook bool) {
+		ran = true
+		if hook {
+			t.Error("deadline ran a guest hook while all hook slots were busy")
+		}
+	})
+	if !ran {
+		t.Fatal("unrelated task deadline was deferred")
 	}
 }
 
