@@ -385,3 +385,33 @@ func TestOCIDigestCacheReusesArtifactAndPinsOldTag(t *testing.T) {
 		}
 	}
 }
+
+func TestGrowPrivateExt4(t *testing.T) {
+	for _, command := range []string{"mkfs.ext4", "resize2fs", "dumpe2fs"} {
+		if _, err := exec.LookPath(command); err != nil {
+			t.Skipf("%s unavailable", command)
+		}
+	}
+	dir := t.TempDir()
+	base, private := filepath.Join(dir, "base.img"), filepath.Join(dir, "private.img")
+	out, err := exec.Command("mkfs.ext4", "-F", "-q", base, "16384").CombinedOutput()
+	if err != nil {
+		t.Fatalf("mkfs: %v: %s", err, out)
+	}
+	if err := CloneRootfs(context.Background(), base, private); err != nil {
+		t.Fatal(err)
+	}
+	if err := GrowExt4(context.Background(), private, 64<<20); err != nil {
+		t.Fatal(err)
+	}
+	out, err = exec.Command("dumpe2fs", "-h", private).CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "Block count:              65536") {
+		t.Fatalf("resized filesystem: %v %s", err, out)
+	}
+	if st, err := os.Stat(base); err != nil || st.Size() != 16<<20 {
+		t.Fatalf("base changed: %v, %v", st, err)
+	}
+	if err := GrowExt4(context.Background(), private, 16<<20); err == nil {
+		t.Fatal("unexpected shrink")
+	}
+}

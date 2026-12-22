@@ -156,6 +156,9 @@ func (m *Manager) DeepResume(taskID string) error {
 	if st.PID > 0 && state.PIDIdentityOK(st) {
 		return fmt.Errorf("lifecycle: deep resume %s: original process still exists", taskID)
 	}
+	if err := state.VerifyVolumeBindings(st.VolumeBindings); err != nil {
+		return fmt.Errorf("lifecycle: deep resume %s: %w", taskID, err)
+	}
 	if err := snapshot.CheckCheckpointRuntime(memDir); err != nil {
 		return err
 	}

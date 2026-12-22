@@ -8,7 +8,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 var validContainerID = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
@@ -101,7 +104,11 @@ func (m *Manager) Setup(containerID string, pid int, memory int64, cpu int) erro
 // Missing files / permission errors are returned so the caller can fall back
 // to running without limits rather than failing hard.
 func (m *Manager) enableControllers(wantMemory, wantCPU bool) error {
-	if !wantMemory && !wantCPU {
+	return m.enableControllerSet(wantMemory, wantCPU, false)
+}
+
+func (m *Manager) enableControllerSet(wantMemory, wantCPU, wantIO bool) error {
+	if !wantMemory && !wantCPU && !wantIO {
 		return nil
 	}
 
@@ -142,6 +149,12 @@ func (m *Manager) enableControllers(wantMemory, wantCPU bool) error {
 	if wantCPU && strings.Contains(availStr, "cpu") {
 		toEnable = append(toEnable, "+cpu")
 	}
+	if wantIO {
+		if !strings.Contains(" "+strings.TrimSpace(availStr)+" ", " io ") {
+			return fmt.Errorf("io controller is unavailable")
+		}
+		toEnable = append(toEnable, "+io")
+	}
 	if len(toEnable) == 0 {
 		// Nothing we can enable; let the subsequent memory.max/cpu.max write
 		// produce the canonical error.
@@ -168,6 +181,64 @@ func (m *Manager) enableControllers(wantMemory, wantCPU bool) error {
 		}
 	}
 	return nil
+}
+
+type IOLimits struct {
+	ReadBPS   uint64 `toml:"read_bps" json:"read_bps,omitempty"`
+	WriteBPS  uint64 `toml:"write_bps" json:"write_bps,omitempty"`
+	ReadIOPS  uint64 `toml:"read_iops" json:"read_iops,omitempty"`
+	WriteIOPS uint64 `toml:"write_iops" json:"write_iops,omitempty"`
+}
+
+func (l IOLimits) Active() bool { return l != (IOLimits{}) }
+
+// SetIO limits the block device backing a file for the UML task's own cgroup.
+func (m *Manager) SetIO(containerID, rootfs string, limits IOLimits) error {
+	if !limits.Active() {
+		return nil
+	}
+	if !validContainerID.MatchString(containerID) {
+		return fmt.Errorf("invalid container ID")
+	}
+	var st syscall.Stat_t
+	if err := syscall.Stat(rootfs, &st); err != nil {
+		return fmt.Errorf("stat I/O device: %w", err)
+	}
+	major, minor := unix.Major(uint64(st.Dev)), unix.Minor(uint64(st.Dev))
+	if major == 0 {
+		return fmt.Errorf("I/O limits require a local block-backed rootfs")
+	}
+	if err := m.enableControllerSet(false, false, true); err != nil {
+		return err
+	}
+	format := func(v uint64) string {
+		if v == 0 {
+			return "max"
+		}
+		return strconv.FormatUint(v, 10)
+	}
+	value := fmt.Sprintf("%d:%d rbps=%s wbps=%s riops=%s wiops=%s", major, minor,
+		format(limits.ReadBPS), format(limits.WriteBPS), format(limits.ReadIOPS), format(limits.WriteIOPS))
+	return writeControl(filepath.Join(m.CgroupRoot, containerID, "io.max"), value)
+}
+
+// ReclaimMemory asks cgroup v2 to reclaim file-backed pages without lowering memory.max.
+func (m *Manager) ReclaimMemory(containerID string, bytes int64) error {
+	if !validContainerID.MatchString(containerID) || bytes <= 0 {
+		return fmt.Errorf("invalid cgroup memory reclaim request")
+	}
+	// swappiness=0 avoids proactively swapping the task's anonymous memory.
+	return writeControl(filepath.Join(m.CgroupRoot, containerID, "memory.reclaim"), strconv.FormatInt(bytes, 10)+" swappiness=0")
+}
+
+func writeControl(path, value string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.WriteString(value)
+	return err
 }
 
 // MemoryUnlimited is the sentinel MemoryMax returns for a cgroup whose

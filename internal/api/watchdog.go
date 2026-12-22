@@ -15,6 +15,7 @@ package api
 // micro-USD budgets stay advisory (no host-side sensor can measure them).
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net/http"
@@ -29,6 +30,7 @@ import (
 	"uml-container/internal/audit"
 	"uml-container/internal/cgroup"
 	"uml-container/internal/console"
+	"uml-container/internal/container"
 	"uml-container/internal/lifecycle"
 	"uml-container/internal/metrics"
 	"uml-container/internal/network/egress"
@@ -37,6 +39,10 @@ import (
 )
 
 var metricWatchdogKills = metrics.Counter("pvm_watchdog_kills_total", "Deadline/TTL expiries enforced", "reason")
+var metricMemoryReclaim = metrics.Counter("pvm_memory_reclaim_attempts_total", "Idle cgroup memory reclaim attempts", "result")
+var taskActivity sync.Map
+var pendingRestarts sync.Map
+var restartSlots = make(chan struct{}, 2)
 
 // startWatchdog launches the sweeper (idempotent, process-wide). The
 // sweeper observes watchdogStop so a torn-down test server can park it
@@ -46,6 +52,18 @@ var metricWatchdogKills = metrics.Counter("pvm_watchdog_kills_total", "Deadline/
 func startWatchdog(autoMgr *lifecycle.Manager) {
 	watchdogOnce.Do(func() {
 		watchdogStop = make(chan struct{})
+		go func() {
+			ticker := time.NewTicker(5 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-watchdogStop:
+					return
+				case <-ticker.C:
+					deliverLifecycleEvents()
+				}
+			}
+		}()
 		go func() {
 			t := time.NewTicker(time.Second)
 			defer t.Stop()
@@ -109,6 +127,11 @@ func sweepDeadlines(autoMgr *lifecycle.Manager) {
 		if st == nil {
 			continue
 		}
+		if st.E2BSandbox && st.RestartPolicy == "on-failure" && (st.Deadline.IsZero() || now.Before(st.Deadline)) {
+			if st.Status == state.StatusExited || st.Status == state.StatusProvisioning || (st.Status == state.StatusRunning && st.PID > 0 && !state.PIDIdentityOK(st)) {
+				queueSandboxRestart(autoMgr, st.ID, now)
+			}
+		}
 		alive := st.Status == state.StatusRunning || st.Status == state.StatusSuspended ||
 			st.Status == state.StatusReady || st.Status == state.StatusResuming ||
 			st.Status == state.StatusPending || st.Status == state.StatusProvisioning
@@ -126,6 +149,9 @@ func sweepDeadlines(autoMgr *lifecycle.Manager) {
 		// consume it (loaded only after the deadline check so tasks about to
 		// die skip the disk read entirely).
 		s := loadTaskSpec(st.ID)
+		if s != nil && s.Lifecycle.ReclaimMemoryMB > 0 {
+			tryIdleReclaim(st.ID, now, s.Lifecycle.ReclaimMemoryMB, s.Lifecycle.ReclaimAfter)
+		}
 
 		// 2) lifecycle.ttl.
 		if s != nil && s.Lifecycle.TTL != "" && st.Status == state.StatusRunning {
@@ -151,6 +177,117 @@ func sweepDeadlines(autoMgr *lifecycle.Manager) {
 				}
 			}
 		}
+	}
+}
+
+func tryIdleReclaim(id string, now time.Time, mb int64, after string) {
+	release := taskLock(id)
+	defer release()
+	st, err := state.LoadState(id)
+	if err != nil || (st.Status != state.StatusRunning && st.Status != state.StatusSuspended) || !state.PIDIdentityOK(st) {
+		return
+	}
+	interval, err := time.ParseDuration(after)
+	if err != nil {
+		interval = time.Minute
+	}
+	last := st.StartedAt
+	if value, ok := taskActivity.Load(id); ok {
+		last = value.(time.Time)
+	}
+	if now.Sub(last) < interval || now.Sub(st.LastReclaim) < interval {
+		return
+	}
+	st.LastReclaim = now
+	if state.SaveState(id, st) != nil {
+		return
+	}
+	if err := cgroup.NewManager().ReclaimMemory(id, mb<<20); err != nil {
+		metricMemoryReclaim.Inc("failed")
+		return
+	}
+	metricMemoryReclaim.Inc("requested")
+}
+
+func queueSandboxRestart(autoMgr *lifecycle.Manager, id string, now time.Time) {
+	if _, exists := pendingRestarts.LoadOrStore(id, true); exists {
+		return
+	}
+	select {
+	case restartSlots <- struct{}{}:
+	default:
+		pendingRestarts.Delete(id)
+		return
+	}
+	go func() {
+		defer func() { <-restartSlots; pendingRestarts.Delete(id) }()
+		if err := restartSandbox(autoMgr, id, now); err != nil {
+			log.Printf("lifecycle: restart %s: %v", id, err)
+		}
+	}()
+}
+
+func restartSandbox(autoMgr *lifecycle.Manager, id string, now time.Time) error {
+	release := taskLock(id)
+	defer release()
+	st, err := state.LoadState(id)
+	if err != nil || !st.E2BSandbox || st.RestartPolicy != "on-failure" || st.RestartAttempts >= st.RestartLimit ||
+		(!st.Deadline.IsZero() && !now.Before(st.Deadline)) || state.PIDIdentityOK(st) {
+		return err
+	}
+	if st.Status != state.StatusExited && st.Status != state.StatusRunning && st.Status != state.StatusProvisioning {
+		return nil
+	}
+	if st.RestartAt.IsZero() {
+		st.RestartAt = now.Add(time.Second << min(st.RestartAttempts, 5))
+		return state.SaveState(id, st)
+	}
+	if now.Before(st.RestartAt) {
+		return nil
+	}
+	dir, err := state.ContainerDir(id)
+	if err != nil {
+		return err
+	}
+	st.RestartAttempts++
+	st.RestartAt = time.Time{}
+	if err := state.SaveState(id, st); err != nil {
+		return err
+	}
+	mgr := container.NewManager(nil)
+	mgr.Autopause = autoMgr
+	b, err := mgr.Boot(context.Background(), e2bBootConfig(id, filepath.Join(dir, "rootfs.img"), st))
+	if err != nil {
+		st.Status = state.StatusExited
+		st.RestartError = err.Error()
+		_ = state.SaveState(id, st)
+		return err
+	}
+	if err := container.RunPostStartHook(context.Background(), id, st.PostStart); err != nil {
+		if b.Process != nil && b.Process.Cmd != nil && b.Process.Cmd.Process != nil {
+			_ = b.Process.Cmd.Process.Kill()
+		}
+		_ = mgr.WaitExit(id, b)
+		if stopped, loadErr := state.LoadState(id); loadErr == nil {
+			stopped.RestartError = err.Error()
+			_ = state.SaveState(id, stopped)
+		}
+		return err
+	}
+	go func() { _ = mgr.WaitExit(id, b) }()
+	return nil
+}
+
+func runPreStop(ctx context.Context, st *state.ContainerState) {
+	if st == nil || st.Status != state.StatusRunning || !state.PIDIdentityOK(st) {
+		return
+	}
+	hook := st.PreStop
+	if s := loadTaskSpec(st.ID); s != nil {
+		hook = s.Lifecycle.PreStop
+	}
+	if err := container.RunLifecycleHook(ctx, st.ID, hook); err != nil {
+		log.Printf("lifecycle: pre_stop for %s: %v", st.ID, err)
 	}
 }
 
@@ -191,6 +328,10 @@ func applySandboxDeadline(autoMgr *lifecycle.Manager, id string, now time.Time) 
 // killTask performs the terminal transition + process kill + audit row.
 func killTask(taskID string, pid int, reason string) {
 	metricWatchdogKills.Inc(reason)
+	taskActivity.Delete(taskID)
+	if st, err := state.LoadState(taskID); err == nil {
+		runPreStop(context.Background(), st)
+	}
 	if pid > 0 {
 		_ = killProcessTree(pid)
 	}
@@ -212,6 +353,7 @@ func killTask(taskID string, pid int, reason string) {
 		// its per-task metric series so neither grows with task churn.
 		l.Close()
 	}
+	taskActivity.Delete(taskID)
 	metricTokensMinted.Delete(taskID)
 	metricTokensRevoked.Delete(taskID)
 	log.Printf("watchdog: task %s killed (%s)", taskID, reason)

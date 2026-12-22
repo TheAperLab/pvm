@@ -35,6 +35,8 @@ sudo systemctl enable --now agentpvm-api agentpvm-webui
 
 | 命令 | 作用 |
 |---|---|
+| `sudo ./deploy/install.sh --upgrade` | 构建新版二进制，备份旧版和配置，合并新增默认项，滚动重启已启动服务。服务重启失败时自动恢复备份 |
+| `sudo ./deploy/install.sh --rollback /etc/pvm/upgrades/<备份>` | 恢复二进制、配置、服务文件和备份记录中的运行服务 |
 | `./deploy/install.sh --uninstall` | 移除二进制与 systemd 单元（保留 `/etc/pvm/pvm.env` 与状态数据） |
 | `./deploy/install.sh --docker` | 打印 Docker Compose 用法 |
 | `./deploy/install.sh --help` | 帮助 |
@@ -108,3 +110,32 @@ deploy/
     ├── agentpvm-api.service
     └── agentpvm-webui.service
 ```
+
+## 生命周期、外部卷和诊断
+
+- TaskSpec 可设置 `workspace.rootfs_size_mb`、`[runtime.io]` 中的 `read_bps`、`write_bps`、`read_iops`、`write_iops`，以及 `lifecycle.reclaim_memory_mb`、`lifecycle.reclaim_after`。扩容使用私有 ext4 副本，需要 `resize2fs`。I/O 限额使用本地块设备上的 UML ubd 和 cgroup v2。回收使用支持 `memory.reclaim` 的宿主内核。
+- E2B 创建支持 `rootfsSize`、`restartPolicy=on-failure`、`restartLimit`、`postStart` 和 `preStop`。重启使用同一节点和可写盘，按退避消耗总重试预算。TaskSpec 的 `lifecycle.post_start` 和 `lifecycle.pre_stop` 同样经 guest 控制台执行，结果由 guest 报告。
+- `network.require_policy_ready` 验证 TAP、相应策略链和已配置 DNS 学习代理就绪后再启动 guest。配置 `PVM_DNS_UPSTREAMS` 后，学习器只接受配置中的解析器。TAP 清理失败时会留在状态目录的 `.tap-leases` 隔离列表，清除残留网络规则后可移除对应的 `.quarantine` 或遗留 `.in-use` 文件。
+- TaskSpec 启动时记录卷驱动、挂载路径和宿主设备及 inode。暂停恢复和磁盘回滚会核对记录。已有历史快照若没有卷身份记录，沿用原来的恢复行为。
+- 管理员可通过 `PUT /api/tasks/:id/live-volumes/:volume` 挂载已配置的 NFSv4 导出，默认只读，并用 `DELETE` 卸载。guest 需要网络连通性、NFSv4 内核支持和 `mount.nfs`。API 返回 guest 报告的挂载结果。管理员可通过 `GET /api/storage/s3/:volume?key=...` 获得配置桶及前缀下的五分钟 HTTPS 读取链接。宿主需要 AWS CLI 和该前缀的读取权限。
+- 模板分页保留数组响应，并通过 `X-Total-Count`、`X-Next-Offset` 传回页信息。构建状态包含构建 ID、阶段和失败阶段。可用 `OTEL_EXPORTER_OTLP_ENDPOINT` 或 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` 配置 HTTP/JSON 追踪，并用 `PVM_LIFECYCLE_WEBHOOK_URL` 启用带幂等键的生命周期通知。
+- `POST /api/tasks/:id/mcp` 提供只读状态、快照和指标。用 `PVM_MCP_ENABLED=1` 全局启用，或在 E2B 创建请求中提供 `mcp` 配置。请求使用任务 API 的认证及租户约束。
+
+## 共享存储和 Kubernetes 灰度
+
+每个实例通过 `PVM_CLUSTER_ROOT` 使用同一受信任的共享目录。共享文件系统必须支持跨节点 `flock`、原子重命名与目录同步。目录对集群服务账户可写，权限设为 0700 或 0770。每个 worker 需要唯一的 `PVM_CLUSTER_WORKER_ID`、并发运行槽位 `PVM_CLUSTER_SLOTS`、本机 UML 内核和可写 cgroup v2。所有参与同一任务的 worker 使用相同架构。
+
+| 管理员 API | 用途 |
+|---|---|
+| `GET /api/cluster` | 查看节点、任务状态、运行节点和 sandbox ID |
+| `POST /api/cluster/jobs` | 提交 `{"template":"…","cpu":1,"memoryMB":512}`，发布并校验模板磁盘制品 |
+| `PUT /api/cluster/nodes/:id` | 用 `{"drain":true}` 停止新调度。故障时先隔离旧节点并确认其 guest 已停止，心跳过期后再提交 `{"fenced":true}` |
+| `POST /api/cluster/jobs/:id/backup` | 通过 cgroup 暂停同节点 guest，生成可校验的磁盘恢复点，然后恢复运行 |
+| `POST /api/cluster/jobs/:id/park` | guest 正常关机后生成磁盘恢复点并释放节点槽位 |
+| `POST /api/cluster/jobs/:id/resume` | 重新调度已 park 的任务，优先选择其他节点 |
+| `POST /api/cluster/jobs/:id/recover` | 从已隔离节点的最后一个磁盘恢复点重新调度 |
+| `POST /api/cluster/jobs/:id/forget` | 移除已停放、待调度或已隔离节点上的任务记录 |
+
+跨节点恢复会返回新 worker 和新 sandbox ID。客户端在新 worker 的地址上重新连接。内存和外部卷随同节点恢复使用原运行时。共享磁盘按摘要保存，worker 首次读取后保留校验过的本地副本。
+
+`deploy/helm/picovm` 包含 API Deployment 和可选的 UML worker StatefulSet。安装时提供镜像、API Secret 和控制面数据 PVC。启用 worker 时另外提供 RWX 共享 PVC、本机内核路径及 cgroup v2。用 `workers.partition` 控制发布到哪些 ordinal。升级 worker 前通过 API 排空，停驻需要保留的任务后再降低 partition。

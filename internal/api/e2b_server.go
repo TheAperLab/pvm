@@ -69,6 +69,9 @@ func NewE2BServer() (*echo.Echo, error) {
 
 	e.Use(middleware.Logger())
 	e.Use(middleware.Recover())
+	if err := registerHTTPTracing(e); err != nil {
+		return nil, err
+	}
 	// Whole-API request body cap: per-endpoint LimitReaders exist on the
 	// envd plane, but the control-plane handlers bind JSON bodies directly
 	// — an authenticated client must not be able to OOM the process with a
@@ -77,7 +80,8 @@ func NewE2BServer() (*echo.Echo, error) {
 	// legitimate payload (specs, templates, approval params).
 	e.Use(middleware.BodyLimit("4M"))
 	e.Use(middleware.CORSWithConfig(middleware.CORSConfig{
-		AllowOrigins: []string{"http://localhost:3000", "http://127.0.0.1:3000"},
+		AllowOrigins:  []string{"http://localhost:3000", "http://127.0.0.1:3000"},
+		ExposeHeaders: []string{"X-Total-Count", "X-Next-Offset", "X-Next-Token"},
 	}))
 
 	// API Group
@@ -96,11 +100,16 @@ func NewE2BServer() (*echo.Echo, error) {
 	// authenticator (fail-closed). See auth.go.
 	reg := LoadKeyRegistry()
 	api.Use(keyAuthMiddleware(reg))
+	registerMCP(api)
+	registerLiveVolumes(api)
 
 	// E2B SDK-compatible surface (see e2b_compat.go): root-level
 	// /sandboxes routes so official E2B SDKs can drive PVM.
 	tmplStore := template.NewStore("")
 	registerE2BCompat(e, reg, autoMgr, tmplStore)
+	if err := registerDiskCluster(api, autoMgr, tmplStore); err != nil {
+		return nil, err
+	}
 
 	// Observability: /healthz, /version, /metrics (+opt-in pprof).
 	registerObservability(e, reg)
@@ -284,10 +293,13 @@ func NewE2BServer() (*echo.Echo, error) {
 
 		// 终止进程：不能仅凭持久化的 PID 直接 kill，PID 可能已被复用。
 		// 校验进程仍在容器 cgroup 内才终止，并传播 kill 错误。
+		release := taskLock(id)
+		defer release()
 		st, err := state.LoadState(id)
 		if err == nil && st.PID > 0 {
 			if proc, err := os.FindProcess(st.PID); err == nil {
-				if belongs, _ := ProcBelongsToContainer(st.PID, id); belongs {
+				if belongs, _ := ProcBelongsToContainer(st.PID, id); belongs && state.PIDIdentityOK(st) {
+					runPreStop(c.Request().Context(), st)
 					if killErr := proc.Kill(); killErr != nil && killErr.Error() != "os: process already finished" {
 						return c.JSON(http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("failed to kill process %d: %v", st.PID, killErr)})
 					}
@@ -313,6 +325,8 @@ func NewE2BServer() (*echo.Echo, error) {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("failed to remove container dir: %v", err)})
 		}
 
+		taskActivity.Delete(id)
+		queueLifecycleDeletion(id, st)
 		return c.String(http.StatusOK, "Deleted")
 	})
 
@@ -1608,12 +1622,25 @@ func NewE2BServer() (*echo.Echo, error) {
 		return c.JSON(http.StatusCreated, got)
 	})
 	api.GET("/templates", func(c echo.Context) error {
+		limit, offset, err := templatePage(c.QueryParam("limit"), c.QueryParam("offset"))
+		if err != nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+		}
 		list, err := tmplStore.List()
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
 		if list == nil {
 			list = []template.Record{}
+		}
+		if limit != 0 {
+			c.Response().Header().Set("X-Total-Count", strconv.Itoa(len(list)))
+			start := min(offset, len(list))
+			end := start + min(limit, len(list)-start)
+			if end < len(list) {
+				c.Response().Header().Set("X-Next-Offset", strconv.Itoa(end))
+			}
+			list = list[start:end]
 		}
 		return c.JSON(http.StatusOK, list)
 	})
@@ -1877,6 +1904,27 @@ func NewE2BServer() (*echo.Echo, error) {
 	return e, nil
 }
 
+func templatePage(rawLimit, rawOffset string) (int, int, error) {
+	if rawLimit == "" && rawOffset == "" {
+		return 0, 0, nil
+	}
+	limit, offset := 100, 0
+	var err error
+	if rawLimit != "" {
+		limit, err = strconv.Atoi(rawLimit)
+		if err != nil || limit < 1 || limit > 1000 {
+			return 0, 0, errors.New("limit must be between 1 and 1000")
+		}
+	}
+	if rawOffset != "" {
+		offset, err = strconv.Atoi(rawOffset)
+		if err != nil || offset < 0 {
+			return 0, 0, errors.New("offset must be a nonnegative integer")
+		}
+	}
+	return limit, offset, nil
+}
+
 // StartE2BServer starts a REST API compatible with E2B SDK and serves the WebUI on the given port.
 func StartE2BServer(port int) error {
 	e, err := NewE2BServer()
@@ -1921,6 +1969,9 @@ func rearmAllAutopause(autoMgr *lifecycle.Manager) {
 // configured. It takes state the caller has already loaded (e.g. /transition)
 // so a request pays one synchronous disk read, not two.
 func bumpIdleTimer(st *state.ContainerState, autoMgr *lifecycle.Manager) {
+	if st.Status == state.StatusRunning {
+		taskActivity.Store(st.ID, time.Now())
+	}
 	if st.Status != state.StatusRunning || st.IdleTimeout == "" {
 		return
 	}

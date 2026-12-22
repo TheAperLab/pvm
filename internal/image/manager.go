@@ -158,7 +158,20 @@ func PullImage(ctx context.Context, imageRef string) (string, error) {
 	return pullImage(ctx, imageRef, DefaultDir)
 }
 
+// PullImageWithProgress reports bounded phase names as the build progresses.
+func PullImageWithProgress(ctx context.Context, imageRef string, stage func(string)) (string, error) {
+	return pullImageProgress(ctx, imageRef, DefaultDir, stage)
+}
+
 func pullImage(ctx context.Context, imageRef, storeDir string) (string, error) {
+	return pullImageProgress(ctx, imageRef, storeDir, nil)
+}
+
+func pullImageProgress(ctx context.Context, imageRef, storeDir string, stage func(string)) (string, error) {
+	if stage == nil {
+		stage = func(string) {}
+	}
+	stage("pull")
 	if !registryAllowed(imageRef) {
 		return "", fmt.Errorf("image %q: registry %q is not on the allowlist (PVM_REGISTRY_ALLOWLIST)", imageRef, registryHost(imageRef))
 	}
@@ -173,6 +186,7 @@ func pullImage(ctx context.Context, imageRef, storeDir string) (string, error) {
 	alias := filepath.Join(storeDir, imageName(ref))
 	// Older installations published regular files directly at StorePath.
 	if info, err := os.Lstat(alias); err == nil && info.Mode().IsRegular() {
+		stage("cache")
 		return alias, nil
 	}
 	unlock, err := lockImageBuild(ctx, alias+".lock")
@@ -203,7 +217,7 @@ func pullImage(ctx context.Context, imageRef, storeDir string) (string, error) {
 	defer buildUnlock()
 
 	if info, err := os.Lstat(artifact); errors.Is(err, os.ErrNotExist) {
-		if err := buildRootfs(ctx, storeDir, artifact, func(w io.Writer) error {
+		if err := buildRootfsProgress(ctx, storeDir, artifact, stage, func(w io.Writer) error {
 			return crane.Export(img, w)
 		}); err != nil {
 			return "", err
@@ -212,7 +226,10 @@ func pullImage(ctx context.Context, imageRef, storeDir string) (string, error) {
 		return "", err
 	} else if !info.Mode().IsRegular() || info.Size() == 0 {
 		return "", fmt.Errorf("image: invalid cached artifact %s", artifact)
+	} else {
+		stage("cache")
 	}
+	stage("publish")
 	if old, err := os.Readlink(alias); err == nil && old == name {
 		return artifact, nil
 	}

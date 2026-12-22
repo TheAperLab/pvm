@@ -11,12 +11,12 @@
 set -euo pipefail
 
 PREFIX="${PREFIX:-/usr/local/bin}"
-ENV_DIR="/etc/pvm"
+ENV_DIR="${PVM_INSTALL_ENV_DIR:-/etc/pvm}"
 ENV_FILE="$ENV_DIR/pvm.env"
 STATE_ROOT="${PVM_STATE_ROOT:-/var/lib/pvm/state}"
 AUDIT_ROOT="${PVM_AUDIT_ROOT:-/var/lib/pvm/audit}"
 CGROUP_ROOT="${PVM_CGROUP_ROOT:-/var/lib/pvm/cgroup}"
-UNIT_DIR="/etc/systemd/system"
+UNIT_DIR="${PVM_INSTALL_UNIT_DIR:-/etc/systemd/system}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 log()  { printf '\033[1;32m[install]\033[0m %s\n' "$*"; }
@@ -30,7 +30,7 @@ err()  { printf '\033[1;31m[error]\033[0m %s\n' "$*" >&2; }
 load_env_file() {
   [[ -f "$ENV_FILE" ]] || return 0
   local key val
-  while IFS='=' read -r key val; do
+  while IFS='=' read -r key val || [[ -n "$key" ]]; do
     key="${key//[[:space:]]/}"
     val="${val%\"}"; val="${val#\"}"; val="${val%\'}"; val="${val#\'}"
     case "$key" in
@@ -77,24 +77,26 @@ preflight() {
     log "disk space ok ($((avail_kb / 1024)) MiB free on /var/lib)"
   fi
 
-  # ports
-  local port
-  for port in 8080 3000; do
-    if command -v ss >/dev/null 2>&1; then
-      # Process substitution keeps the producer's exit status out of the
-      # pipefail verdict: with a plain `ss ... | grep -q`, grep exits after
-      # the first match, ss dies on SIGPIPE and a listening port could be
-      # misreported as free (CubeSandbox 8ca7ed6e class of bug).
-      if grep -q LISTEN <(ss -ltn "sport = :$port" 2>/dev/null); then
-        warn "port $port already in use — stop the listener or change the unit's -port flag"
-        ok=0
+  if [[ "${1:-install}" != upgrade ]]; then
+    # ports
+    local port
+    for port in 8080 3000; do
+      if command -v ss >/dev/null 2>&1; then
+        # Process substitution keeps the producer's exit status out of the
+        # pipefail verdict: with a plain `ss ... | grep -q`, grep exits after
+        # the first match, ss dies on SIGPIPE and a listening port could be
+        # misreported as free (CubeSandbox 8ca7ed6e class of bug).
+        if grep -q LISTEN <(ss -ltn "sport = :$port" 2>/dev/null); then
+          warn "port $port already in use — stop the listener or change the unit's -port flag"
+          ok=0
+        else
+          log "port $port free"
+        fi
       else
-        log "port $port free"
+        warn "ss not available; skipping port $port check"
       fi
-    else
-      warn "ss not available; skipping port $port check"
-    fi
-  done
+    done
+  fi
 
   # services must not run as root
   if id pvm >/dev/null 2>&1; then
@@ -184,6 +186,108 @@ do_install() {
   log "install complete: $PREFIX/agentpvm, $PREFIX/umlctl, $ENV_FILE"
 }
 
+# Upgrades stage the new binaries before replacing the installed release.
+# The backup includes the two units and the exact environment in use.
+publish_file() {
+  local source=$1 target=$2 mode=$3 tmp
+  tmp="$(mktemp "$(dirname "$target")/.pvm-upgrade.XXXXXX")"
+  if install -m "$mode" "$source" "$tmp" && mv -fT "$tmp" "$target"; then
+    return 0
+  fi
+  rm -f -- "$tmp"
+  return 1
+}
+
+restore_release() {
+  local backup=$1 unit
+  publish_file "$backup/agentpvm" "$PREFIX/agentpvm" 0755 || return
+  publish_file "$backup/umlctl" "$PREFIX/umlctl" 0755 || return
+  publish_file "$backup/pvm.env" "$ENV_FILE" 0600 || return
+  for unit in agentpvm-api.service agentpvm-webui.service; do
+    if [[ -f "$backup/$unit" ]]; then
+      publish_file "$backup/$unit" "$UNIT_DIR/$unit" 0644 || return
+    fi
+  done
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || return
+    while IFS= read -r unit; do
+      case "$unit" in
+        agentpvm-api.service|agentpvm-webui.service) systemctl restart "$unit" || return ;;
+      esac
+    done < "$backup/active-units"
+  fi
+}
+
+do_upgrade() (
+  need_root
+  for path in "$PREFIX/agentpvm" "$PREFIX/umlctl" "$ENV_FILE"; do
+    [[ -f "$path" ]] || { err "missing installed file $path"; exit 1; }
+  done
+  command -v go >/dev/null 2>&1 || { err "upgrade requires a Go toolchain to build the replacement binaries"; exit 1; }
+  umask 077
+  mkdir -p "$ENV_DIR/upgrades"
+  exec 9>"$ENV_DIR/upgrades/.lock"
+  flock -n 9 || { err "another PVM upgrade or rollback is active"; exit 1; }
+  load_env_file
+  preflight upgrade
+  local backup stage unit
+  backup="$(mktemp -d "$ENV_DIR/upgrades/$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")"
+  stage="$(mktemp -d)"
+  trap 'rm -rf -- "$stage"' EXIT
+  (cd "$REPO_ROOT" && CGO_ENABLED=0 go build -trimpath -o "$stage/" ./cmd/agentpvm ./cmd/umlctl)
+
+  cp -p -- "$PREFIX/agentpvm" "$PREFIX/umlctl" "$ENV_FILE" "$backup/"
+  : > "$backup/active-units"
+  for unit in agentpvm-api.service agentpvm-webui.service; do
+    if [[ -f "$UNIT_DIR/$unit" ]]; then
+      cp -p -- "$UNIT_DIR/$unit" "$backup/"
+    fi
+    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$unit"; then
+      echo "$unit" >> "$backup/active-units"
+    fi
+  done
+
+  # Preserve locally edited values and add defaults for newly available keys.
+  awk -F= '
+    FILENAME == ARGV[1] { if ($0 ~ /^[A-Z_][A-Z0-9_]*=/) present[$1]=1; print; next }
+    /^[A-Z_][A-Z0-9_]*=/ && !present[$1] && $1 != "API_SECRET" && $2 != "__GENERATE_ME__" { print }
+  ' "$ENV_FILE" "$REPO_ROOT/deploy/pvm.env.example" > "$stage/pvm.env"
+
+  # Preserve the original failure even if the rollback needs operator repair.
+  set -E
+  trap 'code=$?; trap - ERR; if restore_release "$backup"; then err "upgrade failed; previous release restored"; else err "upgrade failed; backup is at $backup"; fi; exit "$code"' ERR
+  publish_file "$stage/agentpvm" "$PREFIX/agentpvm" 0755
+  publish_file "$stage/umlctl" "$PREFIX/umlctl" 0755
+  publish_file "$stage/pvm.env" "$ENV_FILE" 0600
+  if command -v systemctl >/dev/null 2>&1; then
+    while IFS= read -r unit; do
+      systemctl restart "$unit"
+      systemctl is-active --quiet "$unit"
+    done < "$backup/active-units"
+  fi
+  trap - ERR
+  log "upgrade complete; rollback backup: $backup"
+)
+
+do_rollback() (
+  need_root
+  local backup
+  backup="$(realpath -e -- "${1:?backup directory required}")"
+  case "$backup" in
+    "$ENV_DIR/upgrades/"*) ;;
+    *) err "choose a backup under $ENV_DIR/upgrades"; exit 1 ;;
+  esac
+  exec 9>"$ENV_DIR/upgrades/.lock"
+  flock -n 9 || { err "another PVM upgrade or rollback is active"; exit 1; }
+  local file
+  for file in agentpvm umlctl pvm.env active-units; do
+    [[ -f "$backup/$file" ]] || { err "incomplete backup $backup"; exit 1; }
+  done
+  restore_release "$backup"
+  log "restored release from $backup"
+)
+
+
 # ----------------------------------------------------------------- uninstall
 do_uninstall() {
   need_root
@@ -226,11 +330,15 @@ Usage:
   PREFIX=/opt/pvm ./deploy/install.sh # custom install prefix
   ./deploy/install.sh --uninstall     # remove binaries and units (keeps /etc/pvm/pvm.env and state data)
   ./deploy/install.sh --docker        # print docker compose instructions
+  ./deploy/install.sh --upgrade       # stage, back up and restart active services
+  ./deploy/install.sh --rollback DIR  # restore a backup from the upgrade directory
   ./deploy/install.sh --help          # show this help
 EOF
 }
 
 case "${1:-}" in
+  --upgrade)   do_upgrade ;;
+  --rollback)  do_rollback "${2:-}" ;;
   --uninstall) do_uninstall ;;
   --docker)    do_docker ;;
   "")          do_install ;;

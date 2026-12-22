@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,36 @@ import (
 
 	"uml-container/internal/tarutil"
 )
+
+// GrowExt4 grows a private raw filesystem image before it is opened by UML.
+func GrowExt4(ctx context.Context, path string, size int64) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || size < info.Size() || size%4096 != 0 {
+		return fmt.Errorf("rootfs size must be a multiple of 4096 bytes and must not shrink the base")
+	}
+	if size == info.Size() {
+		return nil
+	}
+	var magic [2]byte
+	if _, err := f.ReadAt(magic[:], 1024+56); err != nil || binary.LittleEndian.Uint16(magic[:]) != 0xef53 {
+		return fmt.Errorf("rootfs expansion requires an ext4 image")
+	}
+	if err := f.Truncate(size); err != nil {
+		return err
+	}
+	if output, err := exec.CommandContext(ctx, "resize2fs", path).CombinedOutput(); err != nil {
+		return fmt.Errorf("resize private ext4 rootfs: %w: %s", err, output)
+	}
+	return f.Sync()
+}
 
 // IsCachedRootfs reports whether path names an immutable OCI artifact.
 func IsCachedRootfs(path string) bool {
@@ -83,6 +114,11 @@ func (r *rootfsReader) Read(p []byte) (int, error) {
 // buildRootfs streams the flattened OCI archive through the same hardened
 // extractor used by snapshot imports, then builds ext4 without a loop device.
 func buildRootfs(ctx context.Context, store, artifact string, export func(io.Writer) error) error {
+	return buildRootfsProgress(ctx, store, artifact, func(string) {}, export)
+}
+
+func buildRootfsProgress(ctx context.Context, store, artifact string, stageProgress func(string), export func(io.Writer) error) error {
+	stageProgress("extract")
 	const minimumSize int64 = 500 << 20
 	if err := checkDiskHeadroom(store, minimumSize); err != nil {
 		return err
@@ -144,6 +180,7 @@ func buildRootfs(ctx context.Context, store, artifact string, export func(io.Wri
 	if err != nil {
 		return err
 	}
+	stageProgress("format")
 	if ext4TarSupported() {
 		err = mkfsRootfsFromTar(ctx, tmp, stage, entries)
 	} else {

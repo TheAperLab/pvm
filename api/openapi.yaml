@@ -1088,9 +1088,19 @@ paths:
     get:
       tags: [templates]
       summary: List templates
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0 } }
       responses:
         "200":
           description: Template list
+          headers:
+            X-Total-Count:
+              description: Total number of templates when pagination is requested
+              schema: { type: integer }
+            X-Next-Offset:
+              description: Offset of the next page, when available
+              schema: { type: integer }
           content:
             application/json:
               schema:
@@ -1117,6 +1127,104 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Template" }
         "400": { $ref: "#/components/responses/BadRequest" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/tasks/{id}/mcp:
+    post:
+      summary: Call the optional read-only task MCP gateway
+      parameters: [{ $ref: "#/components/parameters/IdPath" }]
+      responses:
+        "200": { description: JSON-RPC result or error }
+        "202": { description: Notification accepted }
+        "403": { description: Origin denied }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/tasks/{id}/live-volumes:
+    get:
+      summary: List guest-attested live mounts using the master API key
+      parameters: [{ $ref: "#/components/parameters/IdPath" }]
+      responses:
+        "200": { $ref: "#/components/responses/OkJson" }
+
+  /api/tasks/{id}/live-volumes/{volume}:
+    parameters:
+      - { $ref: "#/components/parameters/IdPath" }
+      - { name: volume, in: path, required: true, schema: { type: string } }
+    put:
+      summary: Mount a configured NFSv4 export using the master API key
+      parameters:
+        - { name: readOnly, in: query, schema: { type: boolean, default: true } }
+      responses:
+        "200": { $ref: "#/components/responses/OkJson" }
+        "409": { $ref: "#/components/responses/Conflict" }
+    delete:
+      summary: Unmount the live NFSv4 export using the master API key
+      responses:
+        "200": { $ref: "#/components/responses/OkJson" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/storage/s3/{volume}:
+    get:
+      summary: Issue a five-minute HTTPS object read URL using the master API key
+      parameters:
+        - { name: volume, in: path, required: true, schema: { type: string } }
+        - { name: key, in: query, required: true, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/OkJson" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/cluster:
+    get:
+      summary: List cluster nodes and jobs using the master API key
+      responses:
+        "200": { $ref: "#/components/responses/OkJson" }
+
+  /api/cluster/jobs:
+    post:
+      summary: Queue a sandbox on a compatible worker
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [template, cpu, memoryMB]
+              properties:
+                template: { type: string }
+                cpu: { type: integer, minimum: 1, maximum: 64 }
+                memoryMB: { type: integer, minimum: 64, maximum: 65536 }
+      responses:
+        "202": { description: Job queued }
+        "400": { $ref: "#/components/responses/BadRequest" }
+
+  /api/cluster/jobs/{id}/{action}:
+    post:
+      summary: Request a filesystem checkpoint or manage cluster placement
+      parameters:
+        - { $ref: "#/components/parameters/IdPath" }
+        - name: action
+          in: path
+          required: true
+          schema: { type: string, enum: [backup, park, resume, recover, forget] }
+      responses:
+        "202": { description: Action accepted }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/cluster/nodes/{id}:
+    put:
+      summary: Drain a worker or confirm that an offline worker has been fenced
+      parameters: [{ $ref: "#/components/parameters/IdPath" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                drain: { type: boolean }
+                fenced: { type: boolean }
+      responses:
+        "202": { description: Node disposition updated }
         "409": { $ref: "#/components/responses/Conflict" }
 
   /api/templates/{id}:
@@ -1507,6 +1615,11 @@ paths:
                 timeout: { type: integer, description: "Omitted uses the default. Zero expires immediately. -1 has no deadline. Positive values are seconds." }
                 cpuCount: { type: integer, minimum: 1 }
                 memoryMB: { type: integer, minimum: 1 }
+                rootfsSize: { type: string, example: "2Gi" }
+                restartPolicy: { type: string, enum: [never, on-failure] }
+                restartLimit: { type: integer, minimum: 0, maximum: 20 }
+                postStart: { type: string }
+                preStop: { type: string }
                 autoPause: { type: boolean }
                 mcp: { type: object, additionalProperties: true, nullable: true, description: "Opaque MCP server config, persisted verbatim for a guest-side gateway launcher" }
       responses:
@@ -1557,6 +1670,11 @@ paths:
                 metadata: { type: object, additionalProperties: { type: string } }
                 cpuCount: { type: integer, minimum: 1 }
                 memoryMB: { type: integer, minimum: 1 }
+                rootfsSize: { type: string, example: "2Gi" }
+                restartPolicy: { type: string, enum: [never, on-failure] }
+                restartLimit: { type: integer, minimum: 0, maximum: 20 }
+                postStart: { type: string }
+                preStop: { type: string }
                 autoPause: { type: boolean }
                 autoPauseMemory: { type: boolean, const: true }
                 mcp: { type: object, additionalProperties: true }
@@ -2239,6 +2357,9 @@ components:
     BuildProgress:
       type: object
       properties:
+        build_id: { type: string }
+        started_at: { type: string, format: date-time }
+        failed_phase: { type: string }
         phase: { type: string, enum: [queued, pull, extract, mkfs, copy, done, failed] }
         pct: { type: integer, minimum: 0, maximum: 100 }
         log_tail: { type: string }
@@ -2279,6 +2400,9 @@ components:
     Sandbox:
       type: object
       properties:
+        diskSizeMB: { type: integer }
+        restartAttempts: { type: integer }
+        restartAt: { type: string, format: date-time }
         sandboxID: { type: string }
         templateID: { type: string }
         clientID: { type: string }

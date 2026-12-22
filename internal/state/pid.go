@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"syscall"
 )
 
 // MetaPIDStart is the ContainerState.Metadata key holding the recorded
@@ -100,4 +101,38 @@ func PIDIdentityOK(st *ContainerState) bool {
 		return true // legacy state: existence is all we know
 	}
 	return recorded == live
+}
+
+// VolumeBinding records the external storage a task booted with.
+type VolumeBinding struct {
+	ID        string `json:"id"`
+	Driver    string `json:"driver"`
+	HostPath  string `json:"host_path"`
+	GuestPath string `json:"guest_path"`
+	ReadOnly  bool   `json:"read_only"`
+	Device    uint64 `json:"device"`
+	Inode     uint64 `json:"inode"`
+}
+
+func InspectVolume(id, driver, host, guest string, readonly bool) (VolumeBinding, error) {
+	var stat syscall.Stat_t
+	if err := syscall.Stat(host, &stat); err != nil {
+		return VolumeBinding{}, fmt.Errorf("volume %q: %w", id, err)
+	}
+	return VolumeBinding{ID: id, Driver: driver, HostPath: host, GuestPath: guest,
+		ReadOnly: readonly, Device: uint64(stat.Dev), Inode: stat.Ino}, nil
+}
+
+// VerifyVolumeBindings refuses to restore onto a missing or replaced export.
+func VerifyVolumeBindings(bindings []VolumeBinding) error {
+	for _, b := range bindings {
+		current, err := InspectVolume(b.ID, b.Driver, b.HostPath, b.GuestPath, b.ReadOnly)
+		if err != nil {
+			return err
+		}
+		if current != b {
+			return fmt.Errorf("volume %q has changed identity", b.ID)
+		}
+	}
+	return nil
 }

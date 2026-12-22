@@ -135,6 +135,9 @@ func (m *Manager) Resume(taskID string) error {
 	if st.Status != state.StatusSuspended {
 		return state.ErrInvalidTransition
 	}
+	if err := state.VerifyVolumeBindings(st.VolumeBindings); err != nil {
+		return fmt.Errorf("lifecycle: resume %s: %w", taskID, err)
+	}
 	// Re-reserve the paused task's memory quota BEFORE touching the runtime:
 	// a refusal (ErrQuotaExceeded) must leave the task suspended and frozen,
 	// not thawed-but-unaccounted. A task that never went through the pool

@@ -1,0 +1,19 @@
+image:
+  repository: ""
+  tag: ""
+apiSecretName: ""
+apiSecretKey: API_SECRET
+controller:
+  # The PVC holds templates and built images.
+  existingClaim: ""
+cluster:
+  # RWX claim with working cross-node flock and directory fsync.
+  existingClaim: ""
+workers:
+  replicas: 0
+  partition: 0
+  slots: 2
+  kernelPath: /opt/picovm/linux
+  nodeSelector: {}
+  storageClass: ""
+  storageSize: 20Gi

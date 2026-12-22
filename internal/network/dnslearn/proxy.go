@@ -152,7 +152,6 @@ func (p *Proxy) serve() {
 // verbatim. Any failure drops the query — the stub resolver retransmits.
 func (p *Proxy) forward(query []byte, client *net.UDPAddr) {
 	defer func() { <-p.inFlight }()
-	qname, qok := firstQuestionName(query)
 	conn, err := net.DialTimeout("udp", p.upstream, upstreamTimeout)
 	if err != nil {
 		return // upstream unreachable
@@ -175,7 +174,7 @@ func (p *Proxy) forward(query []byte, client *net.UDPAddr) {
 		binary.BigEndian.Uint16(resp[:2]) != binary.BigEndian.Uint16(query[:2]) {
 		return
 	}
-	if qok {
+	if qname, ok := responseQuestion(query, resp); ok {
 		if ips, ttl, ok := parseAResponse(resp); ok && len(ips) > 0 {
 			p.learner.ProcessResponse(qname, ips, ttl)
 		}
@@ -197,17 +196,28 @@ func (p *Proxy) Close() {
 // the docker stack); using its dnsmessage parser avoids a new heavy dep
 // (miekg/dns) for the handful of message types we touch.
 
-// firstQuestionName extracts the question name of a DNS query message.
-func firstQuestionName(msg []byte) (string, bool) {
-	var parser dnsmessage.Parser
-	if _, err := parser.Start(msg); err != nil {
+// responseQuestion limits learning to successful replies for the exact question.
+func responseQuestion(query, answer []byte) (string, bool) {
+	var q, a dnsmessage.Parser
+	qh, err := q.Start(query)
+	if err != nil || qh.Response {
 		return "", false
 	}
-	q, err := parser.Question()
-	if err != nil {
+	ah, err := a.Start(answer)
+	if err != nil || !ah.Response || ah.Truncated || ah.RCode != dnsmessage.RCodeSuccess || qh.ID != ah.ID {
 		return "", false
 	}
-	return q.Name.String(), true
+	qq, err := q.Question()
+	if err != nil || qq.Class != dnsmessage.ClassINET || qq.Type != dnsmessage.TypeA {
+		return "", false
+	}
+	aq, err := a.Question()
+	if err != nil || !strings.EqualFold(qq.Name.String(), aq.Name.String()) || qq.Type != aq.Type || qq.Class != aq.Class {
+		return "", false
+	}
+	_, qerr := q.Question()
+	_, aerr := a.Question()
+	return qq.Name.String(), qerr == dnsmessage.ErrSectionDone && aerr == dnsmessage.ErrSectionDone
 }
 
 // parseAResponse extracts the A-record answers of a DNS response: the IPs
@@ -304,8 +314,8 @@ func queryA(upstream, domain string) (ips []net.IP, minTTL uint32, err error) {
 	}
 	resp := buf[:n]
 	// Basic spoof hygiene: the response must answer OUR query id.
-	if len(resp) < 2 || binary.BigEndian.Uint16(resp[:2]) != id {
-		return nil, 0, fmt.Errorf("dnslearn: upstream response id mismatch")
+	if _, ok := responseQuestion(query, resp); !ok {
+		return nil, 0, fmt.Errorf("dnslearn: upstream response does not match the question")
 	}
 	ips, minTTL, ok := parseAResponse(resp)
 	if !ok {

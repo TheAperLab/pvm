@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -177,6 +178,19 @@ func New(cfg Config) (*Learner, error) {
 	up, err := normalizeUpstream(cfg.Upstream)
 	if err != nil {
 		return nil, err
+	}
+	if configured := strings.TrimSpace(os.Getenv("PVM_DNS_UPSTREAMS")); configured != "" {
+		approved := false
+		for _, entry := range strings.Split(configured, ",") {
+			host, err := normalizeUpstream(strings.TrimSpace(entry))
+			if err != nil || strings.TrimSpace(entry) == "" {
+				return nil, fmt.Errorf("dnslearn: invalid PVM_DNS_UPSTREAMS entry")
+			}
+			approved = approved || host == up
+		}
+		if !approved {
+			return nil, fmt.Errorf("dnslearn: upstream %s is not approved", up)
+		}
 	}
 	l.upstream = up
 	for _, d := range cfg.AllowDomains {

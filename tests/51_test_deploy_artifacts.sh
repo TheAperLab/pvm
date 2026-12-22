@@ -44,4 +44,62 @@ for route in "/api/identity" "/api/incidents" "/metrics" "/healthz" "/version" "
     grep -q "$route" api/openapi.yaml || fail "openapi missing $route"
 done
 
+echo "--- 7. systemd upgrade and rollback use staged binaries and preserve config"
+(
+    stage=$(mktemp -d)
+    trap 'rm -rf "$stage"' EXIT
+    mkdir -p "$stage"/{etc,bin,tools,units}
+    export PREFIX="$stage/bin" PVM_INSTALL_ENV_DIR="$stage/etc" PVM_INSTALL_UNIT_DIR="$stage/units"
+    export PATH="$stage/tools:$PATH"
+    export PVM_TEST_RESTART_FAILURE="$stage/restart-failure"
+    for bin in agentpvm umlctl; do
+        printf 'old-%s\n' "$bin" > "$PREFIX/$bin"
+    done
+    printf 'API_SECRET=keep-test-key\nPVM_STATE_ROOT=/example/state' > "$PVM_INSTALL_ENV_DIR/pvm.env"
+    cat >"$stage/tools/id" <<'EOF'
+#!/usr/bin/env bash
+echo 0
+EOF
+    cat >"$stage/tools/ss" <<'EOF'
+#!/usr/bin/env bash
+echo LISTEN
+EOF
+    cat >"$stage/tools/df" <<'EOF'
+#!/usr/bin/env bash
+echo "Filesystem 1024-blocks Used Available Capacity Mounted"
+echo "mock 4194304 0 4194304 0% /var/lib"
+EOF
+    cat >"$stage/tools/go" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+if [[ "$1" == version ]]; then
+    echo 'go version go1.23.12 linux/arm64'
+    exit 0
+fi
+while [[ "$1" != -o ]]; do shift; done
+out=$2
+for bin in agentpvm umlctl; do printf 'new-%s\n' "$bin" > "$out/$bin"; done
+EOF
+    cat >"$stage/tools/systemctl" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1" == restart && -f "$PVM_TEST_RESTART_FAILURE" ]]; then
+    rm "$PVM_TEST_RESTART_FAILURE"
+    exit 1
+fi
+EOF
+    chmod +x "$stage/tools/"*
+    bash deploy/install.sh --upgrade
+    grep -qx new-agentpvm "$PREFIX/agentpvm"
+    grep -qx API_SECRET=keep-test-key "$PVM_INSTALL_ENV_DIR/pvm.env"
+    grep -qx PVM_STATE_ROOT=/example/state "$PVM_INSTALL_ENV_DIR/pvm.env"
+    grep -qx PVM_AUDIT_ROOT=/var/lib/pvm/audit "$PVM_INSTALL_ENV_DIR/pvm.env"
+    backups=("$PVM_INSTALL_ENV_DIR"/upgrades/*/)
+    bash deploy/install.sh --rollback "${backups[0]}"
+    grep -qx old-agentpvm "$PREFIX/agentpvm"
+    touch "$PVM_TEST_RESTART_FAILURE"
+    if bash deploy/install.sh --upgrade; then
+        fail "failed service restart must fail the upgrade"
+    fi
+    grep -qx old-agentpvm "$PREFIX/agentpvm"
+)
 echo "✅ 51 deploy artifacts suite passed"

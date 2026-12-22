@@ -1,0 +1,200 @@
+{{- $name := printf "%s-picovm" (.Release.Name | trunc 40 | trimSuffix "-") -}}
+{{- $image := printf "%s:%s" (required "image.repository is required" .Values.image.repository) (required "image.tag is required" .Values.image.tag) -}}
+{{- $secret := required "apiSecretName is required" .Values.apiSecretName -}}
+{{- $controllerClaim := required "controller.existingClaim is required" .Values.controller.existingClaim -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+spec:
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: controller
+  ports:
+    - name: http
+      port: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: controller
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: controller
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 2000
+      containers:
+        - name: api
+          image: {{ $image | quote }}
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          args: ["api", "-port", "8080"]
+          env:
+            - name: API_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret | quote }}
+                  key: {{ .Values.apiSecretKey | quote }}
+            {{- if .Values.cluster.existingClaim }}
+            - name: PVM_CLUSTER_ROOT
+              value: /cluster
+            {{- end }}
+            - name: PVM_STATE_ROOT
+              value: /var/lib/uml-container/state
+            - name: PVM_TEMPLATE_ROOT
+              value: /var/lib/uml-container/templates
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/uml-container
+            {{- if .Values.cluster.existingClaim }}
+            - name: cluster
+              mountPath: /cluster
+            {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ $controllerClaim | quote }}
+        {{- if .Values.cluster.existingClaim }}
+        - name: cluster
+          persistentVolumeClaim:
+            claimName: {{ .Values.cluster.existingClaim | quote }}
+        {{- end }}
+{{- if gt (int .Values.workers.replicas) 0 }}
+{{- $clusterClaim := required "cluster.existingClaim is required for UML workers" .Values.cluster.existingClaim }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-workers
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: worker
+  ports:
+    - name: http
+      port: 8080
+    - name: envd-http
+      port: 49983
+    - name: envd-ws
+      port: 49982
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}-workers
+spec:
+  serviceName: {{ $name }}-workers
+  replicas: {{ .Values.workers.replicas }}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      partition: {{ .Values.workers.partition }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: worker
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 2000
+      {{- with .Values.workers.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: worker
+          image: {{ $image | quote }}
+          args: ["api", "-port", "8080"]
+          securityContext:
+            privileged: true
+            runAsUser: 0
+          env:
+            - name: API_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret | quote }}
+                  key: {{ .Values.apiSecretKey | quote }}
+            - name: PVM_CLUSTER_ROOT
+              value: /cluster
+            - name: PVM_CLUSTER_WORKER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: PVM_CLUSTER_SLOTS
+              value: {{ .Values.workers.slots | quote }}
+            - name: PVM_KERNEL
+              value: /pvm-kernel
+            - name: PVM_STATE_ROOT
+              value: /var/lib/uml-container/state
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: envd-http
+              containerPort: 49983
+            - name: envd-ws
+              containerPort: 49982
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/uml-container
+            - name: cluster
+              mountPath: /cluster
+            - name: kernel
+              mountPath: /pvm-kernel
+              readOnly: true
+            - name: cgroup
+              mountPath: /sys/fs/cgroup
+      volumes:
+        - name: cluster
+          persistentVolumeClaim:
+            claimName: {{ $clusterClaim | quote }}
+        - name: kernel
+          hostPath:
+            path: {{ .Values.workers.kernelPath | quote }}
+            type: File
+        - name: cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+            type: Directory
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if .Values.workers.storageClass }}
+        storageClassName: {{ .Values.workers.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.workers.storageSize | quote }}
+{{- end }}

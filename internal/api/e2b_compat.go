@@ -24,6 +24,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -122,6 +123,9 @@ type e2bSandboxInfoView struct {
 	State           string            `json:"state"`
 	CPUCount        int               `json:"cpuCount"`
 	MemoryMB        int64             `json:"memoryMB"`
+	DiskSizeMB      int64             `json:"diskSizeMB,omitempty"`
+	RestartAttempts int               `json:"restartAttempts,omitempty"`
+	RestartAt       *time.Time        `json:"restartAt,omitempty"`
 	Lifecycle       *e2bLifecycleView `json:"lifecycle,omitempty"`
 }
 
@@ -172,6 +176,11 @@ func buildE2BSandboxInfo(st *state.ContainerState) e2bSandboxInfoView {
 	if endAt.IsZero() {
 		endAt = e2bNeverEndAt
 	}
+	var restartAt *time.Time
+	if !st.RestartAt.IsZero() {
+		at := st.RestartAt
+		restartAt = &at
+	}
 	lc := &e2bLifecycleView{AutoResume: st.AutoResume}
 	if st.AutoResume {
 		lc.OnTimeout = "pause"
@@ -179,18 +188,21 @@ func buildE2BSandboxInfo(st *state.ContainerState) e2bSandboxInfoView {
 		lc.OnTimeout = "kill"
 	}
 	return e2bSandboxInfoView{
-		SandboxID:   st.ID,
-		TemplateID:  sandboxTemplateID(st),
-		Alias:       st.TemplateAlias,
-		ClientID:    "",
-		Metadata:    sandboxMetadata(st.Metadata),
-		EnvdVersion: envdCompatVersion(),
-		StartedAt:   st.StartedAt,
-		EndAt:       endAt,
-		State:       e2bSandboxState(st),
-		Lifecycle:   lc,
-		CPUCount:    st.CPUCount,
-		MemoryMB:    st.MemoryMB,
+		SandboxID:       st.ID,
+		TemplateID:      sandboxTemplateID(st),
+		Alias:           st.TemplateAlias,
+		ClientID:        "",
+		Metadata:        sandboxMetadata(st.Metadata),
+		EnvdVersion:     envdCompatVersion(),
+		StartedAt:       st.StartedAt,
+		EndAt:           endAt,
+		State:           e2bSandboxState(st),
+		Lifecycle:       lc,
+		CPUCount:        st.CPUCount,
+		MemoryMB:        st.MemoryMB,
+		DiskSizeMB:      st.DiskSizeBytes >> 20,
+		RestartAttempts: st.RestartAttempts,
+		RestartAt:       restartAt,
 	}
 }
 
@@ -328,6 +340,22 @@ func registerE2BCompat(e *echo.Echo, reg *KeyRegistry, autoMgr *lifecycle.Manage
 		if cpu < 1 || cpu > 1024 || mem < 1 || mem > 1<<20 {
 			return e2bError(c, http.StatusBadRequest, errors.New("invalid CPU or memory size"))
 		}
+		if req.RestartPolicy != "" && req.RestartPolicy != "never" && req.RestartPolicy != "on-failure" {
+			return e2bError(c, http.StatusBadRequest, errors.New("restartPolicy must be never or on-failure"))
+		}
+		if req.RestartLimit < 0 || req.RestartLimit > 20 || len(req.PostStart) > 8192 || len(req.PreStop) > 8192 {
+			return e2bError(c, http.StatusBadRequest, errors.New("invalid restart limit or lifecycle hook"))
+		}
+		if req.RestartPolicy == "on-failure" && req.RestartLimit == 0 {
+			req.RestartLimit = 3
+		}
+		var diskBytes int64
+		if size := cmp.Or(req.RootfsSize, req.RootfsSizeLegacy); size != "" {
+			diskBytes, err = config.ParseMemory(strings.TrimSuffix(size, "i"))
+			if err != nil || diskBytes <= 0 || diskBytes > 1<<50 || diskBytes%4096 != 0 {
+				return e2bError(c, http.StatusBadRequest, errors.New("rootfsSize must be a positive aligned size, for example 2Gi"))
+			}
+		}
 		base, templateID, alias, err := resolveE2BTemplate(templates, req.TemplateID)
 		if err != nil {
 			code := http.StatusBadRequest
@@ -343,6 +371,8 @@ func registerE2BCompat(e *echo.Echo, reg *KeyRegistry, autoMgr *lifecycle.Manage
 			MCP: mcpJSON, CPUCount: cpu, MemoryMB: mem,
 			Caller: contextString(c, "actor"), Tenant: contextString(c, "tenant"),
 			AutoResume: req.AutoPause, E2BAutoPause: req.AutoPause,
+			DiskSizeBytes: diskBytes, RestartPolicy: req.RestartPolicy, RestartLimit: req.RestartLimit,
+			PostStart: req.PostStart, PreStop: req.PreStop,
 		}
 		created, err := bootE2BSandbox(c.Request().Context(), autoMgr, base, &st, idleFor, neverExpire)
 		if err != nil {
@@ -418,6 +448,7 @@ func registerE2BCompat(e *echo.Echo, reg *KeyRegistry, autoMgr *lifecycle.Manage
 			return e2bError(c, http.StatusInternalServerError, err)
 		}
 		if state.PIDIdentityOK(st) {
+			runPreStop(c.Request().Context(), st)
 			if proc, perr := os.FindProcess(st.PID); perr == nil {
 				if belongs, _ := ProcBelongsToContainer(st.PID, id); belongs {
 					if killErr := proc.Kill(); killErr != nil && killErr.Error() != "os: process already finished" {
@@ -438,6 +469,8 @@ func registerE2BCompat(e *echo.Echo, reg *KeyRegistry, autoMgr *lifecycle.Manage
 				"message": fmt.Sprintf("failed to remove sandbox directory: %v", err),
 			})
 		}
+		taskActivity.Delete(id)
+		queueLifecycleDeletion(id, st)
 		return c.JSON(http.StatusOK, map[string]string{"message": "killed"})
 	}, auth)
 
@@ -647,14 +680,20 @@ func teardownBootedSandbox(mgr *container.Manager, id string, b *container.Boote
 }
 
 type e2bCreateRequest struct {
-	TemplateID      string            `json:"templateID"`
-	Metadata        map[string]string `json:"metadata"`
-	Timeout         *int              `json:"timeout"`
-	CPUCount        *int              `json:"cpuCount"`
-	MemoryMB        *int64            `json:"memoryMB"`
-	AutoPause       bool              `json:"autoPause"`
-	AutoPauseMemory *bool             `json:"autoPauseMemory"`
-	MCP             json.RawMessage   `json:"mcp"`
+	TemplateID       string            `json:"templateID"`
+	Metadata         map[string]string `json:"metadata"`
+	Timeout          *int              `json:"timeout"`
+	CPUCount         *int              `json:"cpuCount"`
+	MemoryMB         *int64            `json:"memoryMB"`
+	AutoPause        bool              `json:"autoPause"`
+	AutoPauseMemory  *bool             `json:"autoPauseMemory"`
+	MCP              json.RawMessage   `json:"mcp"`
+	RootfsSize       string            `json:"rootfsSize"`
+	RootfsSizeLegacy string            `json:"rootfs_size"`
+	RestartPolicy    string            `json:"restartPolicy"`
+	RestartLimit     int               `json:"restartLimit"`
+	PostStart        string            `json:"postStart"`
+	PreStop          string            `json:"preStop"`
 }
 
 func e2bError(c echo.Context, status int, err error) error {
@@ -797,7 +836,10 @@ func resolveE2BTemplate(store *template.Store, id string) (rootfs, templateID, a
 }
 
 func bootE2BSandbox(ctx context.Context, autoMgr *lifecycle.Manager, base string, options *state.ContainerState, idleFor time.Duration, neverExpire bool) (*state.ContainerState, error) {
-	id := "sbx" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	id := options.ID
+	if id == "" {
+		id = "sbx" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	}
 	dir, err := state.ContainerDir(id)
 	if err != nil {
 		return nil, err
@@ -825,18 +867,23 @@ func bootE2BSandbox(ctx context.Context, autoMgr *lifecycle.Manager, base string
 	if err := image.CloneRootfs(ctx, base, disk); err != nil {
 		return nil, err
 	}
+	if options.DiskSizeBytes > 0 {
+		if err := image.GrowExt4(ctx, disk, options.DiskSizeBytes); err != nil {
+			return nil, err
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	mgr := container.NewManager(nil)
 	mgr.Autopause = autoMgr
-	cfg := &config.ContainerConfig{
-		ID: id, Name: id, Rootfs: disk, Kernel: "./bin/linux", Init: "/init.sh",
-		Memory:      strconv.FormatInt(options.MemoryMB, 10) + "M",
-		MemoryBytes: options.MemoryMB << 20, CPU: options.CPUCount,
-	}
+	cfg := e2bBootConfig(id, disk, options)
 	b, err := mgr.Boot(context.WithoutCancel(ctx), cfg)
 	if err != nil {
+		return nil, err
+	}
+	if err := container.RunPostStartHook(ctx, id, options.PostStart); err != nil {
+		teardownBootedSandbox(mgr, id, b)
 		return nil, err
 	}
 	st, err := state.LoadState(id)
@@ -857,6 +904,11 @@ func bootE2BSandbox(ctx context.Context, autoMgr *lifecycle.Manager, base string
 		st.MCP, st.Tenant, st.Caller = options.MCP, options.Tenant, options.Caller
 		st.AutoResume, st.E2BAutoPause = options.AutoResume, options.E2BAutoPause
 		st.E2BSandbox = true
+		st.RestartPolicy, st.RestartLimit = options.RestartPolicy, options.RestartLimit
+		st.PostStart, st.PreStop = options.PostStart, options.PreStop
+		if info, statErr := os.Stat(disk); statErr == nil {
+			st.DiskSizeBytes = info.Size()
+		}
 		if !neverExpire {
 			st.Deadline = time.Now().UTC().Add(idleFor)
 		}
@@ -869,6 +921,13 @@ func bootE2BSandbox(ctx context.Context, autoMgr *lifecycle.Manager, base string
 	keep = true
 	go func() { _ = mgr.WaitExit(id, b) }()
 	return st, nil
+}
+
+func e2bBootConfig(id, disk string, options *state.ContainerState) *config.ContainerConfig {
+	return &config.ContainerConfig{
+		ID: id, Name: id, Rootfs: disk, Kernel: cmp.Or(os.Getenv("PVM_KERNEL"), "./bin/linux"), Init: "/init.sh",
+		Memory: strconv.FormatInt(options.MemoryMB, 10) + "M", MemoryBytes: options.MemoryMB << 20, CPU: options.CPUCount,
+	}
 }
 
 func forkE2BSandbox(autoMgr *lifecycle.Manager) echo.HandlerFunc {
@@ -960,6 +1019,7 @@ func forkE2BSandbox(autoMgr *lifecycle.Manager) echo.HandlerFunc {
 			Caller: contextString(c, "actor"), CPUCount: st.CPUCount, MemoryMB: st.MemoryMB,
 			Metadata: sandboxMetadata(st.Metadata), MCP: st.MCP,
 			AutoResume: st.AutoResume, E2BAutoPause: st.E2BAutoPause,
+			RestartPolicy: st.RestartPolicy, RestartLimit: st.RestartLimit, PostStart: st.PostStart, PreStop: st.PreStop,
 		}
 		results := make([]result, 0, count)
 		for range count {

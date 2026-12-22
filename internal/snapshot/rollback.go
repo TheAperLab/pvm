@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -83,6 +84,7 @@ func RollbackWithForce(taskID, snapshotID string, force bool) error {
 	// unless the caller explicitly forces the rollback.
 	snapStateBytes, snapStateErr := os.ReadFile(filepath.Join(targetSnapDir, "state.json"))
 	snapSpecFP := ""
+	var snapBindings []state.VolumeBinding
 	switch {
 	case snapStateErr != nil:
 		if !force {
@@ -98,6 +100,7 @@ func RollbackWithForce(taskID, snapshotID string, force bool) error {
 			// Legacy snapshots (predating SpecFP) parse fine but record an
 			// empty fingerprint — only this case skips the guard below.
 			snapSpecFP = probe.SpecFP
+			snapBindings = probe.VolumeBindings
 		}
 	}
 	// The CURRENT state must load too: its load error was previously
@@ -111,6 +114,17 @@ func RollbackWithForce(taskID, snapshotID string, force bool) error {
 			return fmt.Errorf("snapshot: failed to load current state: %w (retry with force)", curStateErr)
 		}
 		currentState = nil
+	}
+	// Older snapshots lacked fingerprints. Preserve the bindings already
+	// recorded for the task when rolling back to those snapshots.
+	if len(snapBindings) == 0 && currentState != nil {
+		snapBindings = currentState.VolumeBindings
+	}
+	if err := state.VerifyVolumeBindings(snapBindings); err != nil {
+		return fmt.Errorf("snapshot: restore external volumes: %w", err)
+	}
+	if len(snapBindings) > 0 && currentState != nil && !slices.Equal(snapBindings, currentState.VolumeBindings) {
+		return fmt.Errorf("snapshot: external volume bindings differ from the task")
 	}
 	if !force && snapSpecFP != "" && currentState != nil && currentState.SpecFP != "" && snapSpecFP != currentState.SpecFP {
 		return fmt.Errorf("%w: snapshot spec %q != current spec %q (retry with force)", ErrSpecMismatch, snapSpecFP, currentState.SpecFP)
@@ -219,6 +233,7 @@ func RollbackWithForce(taskID, snapshotID string, force bool) error {
 	}
 
 	now := time.Now().UTC()
+	targetState.VolumeBindings = snapBindings
 	targetState.ID = taskID
 	targetState.Name = taskID
 	targetState.Status = targetStatus

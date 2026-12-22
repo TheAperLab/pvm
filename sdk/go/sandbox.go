@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
 )
 
 // NeverTimeout is the -1 sentinel: the sandbox is never reclaimed on idle.
@@ -29,6 +30,9 @@ type SandboxInfo struct {
 	EnvdAccessToken string            `json:"envdAccessToken,omitempty"`
 	StartedAt       string            `json:"startedAt,omitempty"`
 	EndAt           string            `json:"endAt,omitempty"`
+	DiskSizeMB      int64             `json:"diskSizeMB,omitempty"`
+	RestartAttempts int               `json:"restartAttempts,omitempty"`
+	RestartAt       *time.Time        `json:"restartAt,omitempty"`
 }
 
 // CreateSandboxOptions controls sandbox creation.
@@ -40,11 +44,16 @@ type CreateSandboxOptions struct {
 	// default, NeverTimeout (-1) = never, N>0 = idle TTL seconds.
 	TimeoutSeconds int
 	// Timeout, when set, overrides TimeoutSeconds and can express zero.
-	Timeout   *int
-	Metadata  map[string]string
-	CPUCount  *int
-	MemoryMB  *int64
-	AutoPause bool
+	Timeout       *int
+	Metadata      map[string]string
+	CPUCount      *int
+	MemoryMB      *int64
+	AutoPause     bool
+	RootfsSize    string
+	RestartPolicy string
+	RestartLimit  int
+	PostStart     string
+	PreStop       string
 }
 
 // ListSandboxes lists sandboxes visible to the API key.
@@ -82,14 +91,21 @@ func (c *Client) createSandbox(ctx context.Context, path string, opts CreateSand
 		return nil, fmt.Errorf("sdk: sandbox timeout %d is invalid (must be 0, %d (NeverTimeout), or positive seconds)", *timeout, NeverTimeout)
 	}
 	body := struct {
-		TemplateID string            `json:"templateID"`
-		Timeout    *int              `json:"timeout,omitempty"`
-		Metadata   map[string]string `json:"metadata,omitempty"`
-		CPUCount   *int              `json:"cpuCount,omitempty"`
-		MemoryMB   *int64            `json:"memoryMB,omitempty"`
-		AutoPause  bool              `json:"autoPause,omitempty"`
+		TemplateID    string            `json:"templateID"`
+		Timeout       *int              `json:"timeout,omitempty"`
+		Metadata      map[string]string `json:"metadata,omitempty"`
+		CPUCount      *int              `json:"cpuCount,omitempty"`
+		MemoryMB      *int64            `json:"memoryMB,omitempty"`
+		RootfsSize    string            `json:"rootfsSize,omitempty"`
+		RestartPolicy string            `json:"restartPolicy,omitempty"`
+		RestartLimit  int               `json:"restartLimit,omitempty"`
+		PostStart     string            `json:"postStart,omitempty"`
+		PreStop       string            `json:"preStop,omitempty"`
+		AutoPause     bool              `json:"autoPause,omitempty"`
 	}{TemplateID: templateID, Timeout: timeout, Metadata: opts.Metadata,
-		CPUCount: opts.CPUCount, MemoryMB: opts.MemoryMB, AutoPause: opts.AutoPause}
+		CPUCount: opts.CPUCount, MemoryMB: opts.MemoryMB, AutoPause: opts.AutoPause,
+		RootfsSize: opts.RootfsSize, RestartPolicy: opts.RestartPolicy, RestartLimit: opts.RestartLimit,
+		PostStart: opts.PostStart, PreStop: opts.PreStop}
 	var out SandboxInfo
 	if err := c.e2bJSON(ctx, http.MethodPost, path, body, &out); err != nil {
 		return nil, err
