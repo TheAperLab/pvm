@@ -247,8 +247,8 @@ func (w *sessionStdin) write(ctx context.Context, p []byte, deadline time.Time, 
 		if err == nil {
 			err = io.ErrShortWrite
 		}
-		if ctx.Err() != nil {
-			err = ctx.Err()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = errors.Join(err, ctxErr)
 		}
 		if markerScript && n > 0 {
 			w.desynchronized = true

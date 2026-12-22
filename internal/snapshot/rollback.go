@@ -151,10 +151,12 @@ func RollbackForTenant(taskID, snapshotID string, force bool, tenant string) err
 		}
 		currentState = nil
 	}
+	// The lifecycle lock covers both an in-progress restore and the process
+	// a restore may have published before releasing the lock.
+	if currentState != nil && (currentState.Status == state.StatusResuming || state.PIDIdentityOK(currentState)) {
+		return fmt.Errorf("%w: stop the task before restoring its disk or state", ErrSnapshotInUse)
+	}
 	if currentState != nil && currentState.OverlayRestore != nil && currentState.OverlayRestore.StagedPath != "" {
-		if currentState.Status == state.StatusResuming || state.PIDIdentityOK(currentState) {
-			return fmt.Errorf("%w: cannot finish an overlay restore for a running task", ErrSnapshotInUse)
-		}
 		if err := completeOverlayRestore(currentState); err != nil {
 			return fmt.Errorf("snapshot: finish previous overlay restore: %w", err)
 		}
@@ -211,10 +213,6 @@ func RollbackForTenant(taskID, snapshotID string, force bool, tenant string) err
 		}
 		if err != nil {
 			return err
-		}
-		if (activeVhost || rawCapture) && currentState != nil &&
-			(currentState.Status == state.StatusResuming || state.PIDIdentityOK(currentState)) {
-			return fmt.Errorf("%w: stop the task before restoring its disk", ErrSnapshotInUse)
 		}
 		rawRestored = rawCapture && !activeVhost
 		if rawRestored {
