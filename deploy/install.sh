@@ -270,18 +270,22 @@ restart_ready() {
 }
 
 check_rollback_state() {
-  # Read the top-level status from state.SaveState's JSON. Consume quoted
-  # strings as whole tokens so nested metadata cannot impersonate that field.
+  # Consume quoted strings as whole tokens so nested metadata cannot
+  # impersonate the top-level lifecycle or disk restore fields.
   awk '
     { json = json $0 "\n" }
     END {
       while (match(json, /"([^"\\]|\\.)*"|[][{}:,]|[^[:space:]]/)) {
         token = substr(json, RSTART, RLENGTH)
         json = substr(json, RSTART + RLENGTH)
-        if (depth == 1 && (prev == "{" || prev == ",") && token == "\"status\"") {
-          if (!match(json, /^[[:space:]]*:[[:space:]]*"[a-z_]+"/)) exit 2
-          status = substr(json, RSTART, RLENGTH)
-          if (status ~ /"resuming"$/) exit 1
+        if (depth == 1 && (prev == "{" || prev == ",")) {
+          if (token == "\"status\"") {
+            if (!match(json, /^[[:space:]]*:[[:space:]]*"[a-z_]+"/)) exit 2
+            status = substr(json, RSTART, RLENGTH)
+            if (status ~ /"resuming"$/) exit 1
+          }
+          if (token == "\"overlay_restore\"" && json !~ /^[[:space:]]*:[[:space:]]*null[[:space:]]*[,}]/) exit 1
+          if (token == "\"reuse_overlay\"" && json !~ /^[[:space:]]*:[[:space:]]*false[[:space:]]*[,}]/) exit 1
         }
         if (token == "{" || token == "[") depth++
         if (token == "}" || token == "]") depth--

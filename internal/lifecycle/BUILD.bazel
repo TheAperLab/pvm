@@ -20,7 +20,6 @@ go_test(
         "autopause_test.go",
         "balloon_test.go",
         "deeppause_test.go",
-        "deeppause_test.go",
         "epoch_test.go",
         "quota_test.go",
     ],

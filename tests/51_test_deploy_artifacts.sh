@@ -213,12 +213,18 @@ EOF
     grep -qx PVM_AUDIT_ROOT=/var/lib/pvm/audit "$PVM_INSTALL_ENV_DIR/pvm.env"
     backups=("$PVM_INSTALL_ENV_DIR"/upgrades/*/)
     state_file="$stage/state/restore-task/state.json"
-    printf '{"status":\n "resuming", "metadata":{"status":"running"}}\n' > "$state_file"
-    if bash deploy/install.sh --rollback "${backups[0]}"; then
-        fail "rollback replaced the current release during a restore"
-    fi
-    LC_ALL=C grep -aqx new-agentpvm "$PREFIX/agentpvm"
-    printf '{\n  "status": "running",\n  "metadata": {"status": "resuming"}\n}\n' > "$state_file"
+    for restore_state in \
+        '{"status":"resuming","metadata":{"status":"running"}}' \
+        '{"status":"ready","overlay_restore":{"staged_path":"/staging/overlay.qcow2"}}' \
+        '{"status":"ready","overlay_restore":{"spec_fp":"installed"}}' \
+        '{"status":"ready","reuse_overlay":true}'; do
+        printf '%s\n' "$restore_state" > "$state_file"
+        if bash deploy/install.sh --rollback "${backups[0]}"; then
+            fail "rollback replaced the current release during a restore: $restore_state"
+        fi
+        LC_ALL=C grep -aqx new-agentpvm "$PREFIX/agentpvm"
+    done
+    printf '{"status":"running","metadata":{"status":"resuming","overlay_restore":{},"reuse_overlay":true}}\n' > "$state_file"
     : > "$PVM_TEST_RESTART_LOG"
     touch "$PVM_TEST_PUBLISH_FAILURE"
     result=0

@@ -38,6 +38,11 @@ func copyFile(src, dst string) error {
 // It branches the disk overlay in O(1) time and initializes a clean, isolated
 // state for the new container ID.
 func Clone(sourceID, newID string) error {
+	return CloneForTenant(sourceID, newID, "")
+}
+
+// CloneForTenant restricts a clone to storage owned by the tenant.
+func CloneForTenant(sourceID, newID, tenant string) error {
 	if !validContainerID.MatchString(sourceID) {
 		return fmt.Errorf("snapshot: invalid source ID %q", sourceID)
 	}
@@ -46,6 +51,9 @@ func Clone(sourceID, newID string) error {
 	}
 	if sourceID == newID {
 		return fmt.Errorf("snapshot: source and target ID cannot be identical (%q)", sourceID)
+	}
+	if err := checkCurrentTaskTenant(sourceID, tenant); err != nil {
+		return err
 	}
 
 	cloneMu.Lock()
@@ -57,6 +65,9 @@ func Clone(sourceID, newID string) error {
 		return err
 	}
 	defer unlock()
+	if err := checkCurrentTaskTenant(sourceID, tenant); err != nil {
+		return err
+	}
 
 	srcDir, err := state.ContainerDir(sourceID)
 	if err != nil {
@@ -128,6 +139,9 @@ func Clone(sourceID, newID string) error {
 
 	// 2. Clone and derive task state
 	st, err := state.LoadState(sourceID)
+	if err := checkTaskTenant(st, tenant); err != nil {
+		return err
+	}
 	if err != nil {
 		// If source state is missing, create a minimal initial state
 		st = &state.ContainerState{

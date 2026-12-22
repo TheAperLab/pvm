@@ -36,11 +36,20 @@ func Rollback(taskID, snapshotID string) error {
 // RollbackWithForce is Rollback with an explicit override for the spec
 // alignment guard.
 func RollbackWithForce(taskID, snapshotID string, force bool) error {
+	return RollbackForTenant(taskID, snapshotID, force, "")
+}
+
+// RollbackForTenant restricts the task and its historical snapshot to a tenant.
+// An empty tenant uses the operator's unrestricted view.
+func RollbackForTenant(taskID, snapshotID string, force bool, tenant string) error {
 	if !validContainerID.MatchString(taskID) {
 		return fmt.Errorf("snapshot: invalid task id %q", taskID)
 	}
 	if !validContainerID.MatchString(snapshotID) {
 		return fmt.Errorf("snapshot: invalid snapshot id %q", snapshotID)
+	}
+	if err := checkCurrentTaskTenant(taskID, tenant); err != nil {
+		return err
 	}
 
 	rollbackMu.Lock()
@@ -69,6 +78,13 @@ func RollbackWithForce(taskID, snapshotID string, force bool) error {
 	}
 
 	targetSnapDir := filepath.Join(snapDir, snapshotID)
+	currentState, curStateErr := state.LoadState(taskID)
+	if err := checkTaskTenant(currentState, tenant); err != nil {
+		return err
+	}
+	if err := checkSnapshotTenant(targetSnapDir, tenant); err != nil {
+		return err
+	}
 	if _, err := os.Stat(targetSnapDir); err != nil {
 		return fmt.Errorf("snapshot: snapshot %q not found for %s: %w", snapshotID, taskID, err)
 	}
@@ -121,7 +137,6 @@ func RollbackWithForce(taskID, snapshotID string, force bool) error {
 	// == nil) and rolled the disk back underneath a possibly-mismatched
 	// spec. Fail closed on missing/corrupt current state unless forced,
 	// exactly like the snapshot state copy above.
-	currentState, curStateErr := state.LoadState(taskID)
 	if curStateErr != nil {
 		if !force {
 			return fmt.Errorf("snapshot: failed to load current state: %w (retry with force)", curStateErr)
@@ -156,21 +171,42 @@ func RollbackWithForce(taskID, snapshotID string, force bool) error {
 		return fmt.Errorf("%w: snapshot spec %q != current spec %q (retry with force)", ErrSpecMismatch, snapSpecFP, currentState.SpecFP)
 	}
 
-	// 2. Restore disk overlay if present in snapshot
-	snapOverlay := filepath.Join(targetSnapDir, "overlay.qcow2")
+	// A historical raw capture of a vhost task becomes a standalone overlay.
+	// Its base image and configured writable disk may already have diverged.
+	src := filepath.Join(targetSnapDir, "overlay.qcow2")
+	rawCapture := false
+	if _, err := os.Stat(src); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		src = filepath.Join(targetSnapDir, "rootfs.img")
+		if _, err := os.Stat(src); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			src = ""
+		} else {
+			rawCapture = true
+		}
+	}
 	var rawRestored, vhostRestored bool
 	var restoredOverlay string
 	var restore *state.OverlayRestore
 	var intentPublished bool
-	if _, err := os.Stat(snapOverlay); err == nil {
-		currOverlay, activeVhost, err := taskOverlay(dir, currentState)
+	if src != "" {
+		target, activeVhost, err := taskOverlay(dir, currentState)
 		if err != nil {
 			return err
 		}
-		if activeVhost && currentState != nil && (currentState.Status == state.StatusResuming || state.PIDIdentityOK(currentState)) {
-			return fmt.Errorf("%w: stop the task before restoring its active overlay", ErrSnapshotInUse)
+		if (activeVhost || rawCapture) && currentState != nil &&
+			(currentState.Status == state.StatusResuming || state.PIDIdentityOK(currentState)) {
+			return fmt.Errorf("%w: stop the task before restoring its disk", ErrSnapshotInUse)
 		}
-		tmp, err := os.MkdirTemp(filepath.Dir(currOverlay), ".rollback-")
+		rawRestored = rawCapture && !activeVhost
+		if rawRestored {
+			target = filepath.Join(dir, "rootfs.img")
+		}
+		tmp, err := os.MkdirTemp(filepath.Dir(target), ".rollback-")
 		if err != nil {
 			return err
 		}
@@ -179,21 +215,16 @@ func RollbackWithForce(taskID, snapshotID string, force bool) error {
 				_ = os.RemoveAll(tmp)
 			}
 		}()
-		tmpOverlay := filepath.Join(tmp, "overlay.qcow2")
-		// Flatten the snapshot into a STANDALONE image (mirrors
-		// cow.RollbackVolume's convert+rename): the restored overlay must NOT
-		// keep backing into the snapshot file under <dir>/snapshots/ —
-		// deleting that event snapshot later would break the live chain.
-		// Branching is NOT a fallback here: the snapshot's own backing IS the
-		// live overlay path, so an overlay branched from the snapshot and
-		// renamed over the live file creates a reference CYCLE (live → snap
-		// → live) — exactly the pre-flattening behavior, which left the disk
-		// unopenable after every rollback (the copyFile fallback was the same
-		// class of bug: a self-referential overlay). If conversion fails,
-		// abort with the disk untouched.
-		if err := cow.ConvertToQcow2(context.Background(), snapOverlay, tmpOverlay, cow.ConvertDefaultOpt); err != nil {
-			_ = os.Remove(tmpOverlay)
-			return fmt.Errorf("snapshot: failed to restore overlay: %w", err)
+		staged := filepath.Join(tmp, "overlay.qcow2")
+		if rawRestored {
+			err = image.CloneRootfs(context.Background(), src, staged)
+		} else {
+			// Flatten the source so the restored disk has no dependency on
+			// the snapshot or a live overlay about to be replaced.
+			err = cow.ConvertToQcow2(context.Background(), src, staged, cow.ConvertDefaultOpt)
+		}
+		if err != nil {
+			return fmt.Errorf("snapshot: failed to stage restored disk: %w", err)
 		}
 		if activeVhost {
 			if err := CheckDelete(taskID); err != nil {
@@ -209,7 +240,7 @@ func RollbackWithForce(taskID, snapshotID string, force bool) error {
 			if fp == "" {
 				return fmt.Errorf("%w: cannot identify the specification authorized for restore", ErrSpecMismatch)
 			}
-			device, inode, err := overlayInode(tmpOverlay)
+			device, inode, err := overlayInode(staged)
 			if err != nil {
 				return err
 			}
@@ -219,41 +250,12 @@ func RollbackWithForce(taskID, snapshotID string, force bool) error {
 			if err := syncDiskDirectory(filepath.Dir(tmp)); err != nil {
 				return err
 			}
-			restore = &state.OverlayRestore{SpecFP: fp, Device: device, Inode: inode, StagedPath: tmpOverlay}
-		} else if err := replaceDisk(taskID, tmpOverlay, currOverlay); err != nil {
-			return fmt.Errorf("snapshot: failed to replace overlay: %w", err)
+			restore = &state.OverlayRestore{SpecFP: fp, Device: device, Inode: inode, StagedPath: staged}
+		} else if err := replaceDisk(taskID, staged, target); err != nil {
+			return fmt.Errorf("snapshot: failed to replace disk: %w", err)
 		}
 		vhostRestored = activeVhost
-		restoredOverlay = currOverlay
-	} else if errors.Is(err, os.ErrNotExist) {
-		raw := filepath.Join(targetSnapDir, "rootfs.img")
-		if _, err := os.Stat(raw); err == nil {
-			if _, activeVhost, err := taskOverlay(dir, currentState); err != nil {
-				return err
-			} else if activeVhost {
-				return fmt.Errorf("snapshot: raw capture cannot restore an active vhost overlay")
-			}
-			if currentState != nil && (currentState.Status == state.StatusResuming || state.PIDIdentityOK(currentState)) {
-				return fmt.Errorf("%w: stop the task before restoring its raw rootfs", ErrSnapshotInUse)
-			}
-			tmp, err := os.MkdirTemp(dir, ".rollback-")
-			if err != nil {
-				return err
-			}
-			defer os.RemoveAll(tmp)
-			staged := filepath.Join(tmp, "rootfs.img")
-			if err := image.CloneRootfs(context.Background(), raw, staged); err != nil {
-				return err
-			}
-			if err := replaceDisk(taskID, staged, filepath.Join(dir, "rootfs.img")); err != nil {
-				return err
-			}
-			rawRestored = true
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	} else {
-		return err
+		restoredOverlay = target
 	}
 
 	// 3. Restore state machine (currentState was loaded pre-mutation by the
@@ -310,6 +312,10 @@ func RollbackWithForce(taskID, snapshotID string, force bool) error {
 	targetState.VolumeBindings = snapBindings
 	targetState.ID = taskID
 	targetState.Name = taskID
+	if currentState != nil {
+		// History describes the disk and FSM, not current ownership.
+		targetState.Tenant = currentState.Tenant
+	}
 	targetState.Status = targetStatus
 	state.StampPID(targetState, 0)
 	targetState.OverlayRestore = nil

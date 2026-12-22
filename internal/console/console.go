@@ -35,6 +35,9 @@ var ErrNoStdin = errors.New("console: session has no stdin writer")
 // ErrOutputLost reports that command output was evicted before it could be read.
 var ErrOutputLost = errors.New("console: command output lost (ring buffer overrun)")
 
+// ErrStdinDesynchronized requires a fresh console input attachment.
+var ErrStdinDesynchronized = errors.New("console: an exec script was partially written; reattach console stdin")
+
 // Result carries one console exec outcome.
 type Result struct {
 	Stdout   string
@@ -69,7 +72,7 @@ type Session struct {
 	total int64
 
 	stdinMu  sync.Mutex
-	stdin    io.WriteCloser
+	stdin    *sessionStdin
 	stdinSem chan struct{}
 
 	// execSem serializes Exec calls on one session: concurrent Execs would
@@ -156,37 +159,41 @@ func (s *Session) oldestLocked() int64 { return s.total - int64(s.size) }
 // SetStdin attaches the guest console stdin writer (the exec.Cmd pipe).
 func (s *Session) SetStdin(w io.WriteCloser) {
 	s.stdinMu.Lock()
-	s.stdin = w
+	s.stdin = nil
+	if w != nil {
+		s.stdin = &sessionStdin{session: s, writer: w}
+	}
 	s.stdinMu.Unlock()
 }
 
 // Stdin returns a serialized writer to the current stdin pipe (nil when absent).
 func (s *Session) Stdin() io.WriteCloser {
 	w := s.stdinWriter()
-	if w.writer == nil {
+	if w == nil {
 		return nil
 	}
 	return w
 }
 
-func (s *Session) stdinWriter() sessionStdin {
+func (s *Session) stdinWriter() *sessionStdin {
 	s.stdinMu.Lock()
 	defer s.stdinMu.Unlock()
-	return sessionStdin{session: s, writer: s.stdin}
+	return s.stdin
 }
 
 type sessionStdin struct {
-	session *Session
-	writer  io.WriteCloser
+	session        *Session
+	writer         io.WriteCloser
+	desynchronized bool // guarded by the session's stdinSem
 }
 
-func (w sessionStdin) Write(p []byte) (int, error) {
+func (w *sessionStdin) Write(p []byte) (int, error) {
 	return w.write(context.Background(), p, time.Time{})
 }
 
-func (w sessionStdin) Close() error { return w.writer.Close() }
+func (w *sessionStdin) Close() error { return w.writer.Close() }
 
-func (w sessionStdin) write(ctx context.Context, p []byte, deadline time.Time) (int, error) {
+func (w *sessionStdin) write(ctx context.Context, p []byte, deadline time.Time) (int, error) {
 	select {
 	case w.session.stdinSem <- struct{}{}:
 		defer func() { <-w.session.stdinSem }()
@@ -196,6 +203,9 @@ func (w sessionStdin) write(ctx context.Context, p []byte, deadline time.Time) (
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	if w.desynchronized {
+		return 0, ErrStdinDesynchronized
+	}
 	if !deadline.IsZero() {
 		if pipe, ok := w.writer.(interface{ SetWriteDeadline(time.Time) error }); ok {
 			if err := pipe.SetWriteDeadline(deadline); err != nil {
@@ -204,7 +214,17 @@ func (w sessionStdin) write(ctx context.Context, p []byte, deadline time.Time) (
 			defer pipe.SetWriteDeadline(time.Time{})
 		}
 	}
-	return w.writer.Write(p)
+	n, err := w.writer.Write(p)
+	if !deadline.IsZero() && n < len(p) {
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+		if n > 0 {
+			w.desynchronized = true
+			err = errors.Join(err, ErrStdinDesynchronized)
+		}
+	}
+	return n, err
 }
 
 // Close marks the session dead and wakes all waiters.
@@ -448,7 +468,7 @@ func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, e
 		return nil, ctx.Err()
 	}
 	w := s.stdinWriter()
-	if w.writer == nil {
+	if w == nil {
 		return nil, ErrNoStdin
 	}
 
@@ -476,6 +496,7 @@ func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, e
 
 	var collected []byte
 	begun, emitted := false, false
+	gapBeforeBegin := false
 	endPrefix := []byte("__PVM_E_" + token + "__:")
 	off := int64(startOff)
 	deadline = time.Now().Add(timeout)
@@ -494,17 +515,23 @@ func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, e
 			break
 		}
 		if next-int64(len(chunk)) > off {
-			if begun || bytes.Contains(collected, begin) || !bytes.Contains(chunk, begin) {
+			if begun || bytes.Contains(collected, begin) {
 				return nil, ErrOutputLost
 			}
 			collected = nil
+			gapBeforeBegin = true
 		}
 		off = next
 		collected = append(collected, chunk...)
 		if !begun {
 			start := bytes.Index(collected, begin)
 			if start < 0 {
-				collected = append([]byte(nil), tailN(collected, len(begin)-1)...)
+				if gapBeforeBegin {
+					if end, _, _ := findMarkerEnd(collected, token); end >= 0 {
+						return nil, ErrOutputLost
+					}
+				}
+				collected = append([]byte(nil), tailN(collected, len(endPrefix)+4)...)
 				continue
 			}
 			lf := bytes.IndexByte(collected[start:], '\n')

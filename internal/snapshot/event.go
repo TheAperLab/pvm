@@ -14,7 +14,6 @@ import (
 	"syscall"
 	"time"
 
-	"uml-container/internal/cgroup"
 	"uml-container/internal/cow"
 	"uml-container/internal/fsjson"
 	"uml-container/internal/image"
@@ -212,11 +211,43 @@ func snapshotsDir(containerID string) (string, error) {
 // SnapshotOptions selects what an event snapshot captures.
 type SnapshotOptions struct {
 	// FilesystemOnly skips the CRIU memory dump and captures only the
-	// persisted state and the disk overlay. The guest is still frozen for
-	// the overlay copy so the captured disk describes one instant; restoring
-	// the snapshot boots a fresh guest over that disk.
+	// persisted state and disk. The vhost backend pauses disk I/O for the
+	// capture, and restoring the snapshot boots a fresh guest over that disk.
 	FilesystemOnly bool
 	TTL            time.Duration
+	Tenant         string // empty for unrestricted operators and internal callers
+}
+
+// ErrTaskNotFound also hides resources outside an authenticated tenant.
+var ErrTaskNotFound = errors.New("snapshot: task or snapshot not found")
+
+func checkTaskTenant(st *state.ContainerState, tenant string) error {
+	if tenant != "" && (st == nil || st.Tenant != tenant) {
+		return ErrTaskNotFound
+	}
+	return nil
+}
+
+func checkCurrentTaskTenant(taskID, tenant string) error {
+	if tenant == "" {
+		return nil
+	}
+	st, _ := state.LoadState(taskID)
+	return checkTaskTenant(st, tenant)
+}
+
+func checkSnapshotTenant(dir, tenant string) error {
+	if tenant == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	var owner struct {
+		Tenant string `json:"tenant"`
+	}
+	if err != nil || json.Unmarshal(raw, &owner) != nil || owner.Tenant != tenant {
+		return ErrTaskNotFound
+	}
+	return nil
 }
 
 // CreateEventSnapshot creates an event-level snapshot for a task/container.
@@ -228,9 +259,12 @@ func CreateEventSnapshot(taskID, eventID, auditHash string, metadata map[string]
 
 // CreateEventSnapshotWithOptions is CreateEventSnapshot with an explicit
 // capture mode (e.g. filesystem-only, no memory image).
-func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata map[string]string, opts SnapshotOptions) (_ *EventSnapshot, retErr error) {
+func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata map[string]string, opts SnapshotOptions) (*EventSnapshot, error) {
 	if !validContainerID.MatchString(taskID) {
 		return nil, fmt.Errorf("snapshot: invalid task id %q", taskID)
+	}
+	if err := checkCurrentTaskTenant(taskID, opts.Tenant); err != nil {
+		return nil, err
 	}
 	if eventID == "" {
 		eventID = "manual"
@@ -261,6 +295,9 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 	defer unlock()
 
 	st, err := state.LoadState(taskID)
+	if authErr := checkTaskTenant(st, opts.Tenant); authErr != nil {
+		return nil, authErr
+	}
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: load state for %s: %w", taskID, err)
 	}
@@ -289,7 +326,9 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 	if activeVhost && runtimeBusy && !vhostLive {
 		return nil, fmt.Errorf("%w: task runtime is starting or cleaning up", ErrSnapshotInUse)
 	}
-	var thawVhost func() error
+	if opts.Tenant != "" && runtimeBusy && !state.PIDIdentityOK(st) {
+		return nil, fmt.Errorf("%w: task runtime is starting or cleaning up", ErrSnapshotInUse)
+	}
 	var releaseIO func()
 	if vhostLive {
 		if !st.VhostDiskGate || st.Metadata[state.MetaPIDStart] == "" ||
@@ -301,34 +340,31 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 			return nil, fmt.Errorf("%w: lock task lifecycle: %v", ErrSnapshotInUse, err)
 		}
 		defer unlockLifecycle()
-		defer func() {
-			if releaseIO != nil {
-				releaseIO()
-			}
-			if thawVhost != nil {
-				if err := thawVhost(); err != nil {
-					retErr = errors.Join(retErr, fmt.Errorf("snapshot: thaw vhost guest: %w", err))
-				}
-			}
-		}()
 		current, err := state.LoadState(taskID)
+		if authErr := checkTaskTenant(current, opts.Tenant); authErr != nil {
+			return nil, authErr
+		}
 		if err != nil || current.PID != st.PID || current.Status != st.Status ||
 			current.ActiveOverlay != st.ActiveOverlay || !state.PIDIdentityOK(st) {
 			return nil, fmt.Errorf("%w: vhost runtime changed before snapshot", ErrSnapshotInUse)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if opts.FilesystemOnly || st.Status == state.StatusSuspended || CRIUBin() == "" {
-			thawVhost, err = freezeVhostGuest(ctx, st)
-			if err != nil {
-				cancel()
-				return nil, err
-			}
-		}
+		// Every disk request goes through the backend gate. Its lock is
+		// released by the kernel if the snapshot process exits, and acquiring
+		// it leaves any existing incident or lifecycle freeze in place.
 		releaseIO, err = vhost.QuiesceDisk(ctx, taskID)
 		cancel()
 		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return nil, fmt.Errorf("%w: quiesce vhost disk: %w", ErrSnapshotInUse, err)
+			}
 			return nil, fmt.Errorf("snapshot: quiesce vhost disk: %w", err)
 		}
+		defer func() {
+			if releaseIO != nil {
+				releaseIO()
+			}
+		}()
 	}
 	now := time.Now().UTC()
 	snapID := fmt.Sprintf("snap-%s-%d", taskID, now.UnixNano())
@@ -404,11 +440,9 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 		if _, statErr := os.Stat(headPath); !errors.Is(statErr, os.ErrNotExist) {
 			err = fsjson.Write(headPath, memoryHead{})
 		}
-		if err == nil && vhostLive {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			err = runMemoryDumpContext(ctx, st.PID, MemoryImagesDir(targetDir), prevRel, true, trackMemory, false)
-			cancel()
-		} else if err == nil {
+		if err == nil {
+			// Let CRIU enforce its task collection timeout and clean up its
+			// tracees before releasing the vhost disk gate.
 			err = runMemoryDump(st.PID, MemoryImagesDir(targetDir), prevRel, true, trackMemory, false)
 		}
 		if err == nil {
@@ -429,28 +463,14 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 	}
 
 	// 1. Snapshot state.json
-	stateSrc := filepath.Join(dir, "state.json")
-	if data, err := os.ReadFile(stateSrc); err == nil {
-		if err := os.WriteFile(filepath.Join(targetDir, "state.json"), data, 0644); err != nil {
-			os.RemoveAll(targetDir)
-			return nil, fmt.Errorf("snapshot: save state copy: %w", err)
-		}
+	if err := fsjson.Write(filepath.Join(targetDir, "state.json"), st); err != nil {
+		os.RemoveAll(targetDir)
+		return nil, fmt.Errorf("snapshot: save state copy: %w", err)
 	}
 
 	// 2. Snapshot disk overlay (if qcow2 overlay exists)
 	overlayDst := ""
 	if activeVhost {
-		if vhostLive && thawVhost == nil {
-			// The I/O gate kept the disk fixed during CRIU's process dump.
-			// Freeze the guest tree for disk capture after CRIU detaches.
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			thawVhost, err = freezeVhostGuest(ctx, st)
-			cancel()
-			if err != nil {
-				_ = os.RemoveAll(targetDir)
-				return nil, err
-			}
-		}
 		overlayDst = filepath.Join(targetDir, "overlay.qcow2")
 		// Materialize all layers so replacing a task's backing image cannot
 		// change an already-published snapshot or a template exported from it.
@@ -492,8 +512,7 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 		_ = os.RemoveAll(targetDir)
 		return nil, err
 	}
-	// Both captures (memory + overlay) are complete: thaw the guest.
-	// Clear frozen FIRST so the deferred safety net never double-sends.
+	// Release the legacy process stop or vhost I/O gate before publication.
 	if frozen {
 		frozen = false
 		freeze.cont()
@@ -502,12 +521,12 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 		releaseIO()
 		releaseIO = nil
 	}
-	if thawVhost != nil {
-		err := thawVhost()
-		thawVhost = nil
-		if err != nil {
+	if opts.Tenant != "" && runtimeBusy {
+		current, err := state.LoadState(taskID)
+		if err != nil || checkTaskTenant(current, opts.Tenant) != nil || !state.PIDIdentityOK(st) ||
+			current.PID != st.PID || current.Metadata[state.MetaPIDStart] != st.Metadata[state.MetaPIDStart] {
 			_ = os.RemoveAll(targetDir)
-			return nil, fmt.Errorf("snapshot: thaw vhost guest: %w", err)
+			return nil, fmt.Errorf("%w: task runtime changed during snapshot", ErrSnapshotInUse)
 		}
 	}
 
@@ -543,43 +562,22 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 	return snap, nil
 }
 
-func freezeVhostGuest(ctx context.Context, st *state.ContainerState) (func() error, error) {
-	cg := cgroup.NewManager()
-	if err := cg.VerifyV2(st.ID); err != nil {
-		return nil, fmt.Errorf("snapshot: verify vhost guest cgroup: %w", err)
-	}
-	member, err := cg.ContainsPID(st.ID, st.PID)
-	if err != nil {
-		return nil, fmt.Errorf("snapshot: verify vhost guest cgroup membership: %w", err)
-	}
-	if !member || !state.PIDIdentityOK(st) {
-		return nil, fmt.Errorf("%w: vhost guest process does not match its cgroup", ErrSnapshotInUse)
-	}
-	old, err := os.ReadFile(filepath.Join(cg.CgroupRoot, st.ID, "cgroup.freeze"))
-	if err != nil {
-		return nil, err
-	}
-	thaw := func() error { return nil }
-	if strings.TrimSpace(string(old)) == "0" {
-		thaw = func() error { return cg.Thaw(st.ID) }
-	}
-	if err := cg.FreezeAndWait(ctx, st.ID); err != nil {
-		return nil, fmt.Errorf("snapshot: freeze vhost guest: %w", errors.Join(err, thaw()))
-	}
-	if !state.PIDIdentityOK(st) {
-		return nil, errors.Join(fmt.Errorf("%w: vhost guest exited during freeze", ErrSnapshotInUse), thaw())
-	}
-	return thaw, nil
-}
-
 // ListEventSnapshots lists all event snapshots recorded for a task.
 func ListEventSnapshots(taskID string) ([]EventSnapshot, error) {
+	return ListEventSnapshotsForTenant(taskID, "")
+}
+
+// ListEventSnapshotsForTenant returns snapshots owned by the given tenant.
+func ListEventSnapshotsForTenant(taskID, tenant string) ([]EventSnapshot, error) {
 	if !validContainerID.MatchString(taskID) {
 		return nil, fmt.Errorf("snapshot: invalid task id %q", taskID)
 	}
 
 	eventSnapshotMu.Lock()
 	defer eventSnapshotMu.Unlock()
+	if err := checkCurrentTaskTenant(taskID, tenant); err != nil {
+		return nil, err
+	}
 
 	snapDir, err := snapshotsDir(taskID)
 	if err != nil {
@@ -598,7 +596,11 @@ func ListEventSnapshots(taskID string) ([]EventSnapshot, error) {
 		if !ent.IsDir() {
 			continue
 		}
-		metaPath := filepath.Join(snapDir, ent.Name(), "snapshot.json")
+		target := filepath.Join(snapDir, ent.Name())
+		if err := checkSnapshotTenant(target, tenant); err != nil {
+			continue
+		}
+		metaPath := filepath.Join(target, "snapshot.json")
 		data, err := os.ReadFile(metaPath)
 		if err != nil {
 			continue
@@ -620,6 +622,11 @@ func ListEventSnapshots(taskID string) ([]EventSnapshot, error) {
 
 // GetEventSnapshot retrieves a specific event snapshot for a task.
 func GetEventSnapshot(taskID, snapshotID string) (*EventSnapshot, error) {
+	return GetEventSnapshotForTenant(taskID, snapshotID, "")
+}
+
+// GetEventSnapshotForTenant retrieves a snapshot within the tenant's tasks.
+func GetEventSnapshotForTenant(taskID, snapshotID, tenant string) (*EventSnapshot, error) {
 	if !validContainerID.MatchString(taskID) {
 		return nil, fmt.Errorf("snapshot: invalid task id %q", taskID)
 	}
@@ -629,12 +636,19 @@ func GetEventSnapshot(taskID, snapshotID string) (*EventSnapshot, error) {
 
 	eventSnapshotMu.Lock()
 	defer eventSnapshotMu.Unlock()
+	if err := checkCurrentTaskTenant(taskID, tenant); err != nil {
+		return nil, err
+	}
 
 	snapDir, err := snapshotsDir(taskID)
 	if err != nil {
 		return nil, err
 	}
-	metaPath := filepath.Join(snapDir, snapshotID, "snapshot.json")
+	target := filepath.Join(snapDir, snapshotID)
+	if err := checkSnapshotTenant(target, tenant); err != nil {
+		return nil, err
+	}
+	metaPath := filepath.Join(target, "snapshot.json")
 	data, err := os.ReadFile(metaPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -651,6 +665,11 @@ func GetEventSnapshot(taskID, snapshotID string) (*EventSnapshot, error) {
 
 // DeleteEventSnapshot removes a specific event snapshot.
 func DeleteEventSnapshot(taskID, snapshotID string) error {
+	return DeleteEventSnapshotForTenant(taskID, snapshotID, "")
+}
+
+// DeleteEventSnapshotForTenant removes a snapshot owned by the tenant.
+func DeleteEventSnapshotForTenant(taskID, snapshotID, tenant string) error {
 	if !validContainerID.MatchString(taskID) {
 		return fmt.Errorf("snapshot: invalid task id %q", taskID)
 	}
@@ -663,6 +682,16 @@ func DeleteEventSnapshot(taskID, snapshotID string) error {
 		return err
 	}
 	defer unlock()
+	if err := checkCurrentTaskTenant(taskID, tenant); err != nil {
+		return err
+	}
+	dir, err := snapshotsDir(taskID)
+	if err != nil {
+		return err
+	}
+	if err := checkSnapshotTenant(filepath.Join(dir, snapshotID), tenant); err != nil {
+		return err
+	}
 	return deleteEventSnapshot(taskID, snapshotID)
 }
 

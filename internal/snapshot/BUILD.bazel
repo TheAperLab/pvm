@@ -15,7 +15,6 @@ go_library(
     importpath = "uml-container/internal/snapshot",
     visibility = ["//:__subpackages__"],
     deps = [
-        "//internal/cgroup",
         "//internal/cow",
         "//internal/fsjson",
         "//internal/image",
@@ -46,6 +45,7 @@ go_test(
         "//internal/fsjson",
         "//internal/spec",
         "//internal/state",
+        "//internal/vhost",
         "@org_golang_x_sys//unix",
     ],
 )

@@ -44,7 +44,7 @@ go generate ./internal/network
 | `sudo ./deploy/install.sh --rollback /etc/pvm/upgrades/<备份>` | 恢复二进制、配置、服务文件和备份记录中的运行服务 |
 
 自定义 `PREFIX` 或 `PVM_INSTALL_ENV_DIR` 时，升级前须让已加载的 systemd unit 指向同一套二进制和配置文件。自定义监听地址或启用 HTTPS 时，可通过 `PVM_INSTALL_API_HEALTH_URL` 和 `PVM_INSTALL_WEBUI_HEALTH_URL` 指定就绪探测地址。
-若存在处于 `resuming` 的任务，回滚会保留当前版本，以便当前版本先完成恢复协调。
+若任务正在恢复，或磁盘回滚后的恢复盘仍在等待下一次启动接收，版本回滚会保留当前版本。待当前版本完成恢复或接收磁盘后，再降级二进制。
 | `./deploy/install.sh --uninstall` | 移除二进制与 systemd 单元（保留 `/etc/pvm/pvm.env` 与状态数据） |
 | `./deploy/install.sh --docker` | 打印 Docker Compose 用法 |
 | `./deploy/install.sh --help` | 帮助 |

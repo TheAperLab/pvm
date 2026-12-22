@@ -13,7 +13,128 @@ import (
 	"uml-container/internal/fsjson"
 	"uml-container/internal/spec"
 	"uml-container/internal/state"
+	"uml-container/internal/vhost"
 )
+
+func TestLiveVhostSnapshotLeavesGuestFreezerUntouched(t *testing.T) {
+	old := state.Root()
+	state.SetRoot(t.TempDir())
+	t.Cleanup(func() { state.SetRoot(old) })
+	t.Setenv("PVM_VHOST_BACKEND", "")
+	t.Setenv("PVM_CGROUP_ROOT", t.TempDir())
+	const taskID = "vhost-live"
+	dir, err := state.ContainerDir(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk := filepath.Join(dir, "rootfs.qcow2")
+	base := filepath.Join(state.Root(), "base.img")
+	if err := os.WriteFile(base, make([]byte, 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cow.CreateOverlay(context.Background(), base, disk); err != nil {
+		t.Fatal(err)
+	}
+	_, backend, err := vhost.StartBlk(taskID, disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	st := &state.ContainerState{
+		ID: taskID, Status: state.StatusSuspended, ActiveOverlay: disk, VhostDiskGate: vhost.SupportsLiveSnapshot(backend),
+	}
+	state.StampPID(st, os.Getpid())
+	if err := state.SaveState(taskID, st); err != nil {
+		t.Fatal(err)
+	}
+	release, err := state.ClaimRuntime(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if _, err := CreateEventSnapshotWithOptions(taskID, "disk", "", nil, SnapshotOptions{FilesystemOnly: true}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	unlock, err := vhost.QuiesceDisk(ctx, taskID)
+	if err != nil {
+		t.Fatalf("disk gate remained locked after snapshot: %v", err)
+	}
+	defer unlock()
+	current, err := state.LoadState(taskID)
+	if err != nil || current.Status != state.StatusSuspended {
+		t.Fatalf("snapshot changed paused task: %+v, %v", current, err)
+	}
+	_, err = CreateEventSnapshotWithOptions(taskID, "busy", "", nil, SnapshotOptions{FilesystemOnly: true})
+	if !errors.Is(err, ErrSnapshotInUse) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("busy disk capture returned %v, want a conflict wrapping the timeout", err)
+	}
+}
+
+func TestRollbackConvertsHistoricalRawCaptureToVhostOverlay(t *testing.T) {
+	old := state.Root()
+	state.SetRoot(t.TempDir())
+	t.Cleanup(func() { state.SetRoot(old) })
+	const taskID = "legacy-vhost"
+	dir, err := state.ContainerDir(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Join(dir, "rootfs.img")
+	live := filepath.Join(dir, "rootfs.qcow2")
+	current := &state.ContainerState{ID: taskID, Status: state.StatusReady}
+	task := &spec.TaskSpec{Workspace: spec.WorkspaceSpec{BaseImage: base}}
+	task.Kernel.UseVhostBlk = true
+	current.SpecFP = task.Fingerprint()
+	if err := state.SaveState(taskID, current); err != nil {
+		t.Fatal(err)
+	}
+	backing := make([]byte, 4096)
+	copy(backing, "historical contents")
+	if err := os.WriteFile(base, backing, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Older releases recognized only the default raw disk in this layout.
+	snap, err := CreateEventSnapshotWithOptions(taskID, "legacy", "", nil, SnapshotOptions{FilesystemOnly: true})
+	if err != nil || filepath.Base(snap.DiskOverlay) != "rootfs.img" {
+		t.Fatalf("legacy capture = %+v, %v", snap, err)
+	}
+	copy(backing, "replacement backing")
+	if err := os.WriteFile(base, backing, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := fsjson.Write(filepath.Join(dir, "spec.json"), task); err != nil {
+		t.Fatal(err)
+	}
+	if err := cow.CreateOverlay(context.Background(), base, live); err != nil {
+		t.Fatal(err)
+	}
+	if err := Rollback(taskID, snap.ID); err != nil {
+		t.Fatal(err)
+	}
+	st, err := state.LoadState(taskID)
+	if err != nil || !st.ReuseOverlay {
+		t.Fatalf("vhost handoff was not recorded: %+v, %v", st, err)
+	}
+	if err := CheckRestoredOverlay(st, task, live); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := cow.OpenReadOnly(live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	const want = "historical contents"
+	got := make([]byte, len(want))
+	if _, err := restored.ReadAt(got, 0); err != nil || string(got) != want {
+		t.Fatalf("restored overlay contains %q, %v", got, err)
+	}
+	raw, err := os.ReadFile(base)
+	if err != nil || len(raw) < len("replacement backing") || string(raw[:len("replacement backing")]) != "replacement backing" {
+		t.Fatalf("rollback replaced the backing disk, error %v", err)
+	}
+}
 
 func TestEventSnapshot_CreateListGetDelete(t *testing.T) {
 	tmpDir := t.TempDir()

@@ -429,11 +429,13 @@ func TestExecSplitMarkerWaitsForLineEnd(t *testing.T) {
 
 func TestExecRingOverrun(t *testing.T) {
 	for _, tc := range []struct {
-		name                string
-		stream, losesOutput bool
+		name                           string
+		stream, losesOutput, splitLogs bool
 	}{
 		{name: "batch recovers after boot logs"},
 		{name: "stream recovers after boot logs", stream: true},
+		{name: "batch waits for BEGIN after separate boot logs", splitLogs: true},
+		{name: "stream waits for BEGIN after separate boot logs", stream: true, splitLogs: true},
 		{name: "stream reports loss after BEGIN", stream: true, losesOutput: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -446,6 +448,14 @@ func TestExecRingOverrun(t *testing.T) {
 				end = strings.Replace(strings.Trim(strings.TrimPrefix(lines[3], "echo "), `"`), "$?", "0", 1) + "\n"
 				if tc.losesOutput {
 					_, err := sess.Write([]byte(begin + "\nfirst chunk\n"))
+					return len(p), err
+				}
+				if tc.splitLogs {
+					_, err := sess.Write([]byte(bootLogs))
+					go func() {
+						time.Sleep(100 * time.Millisecond)
+						sess.Write([]byte(begin + "\nfirst chunk\n" + end))
+					}()
 					return len(p), err
 				}
 				_, err := sess.Write([]byte(bootLogs + begin + "\nfirst chunk\n" + end))
@@ -532,6 +542,9 @@ func TestExecBoundsBlockedGuestStdin(t *testing.T) {
 				if !errors.Is(err, tc.want) {
 					t.Fatalf("blocked exec returned %v, want %v", err, tc.want)
 				}
+				if !tc.otherInput && !errors.Is(err, ErrStdinDesynchronized) {
+					t.Fatalf("partial exec did not invalidate input: %v", err)
+				}
 			case <-time.After(2 * time.Second):
 				t.Fatal("console stdin ignored the deadline")
 			}
@@ -549,6 +562,17 @@ func TestExecBoundsBlockedGuestStdin(t *testing.T) {
 				}
 				if err := <-inputDone; err != nil {
 					t.Fatal(err)
+				}
+			} else {
+				if _, err := sess.Exec(context.Background(), "true", time.Second); !errors.Is(err, ErrStdinDesynchronized) {
+					t.Fatalf("second exec did not reject the old attachment: %v", err)
+				}
+				if err := sess.OpenPTY("test").Send([]byte("true\n")); !errors.Is(err, ErrStdinDesynchronized) {
+					t.Fatalf("PTY did not reject the old attachment: %v", err)
+				}
+				sess.SetStdin(execTestStdin(func(p []byte) (int, error) { return len(p), nil }))
+				if err := sess.OpenPTY("fresh").Send([]byte("true\n")); err != nil {
+					t.Fatalf("fresh input failed: %v", err)
 				}
 			}
 		})

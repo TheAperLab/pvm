@@ -397,7 +397,7 @@ func newE2BServer(runClusterWorker bool) (*echo.Echo, error) {
 		if !idRegex.MatchString(req.NewID) {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "Invalid new_id format"})
 		}
-		if err := snapshot.Clone(id, req.NewID); err != nil {
+		if err := snapshot.CloneForTenant(id, req.NewID, contextString(c, "tenant")); err != nil {
 			if strings.Contains(err.Error(), "already exists") {
 				return c.JSON(http.StatusConflict, map[string]string{"error": err.Error()})
 			}
@@ -427,7 +427,7 @@ func newE2BServer(runClusterWorker bool) (*echo.Echo, error) {
 		}
 		release := taskLock(id)
 		defer release()
-		if err := snapshot.RollbackWithForce(id, req.SnapshotID, req.Force); err != nil {
+		if err := snapshot.RollbackForTenant(id, req.SnapshotID, req.Force, contextString(c, "tenant")); err != nil {
 			if errors.Is(err, snapshot.ErrSpecMismatch) || errors.Is(err, snapshot.ErrSnapshotInUse) || errors.Is(err, snapshot.ErrHasClones) {
 				return c.JSON(http.StatusConflict, map[string]string{"error": err.Error()})
 			}
@@ -701,7 +701,7 @@ func newE2BServer(runClusterWorker bool) (*echo.Echo, error) {
 		release := taskLock(id)
 		defer release()
 		snap, err := snapshot.CreateEventSnapshotWithOptions(id, req.EventID, req.AuditHash, req.Metadata,
-			snapshot.SnapshotOptions{FilesystemOnly: req.FilesystemOnly, TTL: ttl})
+			snapshot.SnapshotOptions{FilesystemOnly: req.FilesystemOnly, TTL: ttl, Tenant: contextString(c, "tenant")})
 		if err != nil {
 			if errors.Is(err, snapshot.ErrSnapshotInUse) {
 				return c.JSON(http.StatusConflict, map[string]string{"error": err.Error()})
@@ -720,7 +720,10 @@ func newE2BServer(runClusterWorker bool) (*echo.Echo, error) {
 		if !idRegex.MatchString(id) {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid task id"})
 		}
-		list, err := snapshot.ListEventSnapshots(id)
+		list, err := snapshot.ListEventSnapshotsForTenant(id, contextString(c, "tenant"))
+		if errors.Is(err, snapshot.ErrTaskNotFound) {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": err.Error()})
+		}
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
@@ -734,7 +737,7 @@ func newE2BServer(runClusterWorker bool) (*echo.Echo, error) {
 		if !idRegex.MatchString(id) || !idRegex.MatchString(snapId) {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid id format"})
 		}
-		snap, err := snapshot.GetEventSnapshot(id, snapId)
+		snap, err := snapshot.GetEventSnapshotForTenant(id, snapId, contextString(c, "tenant"))
 		if err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": err.Error()})
 		}
@@ -748,7 +751,7 @@ func newE2BServer(runClusterWorker bool) (*echo.Echo, error) {
 		if !idRegex.MatchString(id) || !idRegex.MatchString(snapId) {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid id format"})
 		}
-		if err := snapshot.DeleteEventSnapshot(id, snapId); err != nil {
+		if err := snapshot.DeleteEventSnapshotForTenant(id, snapId, contextString(c, "tenant")); err != nil {
 			if errors.Is(err, snapshot.ErrSnapshotInUse) {
 				return c.JSON(http.StatusConflict, map[string]string{"error": err.Error()})
 			}
@@ -775,7 +778,7 @@ func newE2BServer(runClusterWorker bool) (*echo.Echo, error) {
 		if !idRegex.MatchString(req.NewID) {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid new_id format"})
 		}
-		if err := snapshot.Clone(id, req.NewID); err != nil {
+		if err := snapshot.CloneForTenant(id, req.NewID, contextString(c, "tenant")); err != nil {
 			if strings.Contains(err.Error(), "already exists") {
 				return c.JSON(http.StatusConflict, map[string]string{"error": err.Error()})
 			}
@@ -815,7 +818,7 @@ func newE2BServer(runClusterWorker bool) (*echo.Echo, error) {
 		}
 		release := taskLock(id)
 		defer release()
-		if err := snapshot.RollbackWithForce(id, req.SnapshotID, req.Force); err != nil {
+		if err := snapshot.RollbackForTenant(id, req.SnapshotID, req.Force, contextString(c, "tenant")); err != nil {
 			if errors.Is(err, snapshot.ErrSpecMismatch) || errors.Is(err, snapshot.ErrSnapshotInUse) || errors.Is(err, snapshot.ErrHasClones) {
 				return c.JSON(http.StatusConflict, map[string]string{"error": err.Error()})
 			}

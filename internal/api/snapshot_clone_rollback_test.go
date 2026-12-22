@@ -38,6 +38,68 @@ func setupTestServer(t *testing.T) (*echo.Echo, string) {
 	return e, tmp
 }
 
+func TestAPI_SnapshotsEnforceTenantOwnership(t *testing.T) {
+	t.Setenv("PVM_API_KEYS", "owner-key:owner:tenant-a,peer-key:peer:tenant-b")
+	e, _ := setupTestServer(t)
+	const taskID = "tenant-task"
+	st := &state.ContainerState{ID: taskID, Status: state.StatusReady, Tenant: "tenant-a"}
+	if err := state.SaveState(taskID, st); err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, path, key, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+key)
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, req)
+		return rec
+	}
+	task := "/api/tasks/" + taskID
+	snapshots := task + "/snapshots"
+	created := request(http.MethodPost, snapshots, "owner-key", `{"filesystem_only":true}`)
+	if created.Code != http.StatusOK {
+		t.Fatalf("owner create: %d %s", created.Code, created.Body)
+	}
+	var snap snapshot.EventSnapshot
+	if err := json.Unmarshal(created.Body.Bytes(), &snap); err != nil {
+		t.Fatal(err)
+	}
+	target := snapshots + "/" + snap.ID
+	rollback := `{"snapshot_id":"` + snap.ID + `","force":true}`
+	for _, tc := range []struct{ name, method, path, body string }{
+		{"create", http.MethodPost, snapshots, "{}"},
+		{"list", http.MethodGet, snapshots, ""},
+		{"get", http.MethodGet, target, ""},
+		{"delete", http.MethodDelete, target, ""},
+		{"clone", http.MethodPost, task + "/clone", `{"new_id":"tenant-clone"}`},
+		{"rollback", http.MethodPost, task + "/rollback", rollback},
+		{"legacy rollback", http.MethodPost, "/api/containers/" + taskID + "/rollback", rollback},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := request(tc.method, tc.path, "peer-key", tc.body)
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("foreign tenant got %d %s", rec.Code, rec.Body)
+			}
+		})
+	}
+	if rec := request(http.MethodPost, task+"/rollback", "owner-key", rollback); rec.Code != http.StatusOK {
+		t.Fatalf("owner rollback: %d %s", rec.Code, rec.Body)
+	}
+	st.Tenant = "tenant-b"
+	if err := state.SaveState(taskID, st); err != nil {
+		t.Fatal(err)
+	}
+	if rec := request(http.MethodGet, snapshots, "peer-key", ""); rec.Code != http.StatusOK || rec.Body.String() != "[]\n" {
+		t.Fatalf("new tenant listed historical snapshots: %d %s", rec.Code, rec.Body)
+	}
+	if rec := request(http.MethodPost, task+"/rollback", "peer-key", rollback); rec.Code != http.StatusNotFound {
+		t.Fatalf("new tenant accessed the former tenant's snapshot: %d %s", rec.Code, rec.Body)
+	}
+	if rec := request(http.MethodGet, target, "test-secret", ""); rec.Code != http.StatusOK {
+		t.Fatalf("operator get: %d %s", rec.Code, rec.Body)
+	}
+}
+
 func TestAPI_EventSnapshotLifecycle(t *testing.T) {
 	e, _ := setupTestServer(t)
 
