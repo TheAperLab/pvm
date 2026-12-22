@@ -39,7 +39,8 @@ func setupTestServer(t *testing.T) (*echo.Echo, string) {
 }
 
 func TestAPI_SnapshotsEnforceTenantOwnership(t *testing.T) {
-	t.Setenv("PVM_API_KEYS", "owner-key:owner:tenant-a,peer-key:peer:tenant-b")
+	t.Setenv("PVM_API_KEYS", "owner-key:owner:tenant-a,peer-key:peer:tenant-b,unscoped-key:master")
+	t.Setenv("PVM_APPROVER_KEYS", "approval-key")
 	e, _ := setupTestServer(t)
 	const taskID = "tenant-task"
 	st := &state.ContainerState{ID: taskID, Status: state.StatusReady, Tenant: "tenant-a"}
@@ -80,6 +81,12 @@ func TestAPI_SnapshotsEnforceTenantOwnership(t *testing.T) {
 			if rec.Code != http.StatusNotFound {
 				t.Fatalf("foreign tenant got %d %s", rec.Code, rec.Body)
 			}
+			for _, key := range []string{"unscoped-key", "approval-key"} {
+				rec := request(tc.method, tc.path, key, tc.body)
+				if rec.Code != http.StatusForbidden {
+					t.Fatalf("unscoped credential got %d %s", rec.Code, rec.Body)
+				}
+			}
 		})
 	}
 	if rec := request(http.MethodPost, task+"/rollback", "owner-key", rollback); rec.Code != http.StatusOK {
@@ -94,6 +101,10 @@ func TestAPI_SnapshotsEnforceTenantOwnership(t *testing.T) {
 	}
 	if rec := request(http.MethodPost, task+"/rollback", "peer-key", rollback); rec.Code != http.StatusNotFound {
 		t.Fatalf("new tenant accessed the former tenant's snapshot: %d %s", rec.Code, rec.Body)
+	}
+	promote := `{"task":"` + taskID + `","snapshot_id":"` + snap.ID + `","alias":"tenant-template"}`
+	if rec := request(http.MethodPost, "/api/templates/from-snapshot", "peer-key", promote); rec.Code != http.StatusNotFound {
+		t.Fatalf("new tenant promoted the former tenant's snapshot: %d %s", rec.Code, rec.Body)
 	}
 	if rec := request(http.MethodGet, target, "test-secret", ""); rec.Code != http.StatusOK {
 		t.Fatalf("operator get: %d %s", rec.Code, rec.Body)

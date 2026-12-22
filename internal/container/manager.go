@@ -675,7 +675,8 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 		if err := snapshot.CompleteOverlayRestore(ctx, st); err != nil {
 			return fmt.Errorf("container: finish restored overlay: %w", err)
 		}
-		if err := snapshot.CheckRestoredOverlay(st, s, overlayPath); err != nil {
+		overlayPath, err = snapshot.RestoredOverlayPath(st, s, overlayPath)
+		if err != nil {
 			return err
 		}
 	}
@@ -2543,9 +2544,9 @@ func RunLifecycleHook(ctx context.Context, taskID, command string) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, LifecycleHookTimeout)
 	defer cancel()
-	result, err := session.Exec(ctx, command, 30*time.Second)
+	result, err := session.Exec(ctx, command, LifecycleHookTimeout)
 	if err != nil {
 		return err
 	}
@@ -2554,3 +2555,6 @@ func RunLifecycleHook(ctx context.Context, taskID, command string) error {
 	}
 	return nil
 }
+
+// LifecycleHookTimeout is the normal grace period for a guest lifecycle hook.
+const LifecycleHookTimeout = 30 * time.Second

@@ -389,7 +389,11 @@ paths:
               schema:
                 type: array
                 items: { $ref: "#/components/schemas/Snapshot" }
-        "404": { $ref: "#/components/responses/NotFound" }
+        "404":
+          description: Task not found
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NativeError" }
     post:
       tags: [tasks]
       summary: Create a task snapshot
@@ -419,12 +423,16 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Snapshot" }
-        "404": { $ref: "#/components/responses/NotFound" }
+        "404":
+          description: Task not found
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NativeError" }
         "409":
           description: Task runtime is changing or its live vhost backend cannot be quiesced
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/Error" }
+              schema: { $ref: "#/components/schemas/NativeError" }
 
   /api/tasks/{id}/snapshots/{snapId}:
     get:
@@ -2331,6 +2339,13 @@ components:
       required: [message]
       properties:
         message:
+          type: string
+          description: Human-readable error text.
+    NativeError:
+      type: object
+      required: [error]
+      properties:
+        error:
           type: string
           description: Human-readable error text.
 

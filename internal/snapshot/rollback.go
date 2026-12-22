@@ -195,6 +195,12 @@ func RollbackForTenant(taskID, snapshotID string, force bool, tenant string) err
 	var intentPublished bool
 	if src != "" {
 		target, activeVhost, err := taskOverlay(dir, currentState)
+		if errors.Is(err, errLegacyRelativeOverlay) {
+			// The legacy task has no authoritative absolute path. Install
+			// the recovered image in its state directory and hand that path
+			// to the next launch of the authorized spec.
+			target, err = filepath.Abs(filepath.Join(dir, recoveredOverlayName))
+		}
 		if err != nil {
 			return err
 		}

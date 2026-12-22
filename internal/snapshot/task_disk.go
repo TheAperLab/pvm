@@ -92,18 +92,39 @@ func verifyRestoredInode(path string, restore *state.OverlayRestore) error {
 	return nil
 }
 
-// CheckRestoredOverlay validates the handoff before the launcher opens the disk.
-func CheckRestoredOverlay(st *state.ContainerState, s *spec.TaskSpec, path string) error {
+var errLegacyRelativeOverlay = errors.New("snapshot: unavailable working directory for a stopped task's relative overlay")
+
+const recoveredOverlayName = "restored-rootfs.qcow2"
+
+// RestoredOverlayPath validates the handoff and returns the disk to open.
+func RestoredOverlayPath(st *state.ContainerState, s *spec.TaskSpec, configuredPath string) (string, error) {
 	restore := st.OverlayRestore
 	if restore == nil {
-		return fmt.Errorf("%w: overlay restore authorization is missing; repeat rollback", ErrSpecMismatch)
+		return "", fmt.Errorf("%w: overlay restore authorization is missing; repeat rollback", ErrSpecMismatch)
 	}
 	if restore.StagedPath != "" || !s.Kernel.UseVhostBlk ||
-		s.Workspace.Ephemeral || s.Workspace.BaseImage == "" || path != st.ActiveOverlay ||
+		s.Workspace.Ephemeral || s.Workspace.BaseImage == "" ||
 		!s.MatchesFingerprint(restore.SpecFP) {
-		return fmt.Errorf("%w: launch does not match the restored overlay authorization", ErrSpecMismatch)
+		return "", fmt.Errorf("%w: launch does not match the restored overlay authorization", ErrSpecMismatch)
 	}
-	return verifyRestoredInode(path, restore)
+	path := st.ActiveOverlay
+	if configuredPath != path {
+		dir, err := state.ContainerDir(st.ID)
+		if err != nil {
+			return "", err
+		}
+		recovered, err := filepath.Abs(filepath.Join(dir, recoveredOverlayName))
+		if err != nil {
+			return "", err
+		}
+		if s.Workspace.Overlay == "" || filepath.IsAbs(s.Workspace.Overlay) || path != recovered {
+			return "", fmt.Errorf("%w: launch path does not match the restored overlay", ErrSpecMismatch)
+		}
+	}
+	if err := verifyRestoredInode(path, restore); err != nil {
+		return "", err
+	}
+	return path, nil
 }
 
 func syncDiskDirectory(path string) error {
@@ -137,7 +158,10 @@ func taskOverlay(dir string, st *state.ContainerState) (path string, activeVhost
 		switch {
 		case path == "":
 			path = filepath.Join(dir, "rootfs.qcow2")
-		case !filepath.IsAbs(path) && state.PIDIdentityOK(st):
+		case !filepath.IsAbs(path):
+			if !state.PIDIdentityOK(st) {
+				return "", true, errLegacyRelativeOverlay
+			}
 			cwd, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", st.PID))
 			if err != nil {
 				return "", true, fmt.Errorf("snapshot: resolve running task's relative overlay: %w", err)

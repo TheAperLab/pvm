@@ -320,6 +320,9 @@ func CreateEventSnapshotWithOptions(taskID, eventID, auditHash string, metadata 
 
 	overlaySrc, activeVhost, err := taskOverlay(dir, st)
 	if err != nil {
+		if errors.Is(err, errLegacyRelativeOverlay) {
+			return nil, fmt.Errorf("%w: %w", ErrSnapshotInUse, err)
+		}
 		return nil, err
 	}
 	vhostLive := activeVhost && state.PIDIdentityOK(st)

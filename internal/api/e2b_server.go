@@ -49,6 +49,16 @@ type ExecResponse struct {
 	ExitCode int    `json:"exitCode"`
 }
 
+func requireSnapshotScope(next echo.HandlerFunc) echo.HandlerFunc {
+	master := requireMaster(next)
+	return func(c echo.Context) error {
+		if contextString(c, "tenant") != "" {
+			return next(c)
+		}
+		return master(c)
+	}
+}
+
 // NewE2BServer configures and returns an Echo instance with all E2B API and WebUI routes.
 func NewE2BServer() (*echo.Echo, error) {
 	return newE2BServer(true)
@@ -407,7 +417,7 @@ func newE2BServer(runClusterWorker bool) (*echo.Echo, error) {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
 		return c.JSON(http.StatusOK, map[string]string{"status": "cloned", "id": req.NewID, "source_id": id})
-	})
+	}, requireSnapshotScope)
 
 	// Rollback container
 	api.POST("/containers/:id/rollback", func(c echo.Context) error {
@@ -459,7 +469,7 @@ func newE2BServer(runClusterWorker bool) (*echo.Echo, error) {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("rollback succeeded but audit append failed: %v", aerr)})
 		}
 		return c.JSON(http.StatusOK, map[string]string{"status": "rolled_back", "id": id, "snapshot_id": req.SnapshotID})
-	})
+	}, requireSnapshotScope)
 
 	// Pull image
 	api.POST("/images/pull", func(c echo.Context) error {
@@ -712,7 +722,7 @@ func newE2BServer(runClusterWorker bool) (*echo.Echo, error) {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
 		return c.JSON(http.StatusOK, snap)
-	})
+	}, requireSnapshotScope)
 
 	// GET /api/tasks/:id/snapshots — list event snapshots for a task
 	api.GET("/tasks/:id/snapshots", func(c echo.Context) error {
@@ -728,7 +738,7 @@ func newE2BServer(runClusterWorker bool) (*echo.Echo, error) {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
 		return c.JSON(http.StatusOK, list)
-	})
+	}, requireSnapshotScope)
 
 	// GET /api/tasks/:id/snapshots/:snapId — get event snapshot detail
 	api.GET("/tasks/:id/snapshots/:snapId", func(c echo.Context) error {
@@ -742,7 +752,7 @@ func newE2BServer(runClusterWorker bool) (*echo.Echo, error) {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": err.Error()})
 		}
 		return c.JSON(http.StatusOK, snap)
-	})
+	}, requireSnapshotScope)
 
 	// DELETE /api/tasks/:id/snapshots/:snapId — delete event snapshot
 	api.DELETE("/tasks/:id/snapshots/:snapId", func(c echo.Context) error {
@@ -761,7 +771,7 @@ func newE2BServer(runClusterWorker bool) (*echo.Echo, error) {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		}
 		return c.String(http.StatusOK, "Deleted")
-	})
+	}, requireSnapshotScope)
 
 	// POST /api/tasks/:id/clone — instant clone a task
 	api.POST("/tasks/:id/clone", func(c echo.Context) error {
@@ -798,7 +808,7 @@ func newE2BServer(runClusterWorker bool) (*echo.Echo, error) {
 			})
 		}
 		return c.JSON(http.StatusOK, map[string]string{"status": "cloned", "id": req.NewID, "source_id": id})
-	})
+	}, requireSnapshotScope)
 
 	// POST /api/tasks/:id/rollback — historical rollback
 	api.POST("/tasks/:id/rollback", func(c echo.Context) error {
@@ -853,7 +863,7 @@ func newE2BServer(runClusterWorker bool) (*echo.Echo, error) {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("rollback succeeded but reloading state failed: %v", err)})
 		}
 		return c.JSON(http.StatusOK, map[string]interface{}{"status": "rolled_back", "id": id, "snapshot_id": req.SnapshotID, "state": st})
-	})
+	}, requireSnapshotScope)
 
 	// --- Audit ledger (plan.md §14) ---
 
