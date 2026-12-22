@@ -48,6 +48,10 @@ const (
 	// (often 30–60s on CDNs) does not churn the eBPF whitelist. The
 	// effective lifetime is min(max(DNS TTL, minLearnTTL), learn_ttl).
 	minLearnTTL = 300 * time.Second
+	// MaxLearnTTL is the hard ceiling for the configurable learn_ttl cap
+	// (CubeSandbox e22c54e8's 86400s upper bound): without it an operator
+	// could pin learned IPs forever, keeping revoked endpoints reachable.
+	MaxLearnTTL = 24 * time.Hour
 )
 
 // MapWriter is the per-task eBPF whitelist-map sink. Implementations must be
@@ -474,8 +478,11 @@ func (l *Learner) Enabled() bool {
 }
 
 // SetLearnTTL changes the TTL cap for FUTURE inserts (existing entries keep
-// their expiry).
+// their expiry). Values above MaxLearnTTL are clamped to it.
 func (l *Learner) SetLearnTTL(d time.Duration) {
+	if d > MaxLearnTTL {
+		d = MaxLearnTTL
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.maxTTL = d

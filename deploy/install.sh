@@ -81,7 +81,11 @@ preflight() {
   local port
   for port in 8080 3000; do
     if command -v ss >/dev/null 2>&1; then
-      if ss -ltn "sport = :$port" 2>/dev/null | grep -q LISTEN; then
+      # Process substitution keeps the producer's exit status out of the
+      # pipefail verdict: with a plain `ss ... | grep -q`, grep exits after
+      # the first match, ss dies on SIGPIPE and a listening port could be
+      # misreported as free (CubeSandbox 8ca7ed6e class of bug).
+      if grep -q LISTEN <(ss -ltn "sport = :$port" 2>/dev/null); then
         warn "port $port already in use — stop the listener or change the unit's -port flag"
         ok=0
       else

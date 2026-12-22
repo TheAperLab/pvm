@@ -132,6 +132,15 @@ type ContainerState struct {
 	SpecFP    string            `json:"spec_fingerprint,omitempty"`
 	Metadata  map[string]string `json:"metadata,omitempty"`
 
+	// Template is the E2B templateID the sandbox was created from. It is
+	// persisted separately from Name (the sandbox's own generated name) so
+	// Info/List keep reporting the original template across pause/resume.
+	Template string `json:"template,omitempty"`
+	// CPUCount / MemoryMB snapshot the create-time sandbox shape so the
+	// E2B Info/List views can report it without re-reading the spec file.
+	CPUCount int   `json:"cpu_count,omitempty"`
+	MemoryMB int64 `json:"memory_mb,omitempty"`
+
 	// Lifecycle config snapshot (from TaskSpec.Lifecycle) so API endpoints
 	// can honor idle/resume policy without re-reading the spec file.
 	IdleTimeout string `json:"idle_timeout,omitempty"`
@@ -291,6 +300,9 @@ func (s *ContainerState) snapshotLocked() *ContainerState {
 		StartedAt:   s.StartedAt,
 		EndedAt:     s.EndedAt,
 		SpecFP:      s.SpecFP,
+		Template:    s.Template,
+		CPUCount:    s.CPUCount,
+		MemoryMB:    s.MemoryMB,
 		IdleTimeout: s.IdleTimeout,
 		AutoResume:  s.AutoResume,
 		MCP:         s.MCP,

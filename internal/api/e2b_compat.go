@@ -30,6 +30,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -47,8 +48,8 @@ const (
 	// neverTimeoutSentinel is the three-value timeout's "never reclaim"
 	// marker (SDK NeverTimeout / E2B NEVER_TIMEOUT).
 	neverTimeoutSentinel = -1
-	// defaultSandboxTimeout is applied when create omits timeout or
-	// sends 0 (server default).
+	// defaultSandboxTimeout is applied when create omits the timeout
+	// entirely (an explicit 0 means "expire immediately", not "default").
 	defaultSandboxTimeout = 5 * time.Minute
 )
 
@@ -123,14 +124,33 @@ type e2bLifecycleView struct {
 // epoch. Kept well inside year 9999 so JS Date formatting stays sane.
 var e2bNeverEndAt = time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)
 
-// e2bSandboxState maps a PVM lifecycle status onto the SDK's two-value
-// state. A suspended task (shallow freeze or deep pause) reads as "paused";
-// everything else the SDK can connect to reads as "running".
+// e2bSandboxState maps a PVM lifecycle status onto the SDK-facing state.
+// A suspended task (shallow freeze or deep pause) reads as "paused" and
+// the booting/reviving transient states read as "running". Everything
+// else — stopped, exited, failed, destroy, or a status this build does
+// not recognize — maps to "unknown" instead of falling back to "running":
+// defaulting to healthy would let a dead sandbox pass for a live one
+// (CubeSandbox 28301e32's default-deny mapping).
 func e2bSandboxState(st *state.ContainerState) string {
-	if st.Status == state.StatusSuspended {
+	switch st.Status {
+	case state.StatusSuspended:
 		return "paused"
+	case state.StatusRunning, state.StatusPending, state.StatusProvisioning,
+		state.StatusReady, state.StatusResuming:
+		return "running"
+	default:
+		return "unknown"
 	}
-	return "running"
+}
+
+// sandboxTemplateID prefers the persisted create-time templateID; states
+// written before that field existed fall back to the historical Name
+// mapping.
+func sandboxTemplateID(st *state.ContainerState) string {
+	if st.Template != "" {
+		return st.Template
+	}
+	return st.Name
 }
 
 // buildE2BSandboxInfo renders the info view for a loaded task state. The
@@ -149,13 +169,15 @@ func buildE2BSandboxInfo(st *state.ContainerState) e2bSandboxInfoView {
 	}
 	return e2bSandboxInfoView{
 		SandboxID:   st.ID,
-		TemplateID:  st.Name,
+		TemplateID:  sandboxTemplateID(st),
 		Metadata:    st.Metadata,
 		EnvdVersion: envdCompatVersion(),
 		StartedAt:   st.StartedAt,
 		EndAt:       endAt,
 		State:       e2bSandboxState(st),
 		Lifecycle:   lc,
+		CPUCount:    st.CPUCount,
+		MemoryMB:    st.MemoryMB,
 	}
 }
 
@@ -208,14 +230,25 @@ func registerE2BCompat(e *echo.Echo, reg *KeyRegistry, autoMgr *lifecycle.Manage
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"message": err.Error()})
 		}
+		// Deterministic ordering for SDK/UI refreshes: newest first, with
+		// the sandbox ID as the tie-breaker so equal timestamps cannot
+		// reshuffle between calls (CubeSandbox b8a57318).
+		sort.Slice(all, func(i, j int) bool {
+			if !all[i].StartedAt.Equal(all[j].StartedAt) {
+				return all[i].StartedAt.After(all[j].StartedAt)
+			}
+			return all[i].ID < all[j].ID
+		})
 		views := make([]e2bSandboxView, 0, len(all))
 		for _, st := range all {
 			views = append(views, e2bSandboxView{
 				SandboxID:  st.ID,
 				ClientID:   "",
-				TemplateID: st.Name,
+				TemplateID: sandboxTemplateID(st),
 				Metadata:   st.Metadata,
 				StartedAt:  st.StartedAt,
+				CPUCount:   st.CPUCount,
+				MemoryMB:   st.MemoryMB,
 			})
 		}
 		return c.JSON(http.StatusOK, views)
@@ -227,7 +260,8 @@ func registerE2BCompat(e *echo.Echo, reg *KeyRegistry, autoMgr *lifecycle.Manage
 	// E2B's "server error" (500 + message), which the SDKs report cleanly.
 	//
 	// timeout (query `timeout` or JSON `timeout`) is the three-value idle
-	// TTL: omitted/0 = defaultSandboxTimeout, -1 = never, N>0 = N seconds.
+	// TTL: omitted = defaultSandboxTimeout, 0 = expire immediately,
+	// -1 = never, N>0 = N seconds.
 	e.POST("/sandboxes", func(c echo.Context) error {
 		var req struct {
 			TemplateID string            `json:"templateID"`
@@ -304,6 +338,13 @@ func registerE2BCompat(e *echo.Echo, reg *KeyRegistry, autoMgr *lifecycle.Manage
 		if len(req.Metadata) > 0 {
 			st.Metadata = req.Metadata
 		}
+		// Keep the ORIGINAL templateID and the create-time shape: Name
+		// holds the generated sandbox name, so without these fields a
+		// paused-then-read sandbox would report its own name as the
+		// template and zero cpu/memory.
+		st.Template = req.TemplateID
+		st.CPUCount = 1
+		st.MemoryMB = memBytes / (1024 * 1024)
 		if mcpJSON != "" {
 			st.MCP = mcpJSON
 		}
@@ -417,8 +458,8 @@ func registerE2BCompat(e *echo.Echo, reg *KeyRegistry, autoMgr *lifecycle.Manage
 		if err := c.Bind(&req); err != nil {
 			return c.JSON(http.StatusBadRequest, map[string]string{"message": err.Error()})
 		}
-		if req.Duration < 0 || req.Duration > 3600 {
-			return c.JSON(http.StatusBadRequest, map[string]string{"message": "duration must be between 0 and 3600 seconds"})
+		if req.Duration < neverTimeoutSentinel || req.Duration > 3600 {
+			return c.JSON(http.StatusBadRequest, map[string]string{"message": "duration must be -1 (never expire) or between 0 and 3600 seconds"})
 		}
 		id, err := resolveSandboxID(shortID)
 		if errors.Is(err, os.ErrNotExist) {
@@ -435,7 +476,14 @@ func registerE2BCompat(e *echo.Echo, reg *KeyRegistry, autoMgr *lifecycle.Manage
 		if err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"message": err.Error()})
 		}
-		st.Deadline = time.Now().UTC().Add(time.Duration(req.Duration) * time.Second)
+		// duration=-1 is the NEVER_TIMEOUT sentinel: clear the deadline so
+		// the watchdog stops reclaiming this sandbox (runtime set_timeout
+		// with the never value).
+		if req.Duration == neverTimeoutSentinel {
+			st.Deadline = time.Time{}
+		} else {
+			st.Deadline = time.Now().UTC().Add(time.Duration(req.Duration) * time.Second)
+		}
 		if err := state.SaveState(id, st); err != nil {
 			return c.JSON(http.StatusInternalServerError, map[string]string{"message": err.Error()})
 		}
@@ -504,9 +552,17 @@ func registerE2BCompat(e *echo.Echo, reg *KeyRegistry, autoMgr *lifecycle.Manage
 				"message": fmt.Sprintf("sandbox is %s and cannot be connected to", st.Status),
 			})
 		}
+		// Terminal-state check AFTER any resume + reload, not just as a
+		// preflight: a sandbox that exited while being revived must not
+		// surface as a successful connect (CubeSandbox cbaf1212).
+		if st.Status != state.StatusRunning {
+			return c.JSON(http.StatusConflict, map[string]string{
+				"message": fmt.Sprintf("sandbox is %s and cannot be connected to", st.Status),
+			})
+		}
 		// A connect WITHOUT a timeout leaves the deadline alone; a supplied
-		// one applies the create-time contract (-1 = never, 0/omitted =
-		// default window, N>0 = N seconds).
+		// one applies the create-time contract (-1 = never, 0 = expire
+		// immediately, omitted = default window, N>0 = N seconds).
 		if timeoutRaw != "" {
 			if neverExpire {
 				st.Deadline = time.Time{}
@@ -542,10 +598,11 @@ func normalizeMCPConfig(raw json.RawMessage) (string, error) {
 	return string(canon), nil
 }
 
-// parseSandboxTimeout interprets the three-value create timeout:
-// omitted/empty/0 = defaultSandboxTimeout, -1 = never (zero Deadline),
-// N>0 = N seconds. The boolean is true only for -1. Non-integer input
-// and values below the never sentinel return an error.
+// parseSandboxTimeout interprets the three-value create/connect timeout
+// (E2B semantics): omitted/empty = defaultSandboxTimeout, 0 = expire
+// immediately (the watchdog reclaims on its next sweep), -1 = never (zero
+// Deadline), N>0 = N seconds. The boolean is true only for -1. Non-integer
+// input and values below the never sentinel return an error.
 func parseSandboxTimeout(raw string) (time.Duration, bool, error) {
 	if raw == "" {
 		return defaultSandboxTimeout, false, nil
@@ -556,11 +613,14 @@ func parseSandboxTimeout(raw string) (time.Duration, bool, error) {
 	}
 	switch {
 	case n < neverTimeoutSentinel:
-		return 0, false, fmt.Errorf("timeout must be 0, -1 (never), or a positive number of seconds")
+		return 0, false, fmt.Errorf("timeout must be 0 (immediate), -1 (never), or a positive number of seconds")
 	case n == neverTimeoutSentinel:
 		return 0, true, nil
 	case n == 0:
-		return defaultSandboxTimeout, false, nil
+		// Zero is an EXPLICIT immediate expiry, not "use the default":
+		// conflating the two loses the caller's intent (CubeSandbox
+		// 4166d3ad's three-value contract).
+		return 0, false, nil
 	default:
 		return time.Duration(n) * time.Second, false, nil
 	}

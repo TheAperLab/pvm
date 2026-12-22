@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"uml-container/internal/snapshot"
 	"uml-container/internal/state"
@@ -179,6 +180,12 @@ func (m *Manager) DeepResume(taskID string) error {
 		// stands: the caller sees the persist failure and can retry the
 		// save, while quota stays consistent with the running process.
 		return err
+	}
+	// Mirror shallow Resume: DeepPause disarmed the idle timer, so a
+	// deep-resumed task must be re-armed here or it stays exempt from
+	// autopause for the rest of its life.
+	if d, derr := time.ParseDuration(st.IdleTimeout); derr == nil && d > 0 {
+		m.Arm(taskID, d)
 	}
 	return nil
 }

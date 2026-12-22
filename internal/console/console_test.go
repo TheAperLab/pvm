@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -334,5 +335,94 @@ func TestRingTwoSegmentReadCrossesWrap(t *testing.T) {
 		if string(out) != string(want) {
 			t.Fatalf("iter %d: window corrupted:\n got %q\nwant %q", i, out, want)
 		}
+	}
+}
+
+func TestFindMarkerEnd(t *testing.T) {
+	const token = "abc123"
+	prefix := "__PVM_E_" + token + "__:"
+	tests := []struct {
+		name     string
+		input    string
+		wantExit int // negative means "no complete marker yet"
+	}{
+		{"LF terminated", "out\n" + prefix + "0\n", 0},
+		{"multi-digit LF", prefix + "127\n", 127},
+		{"CRLF terminated", prefix + "42\r\n", 42},
+		{"multi-digit CRLF", prefix + "255\r\n", 255},
+		{"first digit only keeps waiting", prefix + "1", -1},
+		{"digits at buffer end keep waiting", prefix + "127", -1},
+		{"lone CR at buffer end keeps waiting", prefix + "127\r", -1},
+		{"echoed literal $? does not match", prefix + "$?\n", -1},
+		{"no digits before LF", prefix + "\n", -1},
+		{"digits glued to junk rejected", prefix + "12x\n", -1},
+		{"CR without LF rejected", prefix + "12\rx\n", -1},
+		{"junk candidate skipped for later valid marker",
+			prefix + "12x\n" + prefix + "34\n", 34},
+		{"no marker at all", "hello\n", -1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			start, end, exit := findMarkerEnd([]byte(tc.input), token)
+			if tc.wantExit < 0 {
+				if start != -1 || end != -1 || exit != -1 {
+					t.Fatalf("findMarkerEnd(%q) = (%d, %d, %d), want (-1, -1, -1)",
+						tc.input, start, end, exit)
+				}
+				return
+			}
+			if start < 0 {
+				t.Fatalf("findMarkerEnd(%q) did not find the marker", tc.input)
+			}
+			if got, want := tc.input[start:end], prefix+strconv.Itoa(tc.wantExit); got != want {
+				t.Fatalf("marker slice = %q, want %q", got, want)
+			}
+			if exit != tc.wantExit {
+				t.Fatalf("exit = %d, want %d", exit, tc.wantExit)
+			}
+		})
+	}
+}
+
+// Regression: the END marker arrives in chunks, so Exec must not parse the
+// exit code until the digits are followed by a complete line terminator.
+// Otherwise a split "127" is misreported as exit 1.
+func TestExecSplitMarkerWaitsForLineEnd(t *testing.T) {
+	tests := []struct {
+		name     string
+		first    string // replaces $? in the first chunk
+		second   string // completes the marker line
+		wantExit int
+	}{
+		{"LF split multi-digit exit", "1", "27\n", 127},
+		{"CRLF split before LF", "42\r", "\n", 42},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := newSession("split-marker", defaultRingSize)
+			sess.SetStdin(execTestStdin(func(p []byte) (int, error) {
+				lines := strings.Split(string(p), "\n")
+				begin := strings.Trim(strings.TrimPrefix(lines[1], "echo "), `"`)
+				end := strings.Trim(strings.TrimPrefix(lines[3], "echo "), `"`)
+				marker := strings.Replace(end, "$?", tc.first, 1)
+				if _, err := sess.Write([]byte(begin + "\n" + marker)); err != nil {
+					return 0, err
+				}
+				// Complete the marker only after Exec has observed the
+				// partial chunk on its own.
+				go func() {
+					time.Sleep(150 * time.Millisecond)
+					sess.Write([]byte(tc.second))
+				}()
+				return len(p), nil
+			}))
+			res, err := sess.Exec(context.Background(), "cmd", 5*time.Second)
+			if err != nil {
+				t.Fatalf("exec: %v", err)
+			}
+			if res.ExitCode != tc.wantExit {
+				t.Fatalf("exit = %d, want %d", res.ExitCode, tc.wantExit)
+			}
+		})
 	}
 }

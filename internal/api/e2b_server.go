@@ -454,6 +454,15 @@ func NewE2BServer() (*echo.Echo, error) {
 		if taskID == "" {
 			return c.JSON(http.StatusBadRequest, map[string]string{"error": "task id required (?task= or X-Task-Id)"})
 		}
+		// Refuse to execute against a dead task BEFORE applying lifecycle
+		// policy (default-deny discipline, CubeSandbox 28301e32/cbaf1212).
+		// Suspended tasks keep their existing behavior (auto-resume when
+		// configured); only terminal/failed/quarantined tasks are rejected.
+		if st, serr := state.LoadState(taskID); serr == nil && taskUnusableForExec(st) {
+			return c.JSON(http.StatusConflict, map[string]string{
+				"error": fmt.Sprintf("task is %s and cannot execute commands", st.Status),
+			})
+		}
 		// API activity counts for lifecycle policy: bump the idle timer of a
 		// Running task, or auto-resume a Suspended one when its config allows.
 		// st is nil here: /exec does not need the state itself, so the helper
@@ -1898,6 +1907,14 @@ func bumpIdleTimer(st *state.ContainerState, autoMgr *lifecycle.Manager) {
 	if d, derr := time.ParseDuration(st.IdleTimeout); derr == nil && d > 0 {
 		autoMgr.Reset(st.ID, d)
 	}
+}
+
+// taskUnusableForExec reports whether running further commands against the
+// task is meaningless or unsafe: a terminal FSM state (destroy/stopped/
+// exited), a failed task, or a quarantined one. Booting/review/completed
+// states keep their historical behavior.
+func taskUnusableForExec(st *state.ContainerState) bool {
+	return st.Status.Terminal() || st.Status == state.StatusFailed || st.Status == state.StatusQuarantined
 }
 
 // lifecycleActivity applies the task's lifecycle policy on API activity:

@@ -114,6 +114,14 @@ func (m *Manager) Resume(taskID string) error {
 	if err != nil {
 		return err
 	}
+	// Idempotent success when the task is ALREADY Running (CubeSandbox
+	// cfb7f501): the caller's target state is reached, which is different
+	// from a task that genuinely cannot be resumed. The signal is only
+	// issued from the freshly loaded state — every other non-Suspended
+	// status remains an invalid transition.
+	if st.Status == state.StatusRunning {
+		return nil
+	}
 	if st.Status != state.StatusSuspended {
 		return state.ErrInvalidTransition
 	}

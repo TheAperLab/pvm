@@ -123,7 +123,7 @@ echo "$OUT" | grep -q "Loaded TaskSpec" || fail "config not loaded: $OUT"
 STATE=$(cat "$PVM_STATE_ROOT/eph-run/state.json" 2>/dev/null || fail "no state.json: $OUT")
 echo "$STATE" | jq -e '.status == "failed"' >/dev/null || fail "status not failed: $STATE"
 # ...but NO qcow2 overlay may exist (ephemeral never provisions one).
-if find "$PVM_STATE_ROOT/eph-run" -name '*.qcow2' | grep -q .; then
+if grep -q . <(find "$PVM_STATE_ROOT/eph-run" -name '*.qcow2'); then
     fail "ephemeral task left an overlay: $(find "$PVM_STATE_ROOT/eph-run" -name '*.qcow2')"
 fi
 echo "   failed launch, no overlay residue ✓"
@@ -153,7 +153,7 @@ echo "$OUT" | grep -q "Loaded TaskSpec" || fail "config not loaded: $OUT"
 echo "$OUT" | grep -q "overrides leave spec invalid" \
     && fail "CLI -ephemeral wrongly conflicted with compact_on_exit: $OUT"
 # ...and the ephemeral launch still leaves no overlay behind.
-if find "$PVM_STATE_ROOT/eph-conflict" -name '*.qcow2' 2>/dev/null | grep -q .; then
+if grep -q . <(find "$PVM_STATE_ROOT/eph-conflict" -name '*.qcow2' 2>/dev/null); then
     fail "ephemeral override task left an overlay: $(find "$PVM_STATE_ROOT/eph-conflict" -name '*.qcow2')"
 fi
 echo "   override drops compact_on_exit, no conflict ✓"

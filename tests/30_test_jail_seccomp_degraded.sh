@@ -157,7 +157,7 @@ enforce_landlock = true
 EOF
 
 "$TMP/agentpvm" run -config "$SPEC_DEGRADED" -kernel "$TMP/fake_kernel" > "$TMP/agentpvm_run.log" 2>&1 || fail "agentpvm run failed: $(cat "$TMP/agentpvm_run.log")"
-cat "$TMP/agentpvm_run.log" | grep -q "Loaded TaskSpec" || fail "TaskSpec not loaded"
+grep -q "Loaded TaskSpec" "$TMP/agentpvm_run.log" || fail "TaskSpec not loaded"
 
 # Verify Audit Ledger recorded the security degraded warning
 # The ledger dir name IS the task id (audit.Open(<root>/<task>/ledger.jsonl)),
@@ -172,7 +172,7 @@ grep -q "taskspec loaded" "$LEDGER_FILE" || fail "ledger missing taskspec record
 # so the warning is correctly absent — assert it only when 3a failed closed.
 if [ "$HOST_DEGRADED" -eq 1 ]; then
     grep -q '"action":"security:degraded_warning"' "$LEDGER_FILE" || fail "ledger missing security:degraded_warning record"
-    grep '"action":"security:degraded_warning"' "$LEDGER_FILE" | grep -q '"task":"audit-task-degraded"' || fail "degraded_warning record not attributed to audit-task-degraded"
+    grep -q '"task":"audit-task-degraded"' <(grep '"action":"security:degraded_warning"' "$LEDGER_FILE") || fail "degraded_warning record not attributed to audit-task-degraded"
     echo "   degraded host: security:degraded_warning ledger record verified ✓"
 else
     echo "   full-capability host: no degraded_warning expected (nothing bypassed) ✓"

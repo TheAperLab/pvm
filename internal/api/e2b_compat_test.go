@@ -172,7 +172,7 @@ func TestParseSandboxTimeout(t *testing.T) {
 		wantErr   bool
 	}{
 		{"omitted uses default", "", defaultSandboxTimeout, false, false},
-		{"zero uses default", "0", defaultSandboxTimeout, false, false},
+		{"zero expires immediately", "0", 0, false, false},
 		{"never sentinel", "-1", 0, true, false},
 		{"positive seconds", "300", 300 * time.Second, false, false},
 		{"below sentinel rejected", "-2", 0, false, true},

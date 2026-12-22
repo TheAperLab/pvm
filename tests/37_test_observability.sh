@@ -48,7 +48,7 @@ curl -sf "$API/version" | jq -e '.version and .commit and .goos and .goarch' >/d
 echo "--- 3. /metrics requires auth by default"
 CODE=$(curl -s -o /dev/null -w "%{http_code}" "$API/metrics")
 [ "$CODE" = "401" ] || fail "metrics unauth must 401, got $CODE"
-curl -sf -H "$AUTH" "$API/metrics" | grep -q "^# TYPE pvm_uptime_seconds gauge" || fail "metrics must be prometheus text"
+grep -q "^# TYPE pvm_uptime_seconds gauge" <(curl -sf -H "$AUTH" "$API/metrics") || fail "metrics must be prometheus text"
 
 echo "--- 4. hitting exec bumps a metric"
 mkdir -p "$PVM_STATE_ROOT/t-obs"

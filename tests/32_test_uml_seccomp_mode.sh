@@ -139,7 +139,7 @@ write_spec "$SPEC_ON" "sec32-on" "on"
 LOG_ON="$(console_log sec32-on)"
 [ -f "$LOG_ON" ] || fail "console log missing for sec32-on"
 grep -q FAKE_KERNEL_DONE "$LOG_ON" || fail "fake kernel did not run for sec32-on: $(cat "$LOG_ON")"
-grep "^KERNEL_ARGV:" "$LOG_ON" | grep -qw "seccomp=on" \
+grep -qw "seccomp=on" <(grep "^KERNEL_ARGV:" "$LOG_ON") \
     || fail "kernel cmdline missing seccomp=on: $(grep '^KERNEL_ARGV:' "$LOG_ON")"
 echo "   kernel cmdline carries seccomp=on ✓"
 
@@ -159,7 +159,7 @@ SPEC_AUTO="$TMP/seccomp_auto.toml"
 write_spec "$SPEC_AUTO" "sec32-auto" "auto"
 "$TMP/agentpvm" run -config "$SPEC_AUTO" -kernel "$TMP/fake_kernel" > "$TMP/run_auto.log" 2>&1 \
     || { cat "$TMP/run_auto.log"; fail "agentpvm run (auto) failed"; }
-grep "^KERNEL_ARGV:" "$(console_log sec32-auto)" | grep -qw "seccomp=auto" \
+grep -qw "seccomp=auto" <(grep "^KERNEL_ARGV:" "$(console_log sec32-auto)") \
     || fail "kernel cmdline missing seccomp=auto: $(grep '^KERNEL_ARGV:' "$(console_log sec32-auto)")"
 REC_AUTO=$(grep '"action":"security:uml_seccomp"' "$PVM_AUDIT_ROOT/sec32-auto/ledger.jsonl") \
     || fail "ledger missing security:uml_seccomp record for auto"
@@ -175,7 +175,7 @@ write_spec "$SPEC_OFF" "sec32-off" ""
     || { cat "$TMP/run_off.log"; fail "agentpvm run (default off) failed"; }
 LOG_OFF="$(console_log sec32-off)"
 grep -q FAKE_KERNEL_DONE "$LOG_OFF" || fail "fake kernel did not run for sec32-off: $(cat "$LOG_OFF")"
-if grep "^KERNEL_ARGV:" "$LOG_OFF" | grep -q "seccomp="; then
+if grep -q "seccomp=" <(grep "^KERNEL_ARGV:" "$LOG_OFF"); then
     fail "default spec must NOT pass seccomp= to the kernel: $(grep '^KERNEL_ARGV:' "$LOG_OFF")"
 fi
 if grep -q "security:uml_seccomp" "$PVM_AUDIT_ROOT/sec32-off/ledger.jsonl" 2>/dev/null; then
