@@ -298,6 +298,29 @@ func TestFreezerWorkRetriesWhenSlotsAreBusy(t *testing.T) {
 	}
 }
 
+func TestFreezerSweepReservesFirstTaskBlockedByCapacity(t *testing.T) {
+	slots := make(chan struct{}, 1)
+	slots <- struct{}{}
+	sweep := freezerSweep{slots: slots}
+	ran := make(chan string, 2)
+	sweep.queue(4, "waiting-freezer", func() { ran <- "waiting" })
+	<-slots // another worker completes before the end of the sweep
+	sweep.queue(0, "later-freezer", func() { ran <- "later" })
+	if len(slots) != 0 || sweep.next != 4 {
+		t.Fatalf("sweep lost the first waiting task: next = %d, slots used = %d", sweep.next, len(slots))
+	}
+	sweep = freezerSweep{slots: slots, next: sweep.next}
+	sweep.queue(sweep.next, "waiting-freezer", func() { ran <- "waiting" })
+	select {
+	case who := <-ran:
+		if who != "waiting" {
+			t.Fatalf("resumed sweep ran %s first", who)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("next sweep did not start the waiting task")
+	}
+}
+
 func TestReconcileOnlineCheckpointFreeze(t *testing.T) {
 	for _, tt := range []struct {
 		name       string

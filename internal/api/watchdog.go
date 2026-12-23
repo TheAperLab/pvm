@@ -165,9 +165,8 @@ func sweepDeadlines(autoMgr *lifecycle.Manager) {
 		return
 	}
 	now := time.Now().UTC()
-	// Resume after the last queued freezer job so repeatedly slow tasks
-	// cannot take the first slots on every sweep.
 	start := int(freezerCursor.Load() % uint64(len(states)))
+	freezers := freezerSweep{slots: freezerSlots, next: start}
 	for offset := range states {
 		i := (start + offset) % len(states)
 		st := states[i]
@@ -181,9 +180,15 @@ func sweepDeadlines(autoMgr *lifecycle.Manager) {
 		}
 		checkNetworkBudget(st, budgetMB)
 		if st.E2BSandbox && clusterFreezePending(st.ID) {
-			if queueTaskWork(freezerSlots, st.ID, func() { reconcileClusterFreeze(autoMgr, st.ID) }) {
-				freezerCursor.Store(uint64(i + 1))
-			}
+			freezers.queue(i, st.ID, func() { reconcileClusterFreeze(autoMgr, st.ID) })
+			continue
+		}
+		if snapshot.RawFreezePending(st.ID) {
+			freezers.queue(i, st.ID, func() {
+				if err := snapshot.ReconcileRawFreeze(st.ID); err != nil && !errors.Is(err, unix.EWOULDBLOCK) {
+					log.Printf("watchdog: recover snapshot freezer for %s: %v", st.ID, err)
+				}
+			})
 			continue
 		}
 		if st.Status == state.StatusResuming {
@@ -203,11 +208,9 @@ func sweepDeadlines(autoMgr *lifecycle.Manager) {
 		if !st.Deadline.IsZero() && now.After(st.Deadline) {
 			if st.E2BAutoPause {
 				if st.Status == state.StatusRunning && state.PIDIdentityOK(st) {
-					if queueTaskWork(freezerSlots, st.ID, func() {
+					freezers.queue(i, st.ID, func() {
 						applySandboxDeadline(autoMgr, st.ID, now, true, false)
-					}) {
-						freezerCursor.Store(uint64(i + 1))
-					}
+					})
 				}
 			} else {
 				queueDeadlineWork(st.ID, func(hook bool) { applySandboxDeadline(autoMgr, st.ID, now, false, hook) })
@@ -225,6 +228,30 @@ func sweepDeadlines(autoMgr *lifecycle.Manager) {
 				tryIdleReclaim(st.ID, now, s.Lifecycle.ReclaimMemoryMB, s.Lifecycle.ReclaimAfter)
 			})
 		}
+	}
+	freezerCursor.Store(uint64(freezers.next))
+}
+
+// freezerSweep reserves the first task refused for capacity as the next
+// sweep's starting point. Later tasks in this sweep can't take a slot that
+// happens to open after that refusal.
+type freezerSweep struct {
+	slots chan struct{}
+	next  int
+	full  bool
+}
+
+func (s *freezerSweep) queue(index int, id string, work func()) {
+	if s.full {
+		return
+	}
+	if len(s.slots) == cap(s.slots) {
+		s.next = index
+		s.full = true
+		return
+	}
+	if queueTaskWork(s.slots, id, work) {
+		s.next = index + 1
 	}
 }
 

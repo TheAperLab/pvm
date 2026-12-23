@@ -8,6 +8,7 @@ go_library(
         "criu.go",
         "delete_guard.go",
         "event.go",
+        "raw_freeze.go",
         "rollback.go",
         "tar_archive.go",
         "task_disk.go",

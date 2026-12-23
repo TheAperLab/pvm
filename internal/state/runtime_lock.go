@@ -1,10 +1,13 @@
 package state
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 )
 
 // ClaimRuntime excludes other launches and disk restores until cleanup ends.
@@ -28,6 +31,27 @@ func LockLifecycle(id string) (func(), error) {
 		return nil, err
 	}
 	return tryFileLock(filepath.Join(dir, ".resume.lock"))
+}
+
+// WaitLifecycle waits for another lifecycle operation without changing the
+// fail-fast behavior of LockLifecycle.
+func WaitLifecycle(ctx context.Context, id string) (func(), error) {
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		unlock, err := LockLifecycle(id)
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			return unlock, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-tick.C:
+		}
+	}
 }
 
 func tryFileLock(path string) (func(), error) {

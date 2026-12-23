@@ -116,6 +116,16 @@ func currentIncident() *incident.Controller {
 			return nil
 		},
 		FreezeRuntime: func(taskID string) error {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			unlock, err := state.WaitLifecycle(ctx, taskID)
+			if errors.Is(err, os.ErrNotExist) {
+				return nil // no local runtime
+			}
+			if err != nil {
+				return fmt.Errorf("incident: lock task freezer: %w", err)
+			}
+			defer unlock()
 			m := cgroup.NewManager()
 			if err := m.Freeze(taskID); err != nil {
 				// A missing cgroup (CI hosts without the pvm tree, or an
@@ -126,12 +136,19 @@ func currentIncident() *incident.Controller {
 				}
 				return err
 			}
+			adoptErr := snapshot.AdoptRawFreezeLocked(taskID)
 			// Reflect the freeze in lifecycle state where the FSM allows.
-			if st, err := state.LoadState(taskID); err == nil && st != nil && st.Status == state.StatusRunning {
-				_ = st.Transition(state.StatusSuspended, state.ActorController, "incident: freeze")
-				_ = state.SaveState(taskID, st)
+			st, err := state.LoadState(taskID)
+			if errors.Is(err, os.ErrNotExist) {
+				return adoptErr
 			}
-			return nil
+			if err != nil || st.Status != state.StatusRunning {
+				return errors.Join(adoptErr, err)
+			}
+			if err := st.Transition(state.StatusSuspended, state.ActorController, "incident: freeze"); err != nil {
+				return errors.Join(adoptErr, err)
+			}
+			return errors.Join(adoptErr, state.SaveState(taskID, st))
 		},
 		Terminate: func(taskID string) error {
 			st, err := state.LoadState(taskID)

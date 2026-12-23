@@ -751,6 +751,7 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 	st.VolumeBindings = nil
 	st.VolumesSurviveDetach = nil
 	st.VhostDiskGate = false
+	st.VhostSnapshotProtocol = 0
 	if !st.ReuseOverlay {
 		st.ActiveOverlay = ""
 	}
@@ -1138,6 +1139,9 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 		sockPath = sock
 		vhostBackend = backend
 		st.VhostDiskGate = vhost.SupportsLiveSnapshot(backend)
+		if st.VhostDiskGate {
+			st.VhostSnapshotProtocol = vhost.DiskSnapshotProtocol
+		}
 		// The namespaced monitor connects to the vhost socket through an
 		// in-jail bind of the HOST path: it must be able to traverse the
 		// state dir (o+x, no list) and write the socket inode (connect
@@ -1915,7 +1919,17 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 	if d, err := time.ParseDuration(s.Budget.MaxWallTime); err == nil {
 		st.Deadline = time.Now().Add(d)
 	}
+	deadlineCtx, cancelDeadline := context.WithCancel(ctx)
+	var deadlineDone chan struct{}
+	defer func() {
+		cancelDeadline()
+		if deadlineDone != nil {
+			// Keep the runtime claim until an already-started callback returns.
+			<-deadlineDone
+		}
+	}()
 	failStartup := func(err error) error {
+		cancelDeadline()
 		if p != nil && p.Cmd != nil && p.Cmd.Process != nil {
 			_ = p.Cmd.Process.Kill()
 			_ = m.Launcher.Wait(p)
@@ -1933,7 +1947,11 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 	// Stage 2 inherits the verified cgroup and starts after state and audit publication.
 	jailEnv.SignalReady()
 	if s.Budget.MaxWallTime != "" && !st.Deadline.IsZero() {
-		go m.watchDeadline(ctx, taskID, st.Deadline)
+		deadlineDone = make(chan struct{})
+		go func(deadline time.Time) {
+			defer close(deadlineDone)
+			m.watchDeadline(deadlineCtx, taskID, deadline)
+		}(st.Deadline)
 	}
 	// The booted guest owns the overlay from here on, including on hook failure.
 	overlayCommitted = true
@@ -1970,6 +1988,7 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 
 	// Block until the kernel exits.
 	waitErr := m.Launcher.Wait(p)
+	cancelDeadline()
 
 	cleanupVolumes()
 	if lifecycle.IsDeepPaused(taskID) {
@@ -2061,7 +2080,7 @@ func (m *Manager) watchDeadline(ctx context.Context, taskID string, deadline tim
 	case <-ctx.Done():
 		return
 	case <-t.C:
-		if m.IncidentHandler != nil {
+		if ctx.Err() == nil && m.IncidentHandler != nil {
 			m.IncidentHandler.OnBudgetExceeded(taskID)
 		}
 	}

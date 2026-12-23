@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"uml-container/internal/cgroup"
+	"uml-container/internal/snapshot"
 	"uml-container/internal/state"
 	"uml-container/internal/volume"
 )
@@ -127,7 +128,7 @@ func (m *Manager) Resume(taskID string) error {
 	// issued from the freshly loaded state — every other non-Suspended
 	// status remains an invalid transition.
 	if st.Status == state.StatusRunning {
-		return nil
+		return snapshot.ReconcileRawFreezeLocked(st)
 	}
 	if st.Status == state.StatusResuming && st.Metadata["pause_mode"] != "deep" {
 		if err := m.reconcileShallowResume(st); err != nil {

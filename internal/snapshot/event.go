@@ -380,6 +380,9 @@ func CreateEventSnapshotContext(ctx context.Context, taskID, eventID, auditHash 
 	}
 	var releaseIO func()
 	if vhostLive {
+		if st.VhostSnapshotProtocol != vhost.DiskSnapshotProtocol {
+			return nil, fmt.Errorf("%w: live vhost backend does not support this snapshot stream protocol; restart the task or capture it offline", ErrSnapshotInUse)
+		}
 		if !st.VhostDiskGate || st.Metadata[state.MetaPIDStart] == "" ||
 			(st.Status != state.StatusRunning && st.Status != state.StatusSuspended) {
 			return nil, fmt.Errorf("%w: live vhost backend cannot capture safely; stop the task first", ErrSnapshotInUse)
@@ -549,12 +552,16 @@ func CreateEventSnapshotContext(ctx context.Context, taskID, eventID, auditHash 
 		overlayDst = filepath.Join(targetDir, "overlay.qcow2")
 		// Create a new overlay branching from the current overlay (instant copy)
 		if err := cow.CreateOverlay(ctx, overlaySrc, overlayDst); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				_ = os.RemoveAll(targetDir)
+				return nil, ctxErr
+			}
 			// Fallback: stream-copy the file — a disk overlay can be far
 			// larger than memory, so never buffer it whole via ReadFile. When
 			// the fallback ALSO fails, abort the snapshot: recording a
 			// DiskOverlay that was never written and reporting success would
 			// corrupt later rollbacks that branch from this snapshot.
-			if cerr := copyFile(overlaySrc, overlayDst); cerr != nil {
+			if cerr := copyFile(ctx, overlaySrc, overlayDst); cerr != nil {
 				os.RemoveAll(targetDir)
 				return nil, fmt.Errorf("snapshot: capture overlay: overlay branch: %v; fallback copy: %w", err, cerr)
 			}
@@ -621,6 +628,9 @@ func freezeRawGuest(ctx context.Context, st *state.ContainerState) (*cgroup.Mana
 		(st.Status != state.StatusRunning && st.Status != state.StatusSuspended) {
 		return nil, nil, conflict(errors.New("guest runtime identity is unconfirmed"))
 	}
+	if err := ReconcileRawFreezeLocked(st); err != nil {
+		return nil, nil, conflict(err)
+	}
 	cg := cgroup.NewManager()
 	if err := cg.VerifyV2(st.ID); err != nil {
 		return nil, nil, conflict(err)
@@ -645,13 +655,24 @@ func freezeRawGuest(ctx context.Context, st *state.ContainerState) (*cgroup.Mana
 	}
 	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if requested {
+	if requested || st.Status == state.StatusSuspended {
 		if err := cg.WaitFrozen(wait, st.ID); err != nil {
 			return nil, nil, conflict(err)
 		}
 		return cg, nil, nil
 	}
-	thaw := func() error { return cg.Thaw(st.ID) }
+	if err := recordRawFreezeIntent(st); err != nil {
+		return nil, nil, conflict(err)
+	}
+	// The lifecycle lock excludes ownership changes until this cleanup
+	// executes, or until another process can recover the durable intent.
+	thaw := func() error {
+		current, err := state.LoadState(st.ID)
+		if err != nil {
+			return err
+		}
+		return ReconcileRawFreezeLocked(current)
+	}
 	if err := cg.FreezeAndWait(wait, st.ID); err != nil {
 		return nil, nil, conflict(errors.Join(err, thaw()))
 	}

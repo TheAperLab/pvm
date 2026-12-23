@@ -173,6 +173,9 @@ type ContainerState struct {
 	ActiveOverlay string `json:"active_overlay,omitempty"`
 	// VhostDiskGate records that the live backend supports pausing its I/O.
 	VhostDiskGate bool `json:"vhost_disk_gate,omitempty"`
+	// VhostSnapshotProtocol records the live disk stream version. Zero
+	// includes older backends that implement the I/O gate alone.
+	VhostSnapshotProtocol int `json:"vhost_snapshot_protocol,omitempty"`
 	// ReuseOverlay keeps a restored vhost overlay through the next launch.
 	ReuseOverlay         bool            `json:"reuse_overlay,omitempty"`
 	OverlayRestore       *OverlayRestore `json:"overlay_restore,omitempty"`
@@ -364,11 +367,12 @@ func (s *ContainerState) snapshotLocked() *ContainerState {
 		Bridge:          s.Bridge,
 		GatewayIP:       s.GatewayIP,
 
-		ActiveOverlay:        s.ActiveOverlay,
-		VhostDiskGate:        s.VhostDiskGate,
-		ReuseOverlay:         s.ReuseOverlay,
-		OverlayRestore:       s.OverlayRestore,
-		VolumesSurviveDetach: s.VolumesSurviveDetach,
+		ActiveOverlay:         s.ActiveOverlay,
+		VhostDiskGate:         s.VhostDiskGate,
+		VhostSnapshotProtocol: s.VhostSnapshotProtocol,
+		ReuseOverlay:          s.ReuseOverlay,
+		OverlayRestore:        s.OverlayRestore,
+		VolumesSurviveDetach:  s.VolumesSurviveDetach,
 	}
 	if len(s.Metadata) > 0 {
 		cp.Metadata = make(map[string]string, len(s.Metadata))

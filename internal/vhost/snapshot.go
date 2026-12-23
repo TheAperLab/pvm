@@ -13,14 +13,20 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"uml-container/internal/cow"
 	"uml-container/internal/state"
 )
 
 const (
-	snapshotSocket = "vhost-cap.sock"
-	snapshotChunk  = 64 << 10
+	snapshotSocket       = "vhost-cap.sock"
+	snapshotChunk        = 64 << 10
+	snapshotWriteTimeout = 30 * time.Second
 )
+
+// DiskSnapshotProtocol is the version of the host-only vhost capture stream.
+const DiskSnapshotProtocol = 1
 
 // snapshotBackend saves unread blocks on their first overwrite during capture.
 // The scratch file is sparse and the live image and its backing chain stay
@@ -101,18 +107,29 @@ func serveDiskSnapshots(dir string, backend *snapshotBackend) (func(), error) {
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	ln, err := net.Listen("unix", path)
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
 		return nil, err
 	}
+	// The task directory can later become traversable for the jailed monitor.
+	// This management socket always belongs exclusively to the host owner.
+	if err := os.Chmod(path, 0o600); err != nil {
+		_ = ln.Close()
+		return nil, err
+	}
+	owner := uint32(os.Geteuid())
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		for {
-			conn, err := ln.Accept()
+			conn, err := ln.AcceptUnix()
 			if err != nil {
 				return
+			}
+			if !authorizedSnapshotPeer(conn, owner) {
+				_ = conn.Close()
+				continue
 			}
 			stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 			if err := backend.streamView(dir, conn); err != nil && ctx.Err() == nil {
@@ -127,6 +144,18 @@ func serveDiskSnapshots(dir string, backend *snapshotBackend) (func(), error) {
 		_ = ln.Close()
 		<-done
 	}, nil
+}
+
+func authorizedSnapshotPeer(conn *net.UnixConn, owner uint32) bool {
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var peer *unix.Ucred
+	err = raw.Control(func(fd uintptr) {
+		peer, _ = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+	})
+	return err == nil && peer != nil && (peer.Uid == owner || peer.Uid == 0)
 }
 
 func (b *snapshotBackend) streamView(dir string, conn net.Conn) error {
@@ -149,9 +178,17 @@ func (b *snapshotBackend) streamView(dir string, conn net.Conn) error {
 	}()
 
 	size := b.Size()
-	var header [8]byte
-	binary.LittleEndian.PutUint64(header[:], uint64(size))
-	if _, err := conn.Write(header[:]); err != nil {
+	write := func(data []byte) error {
+		if err := conn.SetWriteDeadline(time.Now().Add(snapshotWriteTimeout)); err != nil {
+			return err
+		}
+		_, err := conn.Write(data)
+		return err
+	}
+	var header [16]byte
+	binary.LittleEndian.PutUint64(header[:8], DiskSnapshotProtocol)
+	binary.LittleEndian.PutUint64(header[8:], uint64(size))
+	if err := write(header[:]); err != nil {
 		return err
 	}
 	// The header acknowledges that the view is installed. The caller may
@@ -162,7 +199,7 @@ func (b *snapshotBackend) streamView(dir string, conn net.Conn) error {
 		if err := b.readView(view, block); err != nil {
 			return err
 		}
-		if _, err := conn.Write(block); err != nil {
+		if err := write(block); err != nil {
 			return err
 		}
 	}
@@ -193,12 +230,16 @@ func OpenDiskSnapshot(ctx context.Context, id string) (io.ReadCloser, int64, err
 	}
 	stream := &diskSnapshotStream{Conn: conn, stop: context.AfterFunc(ctx, func() { _ = conn.Close() })}
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	var header [8]byte
+	var header [16]byte
 	if _, err := io.ReadFull(conn, header[:]); err != nil {
 		_ = stream.Close()
 		return nil, 0, err
 	}
-	size := int64(binary.LittleEndian.Uint64(header[:]))
+	if version := binary.LittleEndian.Uint64(header[:8]); version != DiskSnapshotProtocol {
+		_ = stream.Close()
+		return nil, 0, fmt.Errorf("vhost: unsupported disk snapshot protocol %d", version)
+	}
+	size := int64(binary.LittleEndian.Uint64(header[8:]))
 	if size <= 0 {
 		_ = stream.Close()
 		return nil, 0, fmt.Errorf("vhost: invalid snapshot size %d", size)

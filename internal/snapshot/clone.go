@@ -15,7 +15,10 @@ import (
 
 var cloneMu sync.Mutex
 
-func copyFile(src, dst string) error {
+func copyFile(ctx context.Context, src, dst string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -28,10 +31,24 @@ func copyFile(src, dst string) error {
 	}
 	defer out.Close()
 
-	if _, err := io.Copy(out, in); err != nil {
+	// Wrap the source so io.Copy checks cancellation between reads instead
+	// of handing the entire transfer to a file-to-file fast path.
+	if _, err := io.Copy(out, cancelableReader{ctx: ctx, Reader: in}); err != nil {
 		return err
 	}
 	return out.Sync()
+}
+
+type cancelableReader struct {
+	ctx context.Context
+	io.Reader
+}
+
+func (r cancelableReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.Reader.Read(p)
 }
 
 // Clone performs an instant Copy-on-Write clone of an existing container/task.
@@ -107,7 +124,7 @@ func CloneForTenant(sourceID, newID, tenant string) error {
 		// Create a new overlay with srcOverlay as its backing image (zero-copy instant branch)
 		if err := cow.CreateOverlay(context.Background(), srcOverlay, dstOverlay); err != nil {
 			// Fallback: copy overlay file directly
-			if err := copyFile(srcOverlay, dstOverlay); err != nil {
+			if err := copyFile(context.Background(), srcOverlay, dstOverlay); err != nil {
 				return fmt.Errorf("snapshot: failed to clone overlay: %w", err)
 			}
 		}
@@ -116,7 +133,7 @@ func CloneForTenant(sourceID, newID, tenant string) error {
 		// Base rootfs exists; create an overlay backed by the base rootfs
 		if err := cow.CreateOverlay(context.Background(), srcRootfs, dstOverlay); err != nil {
 			// Fallback: copy rootfs
-			if err := copyFile(srcRootfs, filepath.Join(dstDir, "rootfs.img")); err != nil {
+			if err := copyFile(context.Background(), srcRootfs, filepath.Join(dstDir, "rootfs.img")); err != nil {
 				return fmt.Errorf("snapshot: failed to clone rootfs: %w", err)
 			}
 		}

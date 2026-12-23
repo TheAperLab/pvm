@@ -35,3 +35,15 @@ jobs:
           GitHub CI builds and tests on amd64 and arm64 and runs the Bazel suite. Regression tests cover the disk handoff, rollback locking, live disk consistency, and runtime wait handling.
           EOF
           gh api --method PATCH "$endpoint" --field body=@"$RUNNER_TEMP/pr-31.md" --jq .html_url
+
+  previous-ci:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Identify the failing tests from PR CI run 405
+        run: |
+          gh run view 51228974832 --repo "$GITHUB_REPOSITORY" --job 158237316280 --log-failed > "$RUNNER_TEMP/pr-31-ci.log"
+          awk -F '\t' '/--- FAIL:|FAIL[[:blank:]]+uml-container\/|[.]go:[0-9]+:[0-9]+:/ {print "::notice::" $NF}' "$RUNNER_TEMP/pr-31-ci.log"

@@ -12,6 +12,7 @@ go_library(
         "//internal/cow",
         "//internal/state",
         "//internal/vhost/vu",
+        "@org_golang_x_sys//unix",
     ],
 )
 

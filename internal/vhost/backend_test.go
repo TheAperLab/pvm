@@ -29,6 +29,17 @@ func TestDiskSnapshotRetainsUnsentBlocksAfterGateRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer backend.Close()
+	dir, err := state.ContainerDir("task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(dir, snapshotSocket))
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("capture socket is not owner-only: %v, %v", info, err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	release, err := QuiesceDisk(ctx, "task")

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -52,6 +53,14 @@ func TestLiveVhostSnapshotLeavesGuestFreezerUntouched(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
+	_, err = CreateEventSnapshotWithOptions(taskID, "old-backend", "", nil, SnapshotOptions{FilesystemOnly: true})
+	if !errors.Is(err, ErrSnapshotInUse) || !strings.Contains(err.Error(), "snapshot stream protocol") {
+		t.Fatalf("gate-only backend returned %v, want an actionable protocol error", err)
+	}
+	st.VhostSnapshotProtocol = vhost.DiskSnapshotProtocol
+	if err := state.SaveState(taskID, st); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := CreateEventSnapshotWithOptions(taskID, "disk", "", nil, SnapshotOptions{FilesystemOnly: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -444,6 +453,51 @@ func TestLiveRawSnapshotRequiresVerifiedFreezer(t *testing.T) {
 	snaps, err := ListEventSnapshots(st.ID)
 	if err != nil || len(snaps) != 0 {
 		t.Fatalf("unsafe capture published a snapshot: %v, %v", snaps, err)
+	}
+}
+
+func TestRecoverRawFreezePreservesLifecyclePause(t *testing.T) {
+	old := state.Root()
+	state.SetRoot(t.TempDir())
+	t.Cleanup(func() { state.SetRoot(old) })
+	cgroupRoot := t.TempDir()
+	t.Setenv("PVM_CGROUP_ROOT", cgroupRoot)
+	st := &state.ContainerState{ID: "raw-recovery", Status: state.StatusRunning}
+	state.StampPID(st, os.Getpid())
+	if err := state.SaveState(st.ID, st); err != nil {
+		t.Fatal(err)
+	}
+	cgDir := filepath.Join(cgroupRoot, st.ID)
+	if err := os.Mkdir(cgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	freeze := filepath.Join(cgDir, "cgroup.freeze")
+	if err := os.WriteFile(freeze, []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := recordRawFreezeIntent(st); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := state.LockLifecycle(st.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = ReconcileRawFreeze(st.ID)
+	unlock()
+	if !errors.Is(err, syscall.EWOULDBLOCK) || !RawFreezePending(st.ID) {
+		t.Fatalf("recovery took a live snapshot's freeze: %v", err)
+	}
+	// The copied marker belongs to the same process, but a durable pause
+	// now owns the freezer. Recovery may remove the marker only.
+	st.Status = state.StatusSuspended
+	if err := state.SaveState(st.ID, st); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReconcileRawFreeze(st.ID); err != nil || RawFreezePending(st.ID) {
+		t.Fatalf("did not retire obsolete snapshot intent: %v", err)
+	}
+	if got, err := os.ReadFile(freeze); err != nil || string(got) != "1" {
+		t.Fatalf("recovery modified the lifecycle freeze: %q, %v", got, err)
 	}
 }
 
