@@ -533,9 +533,7 @@ func CreateEventSnapshotContext(ctx context.Context, taskID, eventID, auditHash 
 		if st.VhostSnapshotProtocol == 0 {
 			// Gate-only backends have no stream socket. Capture their writable
 			// top layer, then flatten it with the already-open backing chain.
-			wait, cancel := context.WithTimeout(ctx, 5*time.Second)
-			view, size, captureErr = cow.CaptureDiskTop(wait, overlaySrc, targetDir)
-			cancel()
+			view, size, captureErr = cow.CaptureDiskTop(ctx, overlaySrc, targetDir)
 		} else {
 			view, size, captureErr = vhost.OpenDiskSnapshot(ctx, taskID)
 		}
@@ -689,12 +687,18 @@ func freezeRawGuest(ctx context.Context, st *state.ContainerState) (*cgroup.Mana
 		}
 		return cg, nil, nil
 	}
+	unlockRoot, err := lockRawFreezeRoot()
+	if err != nil {
+		return nil, nil, conflict(err)
+	}
 	if err := recordRawFreezeIntent(st); err != nil {
+		unlockRoot()
 		return nil, nil, conflict(err)
 	}
 	// The lifecycle lock excludes ownership changes until this cleanup
 	// executes, or until another process can recover the durable intent.
 	thaw := func() error {
+		defer unlockRoot()
 		current, err := state.LoadState(st.ID)
 		if err != nil {
 			return err

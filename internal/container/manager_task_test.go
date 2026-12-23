@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"uml-container/internal/audit"
 	"uml-container/internal/cow"
@@ -17,6 +18,46 @@ import (
 	"uml-container/internal/state"
 	"uml-container/internal/uml"
 )
+
+func TestConsumeRestoredOverlayWaitsForLifecycle(t *testing.T) {
+	oldRoot := state.Root()
+	state.SetRoot(t.TempDir())
+	t.Cleanup(func() { state.SetRoot(oldRoot) })
+	launched := &state.ContainerState{ID: "restored", PID: os.Getpid(), Status: state.StatusRunning, ReuseOverlay: true}
+	if err := state.SaveState(launched.ID, launched); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := state.LockLifecycle(launched.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := consumeRestoredOverlay(ctx, launched)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("handoff stopped while a snapshot still held the lifecycle lock: %v", err)
+	case <-time.After(5200 * time.Millisecond):
+	}
+	paused := *launched
+	paused.Status = state.StatusSuspended
+	if err := state.SaveState(paused.ID, &paused); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	current, err := state.LoadState(launched.ID)
+	if err != nil || current.Status != state.StatusSuspended || current.ReuseOverlay {
+		t.Fatalf("handoff failed to preserve the current lifecycle state: %+v, %v", current, err)
+	}
+}
 
 func TestStartTaskUsesAndCompactsAuthorizedRestoredOverlay(t *testing.T) {
 	ctx := context.Background()

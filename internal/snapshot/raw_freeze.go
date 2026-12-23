@@ -8,12 +8,28 @@ import (
 	"path/filepath"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"uml-container/internal/cgroup"
 	"uml-container/internal/fsjson"
 	"uml-container/internal/state"
 )
 
 const rawFreezeIntentFile = ".snapshot-freeze.json"
+
+// The installer takes an exclusive flock on the state directory while
+// checking freezer intents and publishing a rollback.
+func lockRawFreezeRoot() (func(), error) {
+	dir, err := os.Open(state.Root())
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(dir.Fd()), unix.LOCK_SH|unix.LOCK_NB); err != nil {
+		_ = dir.Close()
+		return nil, fmt.Errorf("lock state root for live raw snapshot: %w", err)
+	}
+	return func() { _ = dir.Close() }, nil
+}
 
 type rawFreezeIntent struct {
 	PID      int    `json:"pid"`

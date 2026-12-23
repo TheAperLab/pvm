@@ -232,6 +232,14 @@ EOF
     fi
     LC_ALL=C grep -aqx new-agentpvm "$PREFIX/agentpvm"
     rm -f "$freeze_intent"
+    (
+        exec 8<"$PVM_STATE_ROOT"
+        flock -s 8
+        if bash deploy/install.sh --rollback "${backups[0]}"; then
+            fail "rollback replaced the current release during a live raw snapshot"
+        fi
+        LC_ALL=C grep -aqx new-agentpvm "$PREFIX/agentpvm"
+    )
     : > "$PVM_TEST_RESTART_LOG"
     touch "$PVM_TEST_PUBLISH_FAILURE"
     result=0

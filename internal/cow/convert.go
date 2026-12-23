@@ -12,6 +12,7 @@ package cow
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -239,24 +240,63 @@ func cloneDiskFile(ctx context.Context, src *os.File, dir, scratchDir string) (_
 		return nil, err
 	}
 	if err := unix.IoctlFileClone(int(dst.Fd()), int(src.Fd())); err != nil {
-		// Copy only the on-disk top layer. Check the capture deadline
-		// between reads on hosts that don't offer file reflinks.
-		in := io.NewSectionReader(src, 0, info.Size())
-		for remaining := info.Size(); remaining > 0; {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			n, err := io.CopyN(dst, in, min(remaining, 1<<20))
-			if err != nil {
-				return nil, err
-			}
-			remaining -= n
+		if err := copySparseDiskFile(ctx, dst, src, info.Size()); err != nil {
+			return nil, err
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return dst, nil
+}
+
+func copySparseDiskFile(ctx context.Context, dst, src *os.File, size int64) error {
+	if err := dst.Truncate(size); err != nil {
+		return err
+	}
+	buf := make([]byte, 1<<20)
+	for offset := int64(0); offset < size; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		start, err := unix.Seek(int(src.Fd()), offset, unix.SEEK_DATA)
+		if errors.Is(err, unix.ENXIO) {
+			return nil // The remainder is a hole.
+		}
+		if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP) {
+			return copyDiskExtent(ctx, dst, src, offset, size, buf)
+		}
+		if err != nil {
+			return err
+		}
+		end, err := unix.Seek(int(src.Fd()), start, unix.SEEK_HOLE)
+		if err != nil {
+			return err
+		}
+		offset = min(end, size)
+		if err := copyDiskExtent(ctx, dst, src, start, offset, buf); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func copyDiskExtent(ctx context.Context, dst, src *os.File, start, end int64, buf []byte) error {
+	for offset := start; offset < end; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		part := buf[:min(end-offset, int64(len(buf)))]
+		if _, err := src.ReadAt(part, offset); err != nil {
+			return err
+		}
+		n, err := dst.WriteAt(part, offset)
+		if err != nil {
+			return err
+		}
+		offset += int64(n)
+	}
+	return nil
 }
 
 func writeQcow2(ctx context.Context, src io.Reader, size int64, srcMode os.FileMode, absDst string, opt OverlayOpt) error {

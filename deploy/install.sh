@@ -364,10 +364,11 @@ publish_release() {
   return "$failed"
 }
 
-restore_release() {
+restore_release() (
   local backup=$1 unit pid entry state_root state_file freeze_intent failed=0 release_consistent=1
-  local -a stopped=() state_roots=("$STATE_ROOT")
-  local -A restarted=()
+  local root_key snapshot_fd
+  local -a stopped=() state_roots=("$STATE_ROOT") snapshot_fds=()
+  local -A restarted=() locked_roots=()
   # A running compatible server owns any in-flight restore. Close the
   # writers before checking the persisted state and before swapping binaries.
   if command -v systemctl >/dev/null 2>&1; then
@@ -396,6 +397,25 @@ restore_release() {
   fi
   if (( failed == 0 )); then
     for state_root in "${state_roots[@]}"; do
+      # Share the state directory lock with standalone raw snapshot writers.
+      if ! mkdir -p -- "$state_root" || ! root_key=$(stat -Lc '%d:%i' -- "$state_root"); then
+        err "cannot inspect snapshot freezes under $state_root"
+        failed=1
+        break
+      fi
+      [[ -z "${locked_roots[$root_key]+set}" ]] || continue
+      if ! exec {snapshot_fd}<"$state_root"; then
+        err "cannot lock snapshot writers under $state_root"
+        failed=1
+        break
+      fi
+      snapshot_fds+=("$snapshot_fd")
+      if ! flock -n -x "$snapshot_fd"; then
+        err "cannot roll back while a live raw snapshot is active under $state_root"
+        failed=1
+        break
+      fi
+      locked_roots[$root_key]=1
       for freeze_intent in "$state_root"/*/.snapshot-freeze.json; do
         [[ -e "$freeze_intent" || -L "$freeze_intent" ]] || continue
         err "cannot roll back while a snapshot freeze needs recovery: $freeze_intent"
@@ -415,6 +435,9 @@ restore_release() {
   if (( failed == 0 )); then
     publish_release "$backup" || failed=$?
   fi
+  for snapshot_fd in "${snapshot_fds[@]}"; do
+    exec {snapshot_fd}<&-
+  done
   if (( failed != 0 )); then
     if (( !release_consistent )); then
       err "leaving services stopped because release compensation failed"
@@ -438,7 +461,7 @@ restore_release() {
     done < <(cat "$backup/active-units"; printf '%s\n' "${stopped[@]}")
   fi
   return "$failed"
-}
+)
 
 do_upgrade() (
   need_root

@@ -134,6 +134,41 @@ func TestE2BCompatRefreshNeverExpire(t *testing.T) {
 	}
 }
 
+func TestE2BCompatDeadlineWritesSerializeWithLifecycle(t *testing.T) {
+	e := newCompatEcho(t)
+	st := &state.ContainerState{ID: "sbx-freeze", Status: state.StatusRunning}
+	if err := state.SaveState(st.ID, st); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := state.LockLifecycle(st.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	for _, tc := range []struct{ route, body string }{
+		{"/refreshes", `{"duration":60}`},
+		{"/connect", `{"timeout":60}`},
+	} {
+		rec := doCompat(t, e, http.MethodPost, "/sandboxes/"+st.ID+tc.route, "secret", tc.body, false)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("%s wrote while lifecycle was locked: %d, %s", tc.route, rec.Code, rec.Body)
+		}
+	}
+	st.Status = state.StatusSuspended
+	if err := state.SaveState(st.ID, st); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	rec := doCompat(t, e, http.MethodPost, "/sandboxes/"+st.ID+"/refreshes", "secret", `{"duration":60}`, false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("refresh of frozen sandbox: %d, %s", rec.Code, rec.Body)
+	}
+	current, err := state.LoadState(st.ID)
+	if err != nil || current.Status != state.StatusSuspended || current.Deadline.IsZero() {
+		t.Fatalf("refresh lost the frozen state or deadline: %+v, %v", current, err)
+	}
+}
+
 // Connect refuses terminal sandboxes with 409 (and must not report them as
 // successfully connected).
 func TestE2BCompatConnectRejectsTerminal(t *testing.T) {

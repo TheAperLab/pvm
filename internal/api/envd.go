@@ -156,8 +156,21 @@ func envdActivity(autoMgr *lifecycle.Manager, next http.HandlerFunc) http.Handle
 		if resuming {
 			deadline := time.Now().Add(defaultSandboxTimeout)
 			if st.E2BAutoPause && !st.Deadline.IsZero() && st.Deadline.Before(deadline) {
-				st.Deadline = deadline
-				if err := state.SaveState(id, st); err != nil {
+				unlock, err := state.LockLifecycle(id)
+				if err != nil {
+					release()
+					envdError(w, http.StatusConflict, "sandbox lifecycle is busy")
+					return
+				}
+				current, err := state.LoadState(id)
+				if err == nil && current.E2BAutoPause && current.AutoResume &&
+					(current.Status == state.StatusSuspended || current.Status == state.StatusResuming) &&
+					!current.Deadline.IsZero() && current.Deadline.Before(deadline) {
+					current.Deadline = deadline
+					err = state.SaveState(id, current)
+				}
+				unlock()
+				if err != nil {
 					release()
 					envdError(w, http.StatusInternalServerError, "sandbox deadline could not be saved")
 					return

@@ -43,11 +43,12 @@ go generate ./internal/network
 | `sudo ./deploy/install.sh --upgrade` | 构建新版二进制，备份旧版和配置，合并新增默认项并重启已启动服务。检查服务实际运行的二进制和 `/healthz`，失败时自动恢复备份 |
 | `sudo ./deploy/install.sh --rollback /etc/pvm/upgrades/<备份>` | 恢复二进制、配置、服务文件和备份记录中的运行服务 |
 
-自定义 `PREFIX` 或 `PVM_INSTALL_ENV_DIR` 时，升级前须让已加载的 systemd unit 指向同一套二进制和配置文件。自定义监听地址或启用 HTTPS 时，可通过 `PVM_INSTALL_API_HEALTH_URL` 和 `PVM_INSTALL_WEBUI_HEALTH_URL` 指定就绪探测地址。
-若任务正在恢复、恢复盘仍在等待下一次启动接收，或在线快照的临时冻结仍待恢复，版本回滚会保留当前版本。待当前版本完成这些操作后，再降级二进制。
 | `./deploy/install.sh --uninstall` | 移除二进制与 systemd 单元（保留 `/etc/pvm/pvm.env` 与状态数据） |
 | `./deploy/install.sh --docker` | 打印 Docker Compose 用法 |
 | `./deploy/install.sh --help` | 帮助 |
+
+自定义 `PREFIX` 或 `PVM_INSTALL_ENV_DIR` 时，升级前须让已加载的 systemd unit 指向同一套二进制和配置文件。自定义监听地址或启用 HTTPS 时，可通过 `PVM_INSTALL_API_HEALTH_URL` 和 `PVM_INSTALL_WEBUI_HEALTH_URL` 指定就绪探测地址。
+若任务正在恢复、恢复盘仍待接收、正在采集在线 raw 磁盘，或快照的临时冻结仍待恢复，版本回滚会保留当前版本。待当前版本完成这些操作后，再降级二进制。
 
 ## 2. Docker Compose
 

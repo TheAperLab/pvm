@@ -2063,9 +2063,9 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 }
 
 func consumeRestoredOverlay(ctx context.Context, launched *state.ContainerState) (*state.ContainerState, error) {
-	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	unlock, err := state.WaitLifecycle(wait, launched.ID)
+	// A concurrent snapshot may still be capturing memory. The launch
+	// context controls how long startup waits to finalize the disk handoff.
+	unlock, err := state.WaitLifecycle(ctx, launched.ID)
 	if err != nil {
 		return nil, err
 	}

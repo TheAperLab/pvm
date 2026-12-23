@@ -597,6 +597,14 @@ func newE2BServer(runClusterWorker bool) (*echo.Echo, error) {
 		// transitions on the SAME task serialize instead of clobbering each other.
 		release := taskLock(id)
 		defer release()
+		unlock, err := state.LockLifecycle(id)
+		if errors.Is(err, os.ErrNotExist) {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "task not found"})
+		}
+		if err != nil {
+			return c.JSON(http.StatusConflict, map[string]string{"error": err.Error()})
+		}
+		defer unlock()
 		st, err := state.LoadState(id)
 		if err != nil {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "task not found"})

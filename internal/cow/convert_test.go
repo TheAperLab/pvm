@@ -11,6 +11,37 @@ import (
 	"testing"
 )
 
+func TestCopySparseDiskFilePreservesHolesAndData(t *testing.T) {
+	dir := t.TempDir()
+	src, err := os.Create(filepath.Join(dir, "source.img"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	dst, err := os.Create(filepath.Join(dir, "clone.img"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	want := make([]byte, 2<<20)
+	if err := src.Truncate(int64(len(want))); err != nil {
+		t.Fatal(err)
+	}
+	const offset = 1 << 20
+	data := []byte("allocated extent")
+	copy(want[offset:], data)
+	if _, err := src.WriteAt(data, offset); err != nil {
+		t.Fatal(err)
+	}
+	if err := copySparseDiskFile(context.Background(), dst, src, int64(len(want))); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(dst)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("copy changed sparse image bytes: read %d, error %v", len(got), err)
+	}
+}
+
 func TestCaptureDiskTopPinsOverlayAndBacking(t *testing.T) {
 	dir := t.TempDir()
 	base, overlay := filepath.Join(dir, "base.img"), filepath.Join(dir, "live.qcow2")

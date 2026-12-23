@@ -506,10 +506,14 @@ func registerE2BCompat(e *echo.Echo, reg *KeyRegistry, autoMgr *lifecycle.Manage
 		if err != nil {
 			return c.JSON(http.StatusConflict, map[string]string{"message": err.Error()})
 		}
-		// Same per-sandbox lock as DELETE: the LoadState/SaveState pair below
-		// must not interleave with a concurrent delete of this sandbox.
+		// Serialize with both DELETE and lifecycle writers such as incident freeze.
 		release := taskLock(id)
 		defer release()
+		unlock, err := state.LockLifecycle(id)
+		if err != nil {
+			return e2bError(c, http.StatusConflict, err)
+		}
+		defer unlock()
 		st, err := state.LoadState(id)
 		if err != nil || !canAccessE2BSandbox(c, st) {
 			return e2bError(c, http.StatusNotFound, errors.New("sandbox not found"))
@@ -610,6 +614,24 @@ func registerE2BCompat(e *echo.Echo, reg *KeyRegistry, autoMgr *lifecycle.Manage
 		// one applies the create-time contract (-1 = never, 0 = expire
 		// immediately, omitted = default window, N>0 = N seconds).
 		if v2 || timeoutRaw != "" || (st.E2BAutoPause && !st.Deadline.IsZero()) {
+			unlock, err := state.LockLifecycle(id)
+			if err != nil {
+				return e2bError(c, http.StatusConflict, err)
+			}
+			defer unlock()
+			st, err = state.LoadState(id)
+			if err != nil {
+				return e2bError(c, http.StatusInternalServerError, err)
+			}
+			if !canAccessE2BSandbox(c, st) {
+				return e2bError(c, http.StatusNotFound, errors.New("sandbox not found"))
+			}
+			if st.Status != state.StatusRunning {
+				return e2bError(c, http.StatusConflict, fmt.Errorf("sandbox is %s and cannot be connected to", st.Status))
+			}
+			if !v2 && timeoutRaw == "" && st.Deadline.IsZero() {
+				return c.JSON(http.StatusOK, buildE2BConnection(st))
+			}
 			if neverExpire {
 				st.Deadline = time.Time{}
 			} else {

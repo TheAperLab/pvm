@@ -368,6 +368,33 @@ func TestIncidentFreezeRequestSurvivesLockTimeout(t *testing.T) {
 	t.Fatal("HTTP task lock blocked the incident freezer worker")
 }
 
+func TestExpiredAutoPauseStillRetriesIncidentFreeze(t *testing.T) {
+	old := state.Root()
+	state.SetRoot(t.TempDir())
+	t.Cleanup(func() { state.SetRoot(old) })
+	t.Setenv("PVM_CGROUP_ROOT", t.TempDir())
+	st := &state.ContainerState{
+		ID: "expired-incident", Status: state.StatusRunning,
+		Deadline: time.Now().Add(-time.Minute), E2BAutoPause: true,
+	}
+	state.StampPID(st, os.Getpid())
+	if err := state.SaveState(st.ID, st); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := requestIncidentFreeze(ctx, st.ID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("queue incident freeze: %v", err)
+	}
+	// The missing cgroup makes the retry observable without a native freezer.
+	if err := reconcileTaskFreezes(st.ID); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("incident retry after auto-pause expiry returned %v", err)
+	}
+	if pending, err := state.IncidentFreezePending(st); err != nil || !pending {
+		t.Fatalf("failed retry lost the incident request: %v", err)
+	}
+}
+
 func TestExpiredSandboxIsEnforcedDespiteUnrecoverableSnapshotIntent(t *testing.T) {
 	old := state.Root()
 	state.SetRoot(t.TempDir())
