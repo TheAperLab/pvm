@@ -248,6 +248,14 @@ func finishIncidentFreeze(id string) error {
 	if err := cg.FreezeAndWait(wait, id); err != nil {
 		return err
 	}
+	current, err := state.LoadState(id)
+	if err != nil {
+		return err
+	}
+	if stampTaskProcess(current) != stampTaskProcess(st) || !state.PIDIdentityOK(st) {
+		return errors.New("incident: runtime changed during freezer confirmation")
+	}
+	st = current
 	if st.Status != state.StatusSuspended {
 		if err := st.Transition(state.StatusSuspended, state.ActorController, "incident: freeze"); err != nil {
 			return err

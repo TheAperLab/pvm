@@ -348,6 +348,24 @@ func TestIncidentFreezeRequestSurvivesLockTimeout(t *testing.T) {
 	if pending, err := state.IncidentFreezePending(st); err != nil || pending {
 		t.Fatalf("replacement runtime inherited incident freeze: %v", err)
 	}
+	st.PID--
+	st.Status = state.StatusDestroy
+	if err := state.SaveState(st.ID, st); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	release := taskLock(st.ID)
+	defer release()
+	sweep := freezerSweep{slots: make(chan struct{}, 1)}
+	queueFreezeRecovery(&sweep, 0, st)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if pending, err := state.IncidentFreezePending(st); err == nil && !pending {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("HTTP task lock blocked the incident freezer worker")
 }
 
 func TestExpiredSandboxIsEnforcedDespiteUnrecoverableSnapshotIntent(t *testing.T) {

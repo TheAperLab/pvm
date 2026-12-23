@@ -232,11 +232,18 @@ func queueFreezeRecovery(sweep *freezerSweep, index int, st *state.ContainerStat
 		log.Printf("watchdog: inspect incident freezer for %s: %v", st.ID, err)
 	}
 	if incidentPending || snapshot.RawFreezePending(st.ID) {
-		sweep.queue(index, st.ID, func() {
+		work := func() {
 			if err := reconcileTaskFreezes(st.ID); err != nil && !errors.Is(err, unix.EWOULDBLOCK) {
 				log.Printf("watchdog: reconcile task freezer for %s: %v", st.ID, err)
 			}
-		})
+		}
+		if incidentPending {
+			// Incident containment is serialized by the lifecycle lock.
+			// The HTTP task lock may still be held by snapshot materialization.
+			sweep.admit(index, func() bool { return queueWorker(sweep.slots, func() {}, work) })
+		} else {
+			sweep.queue(index, st.ID, work)
+		}
 	}
 }
 
@@ -290,6 +297,10 @@ type freezerSweep struct {
 }
 
 func (s *freezerSweep) queue(index int, id string, work func()) {
+	s.admit(index, func() bool { return queueTaskWork(s.slots, id, work) })
+}
+
+func (s *freezerSweep) admit(index int, queue func() bool) {
 	if s.full {
 		return
 	}
@@ -298,7 +309,7 @@ func (s *freezerSweep) queue(index int, id string, work func()) {
 		s.full = true
 		return
 	}
-	if queueTaskWork(s.slots, id, work) {
+	if queue() {
 		s.next = index + 1
 	}
 }
@@ -419,6 +430,10 @@ func queueTaskWork(slots chan struct{}, id string, work func()) bool {
 	if release == nil {
 		return false
 	}
+	return queueWorker(slots, release, work)
+}
+
+func queueWorker(slots chan struct{}, release, work func()) bool {
 	root := state.Root()
 	select {
 	case slots <- struct{}{}:

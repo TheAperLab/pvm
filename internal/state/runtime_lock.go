@@ -47,6 +47,7 @@ func IncidentFreezePath(st *ContainerState) (string, error) {
 	return filepath.Join(dir, fmt.Sprintf(".incident-freeze-%d-%x-%x.json", st.PID, start, boot)), nil
 }
 
+// IncidentFreezePending checks for a queued containment request for st.
 func IncidentFreezePending(st *ContainerState) (bool, error) {
 	path, err := IncidentFreezePath(st)
 	if err != nil || path == "" {
