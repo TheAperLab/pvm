@@ -97,6 +97,47 @@ func TestAutopause_FiresAndResume(t *testing.T) {
 	}
 }
 
+func TestResumeWaitsForPauseCommit(t *testing.T) {
+	old := state.Root()
+	state.SetRoot(t.TempDir())
+	t.Cleanup(func() { state.SetRoot(old) })
+	t.Setenv("PVM_CGROUP_ROOT", t.TempDir())
+	const id = "pause-committing"
+	if err := state.SaveState(id, &state.ContainerState{ID: id, Status: state.StatusSuspended}); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := state.LockLifecycle(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	m := New(nil)
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		close(started)
+		done <- m.Resume(id)
+	}()
+	<-started
+	select {
+	case err := <-done:
+		t.Fatalf("Resume returned before the pause released the lock: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	unlock()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Resume did not proceed after the pause released the lock")
+	}
+	if got := mustStatus(t, id); got != state.StatusRunning {
+		t.Fatalf("status = %s, want running", got)
+	}
+}
+
 // TestAutopause_ResumeRearmsIdleTimer is the regression test for the resume
 // path: a task with a positive idle_timeout that gets suspended and resumed
 // must fall back to Suspended when it goes idle AGAIN — before the fix,

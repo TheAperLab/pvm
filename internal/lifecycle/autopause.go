@@ -7,6 +7,7 @@
 package lifecycle
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -113,9 +114,13 @@ func (m *Manager) Disarm(taskID string) {
 // after success. State load, transition, save, quota, and thaw failures are
 // returned; a missing cgroup during thaw is ignored.
 func (m *Manager) Resume(taskID string) error {
-	unlock, err := lockResume(taskID)
+	// Auto-pause publishes Suspended before finishing its bookkeeping.
+	// A caller that has just observed the transition can wait for the lock.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	unlock, err := state.WaitLifecycle(ctx, taskID)
+	cancel()
 	if err != nil {
-		return err
+		return fmt.Errorf("lifecycle: resume %s busy: %w", taskID, err)
 	}
 	defer unlock()
 	st, err := state.LoadState(taskID)

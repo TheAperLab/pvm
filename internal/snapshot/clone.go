@@ -36,6 +36,9 @@ func copyFile(ctx context.Context, src, dst string) error {
 	if _, err := io.Copy(out, cancelableReader{ctx: ctx, Reader: in}); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return out.Sync()
 }
 

@@ -71,17 +71,7 @@ jobs:
         go build -o agentpvm ./cmd/agentpvm
 
     - name: Run unit tests
-      shell: bash
-      run: |
-        if go test -v ./... 2>&1 | tee "$RUNNER_TEMP/pvm-unit-tests.log"; then
-          exit 0
-        fi
-        awk '
-          /^[[:space:]]*--- FAIL:/ {print "::error::" $0 " " previous}
-          /^FAIL[[:space:]]|[.]go:[0-9]+:[0-9]+:/ {print "::error::" $0}
-          {previous=$0}
-        ' "$RUNNER_TEMP/pvm-unit-tests.log"
-        exit 1
+      run: go test -v ./...
 
     - name: Run unit tests (privileged eBPF subset)
       # TestWhitelistRegistry creates real eBPF maps: unprivileged runs skip
