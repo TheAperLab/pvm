@@ -110,7 +110,7 @@ func TestExecArgsPreservesOutputAndArguments(t *testing.T) {
 	}))
 	args := [][]byte{
 		[]byte("/bin/sh"), []byte("-c"),
-		[]byte("read line && exit 99; printf '\\n<%s>' \"$@\"; exit 23"),
+		[]byte("read line && exit 99; printf '\\n'; printf '<%s>' \"$@\"; exit 23"),
 		[]byte("pvm-test"), []byte("literal ' $HOME * ;"), []byte(""), []byte("line\n"),
 		{0xff, '\r'},
 	}
