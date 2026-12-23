@@ -75,12 +75,34 @@ func ephemeralFalseExplicit(fs *flag.FlagSet) bool {
 // Usage and command errors are reported through a nonzero process exit status.
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Println("Usage: umlctl [start|image|logs|ps|network]")
+		fmt.Println("Usage: umlctl [start|exec|image|logs|ps|network]")
 		os.Exit(1)
 	}
 	cmd := os.Args[1]
 
 	switch cmd {
+	case "exec":
+		fs := flag.NewFlagSet("exec", flag.ExitOnError)
+		timeout := fs.Duration("timeout", container.DefaultExecTimeout, "Maximum time to wait for the guest command")
+		fs.Usage = func() {
+			fmt.Fprintln(fs.Output(), "Usage: umlctl exec [-timeout 30s] <container-id> <program> [args...]")
+			fs.PrintDefaults()
+		}
+		_ = fs.Parse(os.Args[2:])
+		if fs.NArg() < 2 {
+			fs.Usage()
+			os.Exit(2)
+		}
+		argv := fs.Args()[1:]
+		if argv[0] == "--" {
+			argv = argv[1:]
+		}
+		code, err := container.Exec(context.Background(), fs.Arg(0), argv, *timeout, os.Stdout)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "exec: %v\n", err)
+			os.Exit(1)
+		}
+		os.Exit(code)
 	case "start":
 		startCmd := flag.NewFlagSet("start", flag.ExitOnError)
 		name := startCmd.String("name", "default", "Container name")

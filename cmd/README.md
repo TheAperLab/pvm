@@ -17,6 +17,22 @@ agentpvm run -config ./uml/agentpvm.toml
 agentpvm run -name my-task -rootfs alpine.img -kernel ./bin/linux -net
 ```
 
+#### `agentpvm exec` and `umlctl exec`
+
+Run a program through the console shell of a running local container. Use the
+same `PVM_STATE_ROOT` as the launcher and invoke the command as the launcher
+user or root.
+
+```bash
+agentpvm exec my-task /bin/ls -la /tmp
+umlctl exec -timeout 1m my-container -- /bin/sh -c 'echo ready; id'
+```
+
+The guest init must provide a shell on the managed console. The command
+streams combined console output, closes the program's stdin, and returns the
+guest's exit status. `-timeout` bounds how long the CLI waits. The command
+may continue inside the guest after the timeout. Console results are guest-attested.
+
 #### `agentpvm api`
 Run the E2B-compatible REST API server.
 ```bash
@@ -95,6 +111,7 @@ The thin UML container management CLI. Modeled after Docker CLI for rapid develo
   - `-it`: Allocate interactive stdio console.
   - `-config <path>`: Load launch flags from a TaskSpec TOML file.
 - `umlctl ps`: List active and stopped UML containers.
+- `umlctl exec <container-id> <program> [args...]`: Run a program through the managed guest console.
 - `umlctl logs <container-id>`: Print console logs for a container.
 - `umlctl image pull <image-name>`: Pull a container image and convert to ext4.
 - `umlctl network [create|rm] <bridge-name>`: Manage host TAP and bridge network interfaces.

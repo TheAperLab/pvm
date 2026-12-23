@@ -174,6 +174,7 @@ type Booted struct {
 	// logFile in WaitExit / Boot error paths.
 	consoleOut     io.WriteCloser
 	consoleErr     io.WriteCloser
+	stopExec       func()
 	releaseTap     func()
 	releaseRuntime func()
 	pid            int
@@ -563,12 +564,15 @@ func (m *Manager) Boot(ctx context.Context, cfg *config.ContainerConfig) (_ *Boo
 		m.OnProvisioned(cfg.ID, pid, "")
 	}
 
+	var stopExec func()
 	if consoleSession != nil && p.Stdin != nil {
 		consoleSession.SetStdin(p.Stdin)
+		stopExec = startExecSocket(cfg.ID, consoleSession)
 	}
 	booted = true
 	return &Booted{Process: p, jail: jailEnv, logFile: logFile, consoleOut: consoleOut, consoleErr: consoleErr,
-		releaseTap: releaseTap, releaseRuntime: releaseRuntime, pid: st.PID, pidStart: st.Metadata[state.MetaPIDStart]}, nil
+		stopExec: stopExec, releaseTap: releaseTap, releaseRuntime: releaseRuntime,
+		pid: st.PID, pidStart: st.Metadata[state.MetaPIDStart]}, nil
 }
 
 // WaitExit blocks until a Booted process exits, records the terminal legacy
@@ -592,6 +596,9 @@ func (m *Manager) WaitExit(id string, b *Booted) error {
 	// The console session dies with the guest: wake every tail/exec waiter.
 	defer console.Default().Detach(id)
 	err := m.Launcher.Wait(b.Process)
+	if b.stopExec != nil {
+		b.stopExec()
+	}
 	// Wait drained the log-copy goroutines; the console log set can be
 	// closed now that the process lifecycle is complete.
 	b.closeConsoleLogs()
@@ -1980,6 +1987,10 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 		}
 	}
 
+	// Serve local operator commands for the lifetime of the guest console.
+	if consoleSession != nil && p.Stdin != nil {
+		defer startExecSocket(taskID, consoleSession)()
+	}
 	// Block until the kernel exits.
 	waitErr := m.Launcher.Wait(p)
 	cancelDeadline()

@@ -19,7 +19,7 @@ import (
 	"fmt"
 	"io"
 	"os"
-
+	"strings"
 	"sync"
 	"time"
 )
@@ -479,15 +479,48 @@ func findMarkerEnd(collected []byte, token string) (int, int, int) {
 // or checked before a tail wait returns ctx.Err(); tail-wait errors, including
 // closure or cancellation, are converted to an exec timeout error.
 func (s *Session) Exec(ctx context.Context, cmd string, timeout time.Duration) (*Result, error) {
-	return s.exec(ctx, cmd, timeout, nil)
+	return s.exec(ctx, cmd, timeout, nil, false)
 }
 
 // ExecStream emits guest-attested console output while the command runs.
 func (s *Session) ExecStream(ctx context.Context, cmd string, timeout time.Duration, emit func([]byte) error) (*Result, error) {
-	return s.exec(ctx, cmd, timeout, emit)
+	return s.exec(ctx, cmd, timeout, emit, false)
 }
 
-func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, emit func([]byte) error) (*Result, error) {
+// ExecArgs streams the output of a program with literal argv and closed stdin.
+// The whole script is sent as one console line, so terminal echo precedes BEGIN.
+func (s *Session) ExecArgs(ctx context.Context, argv [][]byte, timeout time.Duration, emit func([]byte) error) (*Result, error) {
+	if len(argv) == 0 || len(argv[0]) == 0 {
+		return nil, fmt.Errorf("console: program is required")
+	}
+	var cmd strings.Builder
+	cmd.WriteString("set --")
+	for _, arg := range argv {
+		if bytes.IndexByte(arg, 0) >= 0 {
+			return nil, fmt.Errorf("console: NUL in program argument")
+		}
+		if bytes.IndexFunc(arg, func(r rune) bool { return r < ' ' || r > '~' }) < 0 {
+			fmt.Fprintf(&cmd, " '%s'", strings.ReplaceAll(string(arg), "'", "'\\''"))
+			continue
+		}
+		// Reconstruct control and non-ASCII bytes inside the guest so
+		// terminal line processing cannot transform the argument. A suffix
+		// keeps command substitution from stripping trailing newlines.
+		cmd.WriteString("; pvm_arg=$(printf '%b_' '")
+		for _, b := range arg {
+			fmt.Fprintf(&cmd, "\\0%03o", b)
+		}
+		cmd.WriteString("'); set -- \"$@\" \"${pvm_arg%_}\"; set -- \"$@\"")
+	}
+	cmd.WriteString("; command -- \"$@\" </dev/null")
+	// Leave space for the markers within Linux's 4096-byte canonical line.
+	if cmd.Len() > 3800 {
+		return nil, fmt.Errorf("console: program arguments exceed the console line limit")
+	}
+	return s.exec(ctx, cmd.String(), timeout, emit, true)
+}
+
+func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, emit func([]byte) error, singleLine bool) (*Result, error) {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
@@ -519,6 +552,9 @@ func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, e
 	// Newlines before/after keep markers on their own lines even when the
 	// console echo interleaves with a pending prompt.
 	script := fmt.Sprintf("\necho %q\n%s\necho \"__PVM_E_%s__:$?\"\n", begin, cmd, token)
+	if singleLine {
+		script = fmt.Sprintf("\n(printf '__PVM_B_%%s__\\n' '%s'; if (%s); then pvm_status=0; else pvm_status=$?; fi; printf '__PVM_E_%%s__:%%d\\n' '%s' \"$pvm_status\")\n", token, cmd, token)
+	}
 	writeCtx, cancel := context.WithTimeout(ctx, timeout)
 	deadline, _ := writeCtx.Deadline()
 	_, err = w.write(writeCtx, []byte(script), deadline, true)
@@ -582,7 +618,7 @@ func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, e
 				n = consoleOutputLength(collected, endPrefix)
 			}
 			part := collected[:n]
-			if !emitted {
+			if !emitted && !singleLine {
 				part = bytes.TrimLeft(part, "\r\n")
 			}
 			if len(part) > 0 {
@@ -598,7 +634,10 @@ func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, e
 			continue
 		}
 		if end >= 0 {
-			out := bytes.TrimLeft(collected[:end], "\r\n")
+			out := collected[:end]
+			if !singleLine {
+				out = bytes.TrimLeft(out, "\r\n")
+			}
 			return &Result{Stdout: string(out), ExitCode: exit, Duration: time.Since(started)}, nil
 		}
 	}

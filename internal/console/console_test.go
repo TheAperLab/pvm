@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
@@ -93,6 +94,38 @@ type execTestStdin func([]byte) (int, error)
 
 func (w execTestStdin) Write(p []byte) (int, error) { return w(p) }
 func (w execTestStdin) Close() error                { return nil }
+
+func TestExecArgsPreservesOutputAndArguments(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sess := newSession("argv", defaultRingSize)
+	sess.SetStdin(execTestStdin(func(script []byte) (int, error) {
+		_, _ = sess.Write(script) // The console echoes the command before executing it.
+		output, err := exec.CommandContext(ctx, "/bin/sh", "-c", string(script)).CombinedOutput()
+		if err != nil {
+			return 0, err
+		}
+		_, _ = sess.Write(output)
+		return len(script), nil
+	}))
+	args := [][]byte{
+		[]byte("/bin/sh"), []byte("-c"),
+		[]byte("read line && exit 99; printf '\\n<%s>' \"$@\"; exit 23"),
+		[]byte("pvm-test"), []byte("literal ' $HOME * ;"), []byte(""), []byte("line\n"),
+		{0xff, '\r'},
+	}
+	var output strings.Builder
+	result, err := sess.ExecArgs(ctx, args, time.Second, func(p []byte) error {
+		_, err := output.Write(p)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "\n<literal ' $HOME * ;><><line\n><\xff\r>"; output.String() != want || result.ExitCode != 23 {
+		t.Fatalf("output = %q, exit = %d, want %q and exit 23", output.String(), result.ExitCode, want)
+	}
+}
 
 func TestExecQueuedContextCancellation(t *testing.T) {
 	for _, deadline := range []bool{false, true} {

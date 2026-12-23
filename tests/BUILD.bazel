@@ -84,6 +84,7 @@ pvm_suites([
     "56_test_deep_pause.sh",
     "57_test_spec_new_fields.sh",
     "58_test_console_sse_and_ops.sh",
+    "66_test_cow_backup_roundtrip.sh",
 ])
 
 # NOT bazel-wired from the 37-52 batch: 47 (root bridge leg — ci.yml

@@ -66,12 +66,15 @@ This directory contains shell-based integration and end-to-end (E2E) suites vali
 | `62_test_native_vhost_snapshot.sh` | Yes | Boot a writable vhost guest, verify its snapshot bytes independently, boot the rolled-back overlay, and observe snapshot TTL expiry |
 | `63_test_native_cluster_webui.sh` | Yes | Run both service commands, register one worker, and drive queueing, drain, offline park and restore through the WebUI service's HTTP routes |
 | `64_test_native_deadline_freezer.sh` | Yes | Boot a sandbox, expire it, confirm the host freezer stopped its output, then resume the same runtime |
+| `65_test_native_exec_pause.sh` | Yes | Run commands in two selected UML guests, preserve argument boundaries and exit status, verify real cgroup limits and host seccomp, then pause and resume the same sandbox |
+| `66_test_cow_backup_roundtrip.sh` | No (needs qemu-utils) | Check clone write isolation, qcow2 compaction and compressed-cluster behavior against QEMU, then export and import a standalone disk backup |
+| `67_test_local_registry_pull.sh` | Yes | Pull a Docker v2 image from a loopback fixture using both CLI and API, verify the ext4 payload and confirm digest cache reuse |
 
 ---
 
 ## Running the Suites
 
-Suites 62–64 use real UML guests. The native CI loop runs them after the kernel
+Suites 62–65 use real UML guests. The native CI loop runs them after the kernel
 and Alpine filesystem fixtures are available. On a Linux test host, run them as
 root with a writable cgroup v2 mount, `cgroup.freeze`, and `cgroup.kill`. The
 defaults are `bin/linux` and `alpine.tar.gz` in the repository root. Set
