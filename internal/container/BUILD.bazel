@@ -38,6 +38,7 @@ go_library(
 go_test(
     name = "container_test",
     srcs = [
+        "exec_test.go",
         "manager_args_test.go",
         "manager_jail_test.go",
         "manager_task_test.go",

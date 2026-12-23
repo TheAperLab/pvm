@@ -15,7 +15,7 @@ alias_cli=
 alias_api=
 artifact=
 cleanup() {
-    local rc=$? pid
+    local rc=$? pid path
     for pid in "$api_pid" "$registry_pid"; do
         [[ -n "$pid" ]] || continue
         kill "$pid" 2>/dev/null || true
@@ -25,7 +25,7 @@ cleanup() {
         [[ -n "$path" ]] && rm -f -- "$path" "$path.lock"
     done
     if (( rc != 0 )); then
-        cat "$tmp/"*.log >&2
+        cat -- "$tmp/"*.log >&2 2>/dev/null || true
     fi
     rm -rf -- "$tmp"
 }

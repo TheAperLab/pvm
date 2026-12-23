@@ -30,8 +30,19 @@ umlctl exec -timeout 1m my-container -- /bin/sh -c 'echo ready; id'
 
 The guest init must provide a shell on the managed console. The command
 streams combined console output, closes the program's stdin, and returns the
-guest's exit status. `-timeout` bounds how long the CLI waits. The command
-may continue inside the guest after the timeout. Console results are guest-attested.
+guest's exit status. The encoded command, including its markers, must fit a
+1022-byte console line. The CLI reports an error when the line is too long.
+
+Local exec requires the original launcher's console. Use shallow pause and
+resume to preserve it. CRIU deep resume restores the guest without reattaching
+the launcher console, so local exec is unavailable after deep resume.
+Requests still waiting to write when the task pauses are rejected, even if it
+has resumed by the time they reach the console. `-timeout` bounds how long the
+CLI waits. A command already submitted may continue after a timeout or resume.
+
+Guest input echo can record command arguments in console logs, including logs
+served by the API. Keep secrets out of command arguments. Console results are
+guest-attested.
 
 #### `agentpvm api`
 Run the E2B-compatible REST API server.

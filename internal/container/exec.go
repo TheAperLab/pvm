@@ -119,16 +119,9 @@ func serveExec(parent context.Context, conn *net.UnixConn, session *console.Sess
 		return
 	}
 	id := session.ID()
-	st, err := state.LoadState(id)
-	if err != nil || st.Status != state.StatusRunning {
-		_ = encoder.Encode(execReply{Error: fmt.Sprintf("container %q is not running", id)})
-		return
-	}
-	cg := cgroup.NewManager()
-	frozen, _ := cg.Frozen(id)
-	freezing, _ := cg.FreezeRequested(id)
-	if frozen || freezing {
-		_ = encoder.Encode(execReply{Error: fmt.Sprintf("container %q is frozen", id)})
+	admitted, err := execRunningState(id)
+	if err != nil {
+		_ = encoder.Encode(execReply{Error: err.Error()})
 		return
 	}
 
@@ -141,14 +134,58 @@ func serveExec(parent context.Context, conn *net.UnixConn, session *console.Sess
 		_, _ = io.Copy(io.Discard, conn)
 		cancel()
 	}()
-	res, err := session.ExecArgs(ctx, req.Args, req.Timeout, func(p []byte) error {
+	res, err := session.ExecArgsWithInputLock(ctx, req.Args, req.Timeout, func(p []byte) error {
 		return encoder.Encode(execReply{Output: p})
+	}, func() (func(), error) {
+		return lockExecInput(id, admitted)
 	})
 	if err != nil {
 		_ = encoder.Encode(execReply{Error: err.Error()})
 		return
 	}
 	_ = encoder.Encode(execReply{ExitCode: &res.ExitCode})
+}
+
+func execRunningState(id string) (*state.ContainerState, error) {
+	st, err := state.LoadState(id)
+	if errors.Is(err, os.ErrNotExist) || err == nil && st.Status != state.StatusRunning {
+		return nil, fmt.Errorf("container %q is not running", id)
+	}
+	if err != nil {
+		return nil, err
+	}
+	cg := cgroup.NewManager()
+	frozen, frozenErr := cg.Frozen(id)
+	freezing, freezingErr := cg.FreezeRequested(id)
+	if frozen || freezing {
+		return nil, fmt.Errorf("container %q is frozen", id)
+	}
+	for _, err := range []error{frozenErr, freezingErr} {
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("check freezer for container %q: %w", id, err)
+		}
+	}
+	return st, nil
+}
+
+func lockExecInput(id string, admitted *state.ContainerState) (func(), error) {
+	// Fail fast because lifecycle hooks can already own this lock while they
+	// wait for the console. Hold it through the write to serialize with pause.
+	unlock, err := state.LockLifecycle(id)
+	if err != nil {
+		return nil, fmt.Errorf("acquire lifecycle lock for container %q: %w", id, err)
+	}
+	current, err := execRunningState(id)
+	if err == nil && (current.PID != admitted.PID ||
+		current.Metadata[state.MetaPIDStart] != admitted.Metadata[state.MetaPIDStart] ||
+		len(current.Transitions) != len(admitted.Transitions)) {
+		err = fmt.Errorf("container %q changed while exec was queued", id)
+	}
+	if err != nil {
+		unlock()
+		return nil, err
+	}
+	return unlock, nil
 }
 
 // Exec runs argv through a live guest's console and copies the combined

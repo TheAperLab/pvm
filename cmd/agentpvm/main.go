@@ -64,6 +64,8 @@ func main() {
 		timeout := fs.Duration("timeout", container.DefaultExecTimeout, "Maximum time to wait for the guest command")
 		fs.Usage = func() {
 			fmt.Fprintln(fs.Output(), "Usage: agentpvm exec [-timeout 30s] <container-id> <program> [args...]")
+			fmt.Fprintln(fs.Output(), "Requires the launcher console. Unavailable after CRIU deep resume.")
+			fmt.Fprintln(fs.Output(), "Guest input echo can expose arguments in console logs.")
 			fs.PrintDefaults()
 		}
 		_ = fs.Parse(os.Args[2:])

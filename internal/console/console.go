@@ -84,7 +84,14 @@ type Session struct {
 	closed bool
 }
 
-const defaultRingSize = 256 * 1024
+const (
+	defaultRingSize = 256 * 1024
+	// BusyBox ash's default line editor reserves two bytes for the newline
+	// and terminator. Count the entire script line, including the markers.
+	execArgsLineLimit = 1024 - 2
+	// The lifecycle lock covers only a bounded submission to the pipe.
+	guardedWriteTimeout = time.Second
+)
 
 // newSession creates a session retaining ringSize bytes of console output.
 // A nonpositive ringSize uses defaultRingSize; stdin must be attached separately.
@@ -187,7 +194,7 @@ func (s *Session) WriteStdin(ctx context.Context, p []byte, timeout time.Duratio
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
-	_, err := w.write(ctx, p, deadline, false)
+	_, err := w.write(ctx, p, deadline, false, nil)
 	return err
 }
 
@@ -204,12 +211,12 @@ type sessionStdin struct {
 }
 
 func (w *sessionStdin) Write(p []byte) (int, error) {
-	return w.write(context.Background(), p, time.Time{}, false)
+	return w.write(context.Background(), p, time.Time{}, false, nil)
 }
 
 func (w *sessionStdin) Close() error { return w.writer.Close() }
 
-func (w *sessionStdin) write(ctx context.Context, p []byte, deadline time.Time, markerScript bool) (int, error) {
+func (w *sessionStdin) write(ctx context.Context, p []byte, deadline time.Time, markerScript bool, lockInput func() (func(), error)) (int, error) {
 	select {
 	case w.session.stdinSem <- struct{}{}:
 		defer func() { <-w.session.stdinSem }()
@@ -222,13 +229,26 @@ func (w *sessionStdin) write(ctx context.Context, p []byte, deadline time.Time, 
 	if w.desynchronized {
 		return 0, ErrStdinDesynchronized
 	}
+	if lockInput != nil {
+		unlock, err := lockInput()
+		if err != nil {
+			return 0, err
+		}
+		defer unlock()
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if limit := time.Now().Add(guardedWriteTimeout); limit.Before(deadline) {
+			deadline = limit
+		}
+	}
 	if !deadline.IsZero() {
 		if pipe, ok := w.writer.(interface{ SetWriteDeadline(time.Time) error }); ok {
 			if err := pipe.SetWriteDeadline(deadline); err != nil {
 				return 0, fmt.Errorf("set write deadline: %w", err)
 			}
 			defer pipe.SetWriteDeadline(time.Time{})
-			if !markerScript {
+			if !markerScript || lockInput != nil {
 				interrupted := make(chan struct{})
 				stop := context.AfterFunc(ctx, func() {
 					_ = pipe.SetWriteDeadline(time.Now())
@@ -242,6 +262,8 @@ func (w *sessionStdin) write(ctx context.Context, p []byte, deadline time.Time, 
 					}
 				}()
 			}
+		} else if lockInput != nil {
+			return 0, errors.ErrUnsupported
 		}
 	}
 	n, err := w.writer.Write(p)
@@ -249,7 +271,7 @@ func (w *sessionStdin) write(ctx context.Context, p []byte, deadline time.Time, 
 		if err == nil {
 			err = io.ErrShortWrite
 		}
-		if ctxErr := ctx.Err(); !markerScript && ctxErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil && (!markerScript || lockInput != nil) {
 			err = errors.Join(err, ctxErr)
 		}
 		if markerScript && n > 0 {
@@ -479,17 +501,23 @@ func findMarkerEnd(collected []byte, token string) (int, int, int) {
 // or checked before a tail wait returns ctx.Err(); tail-wait errors, including
 // closure or cancellation, are converted to an exec timeout error.
 func (s *Session) Exec(ctx context.Context, cmd string, timeout time.Duration) (*Result, error) {
-	return s.exec(ctx, cmd, timeout, nil, false)
+	return s.exec(ctx, cmd, timeout, nil, false, nil)
 }
 
 // ExecStream emits guest-attested console output while the command runs.
 func (s *Session) ExecStream(ctx context.Context, cmd string, timeout time.Duration, emit func([]byte) error) (*Result, error) {
-	return s.exec(ctx, cmd, timeout, emit, false)
+	return s.exec(ctx, cmd, timeout, emit, false, nil)
 }
 
 // ExecArgs streams the output of a program with literal argv and closed stdin.
 // The whole script is sent as one console line, so terminal echo precedes BEGIN.
 func (s *Session) ExecArgs(ctx context.Context, argv [][]byte, timeout time.Duration, emit func([]byte) error) (*Result, error) {
+	return s.ExecArgsWithInputLock(ctx, argv, timeout, emit, nil)
+}
+
+// ExecArgsWithInputLock acquires lockInput after both console slots are ready.
+// A successful lockInput returns a release function for the guest stdin write.
+func (s *Session) ExecArgsWithInputLock(ctx context.Context, argv [][]byte, timeout time.Duration, emit func([]byte) error, lockInput func() (func(), error)) (*Result, error) {
 	if len(argv) == 0 || len(argv[0]) == 0 {
 		return nil, fmt.Errorf("console: program is required")
 	}
@@ -513,16 +541,27 @@ func (s *Session) ExecArgs(ctx context.Context, argv [][]byte, timeout time.Dura
 		cmd.WriteString("'); set -- \"$@\" \"${pvm_arg%_}\"; set -- \"$@\"")
 	}
 	cmd.WriteString("; command -- \"$@\" </dev/null")
-	// Leave space for the markers within Linux's 4096-byte canonical line.
-	if cmd.Len() > 3800 {
-		return nil, fmt.Errorf("console: program arguments exceed the console line limit")
-	}
-	return s.exec(ctx, cmd.String(), timeout, emit, true)
+	return s.exec(ctx, cmd.String(), timeout, emit, true, lockInput)
 }
 
-func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, emit func([]byte) error, singleLine bool) (*Result, error) {
+func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, emit func([]byte) error, singleLine bool, lockInput func() (func(), error)) (*Result, error) {
 	if timeout <= 0 {
 		timeout = 30 * time.Second
+	}
+	token, err := randomToken()
+	if err != nil {
+		return nil, err
+	}
+	begin := []byte("__PVM_B_" + token + "__")
+
+	// Newlines before/after keep markers on their own lines even when the
+	// console echo interleaves with a pending prompt.
+	script := fmt.Sprintf("\necho %q\n%s\necho \"__PVM_E_%s__:$?\"\n", begin, cmd, token)
+	if singleLine {
+		script = fmt.Sprintf("\n(printf '__PVM_B_%%s__\\n' '%s'; if (%s); then pvm_status=0; else pvm_status=$?; fi; printf '__PVM_E_%%s__:%%d\\n' '%s' \"$pvm_status\")\n", token, cmd, token)
+		if len(script)-2 > execArgsLineLimit {
+			return nil, fmt.Errorf("console: encoded command exceeds the %d-byte console line limit", execArgsLineLimit)
+		}
 	}
 	// One marker protocol at a time per session: concurrent scripts would
 	// interleave in the shared stdin/stdout stream and cross-attribute
@@ -537,27 +576,11 @@ func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, e
 	if w == nil {
 		return nil, ErrNoStdin
 	}
-
-	token, err := randomToken()
-	if err != nil {
-		return nil, err
-	}
-	begin := []byte("__PVM_B_" + token + "__")
-
-	s.mu.Lock()
-	startOff := int(s.total)
-	s.mu.Unlock()
-
 	started := time.Now()
-	// Newlines before/after keep markers on their own lines even when the
-	// console echo interleaves with a pending prompt.
-	script := fmt.Sprintf("\necho %q\n%s\necho \"__PVM_E_%s__:$?\"\n", begin, cmd, token)
-	if singleLine {
-		script = fmt.Sprintf("\n(printf '__PVM_B_%%s__\\n' '%s'; if (%s); then pvm_status=0; else pvm_status=$?; fi; printf '__PVM_E_%%s__:%%d\\n' '%s' \"$pvm_status\")\n", token, cmd, token)
-	}
+	startOff := s.Total()
 	writeCtx, cancel := context.WithTimeout(ctx, timeout)
 	deadline, _ := writeCtx.Deadline()
-	_, err = w.write(writeCtx, []byte(script), deadline, true)
+	_, err = w.write(writeCtx, []byte(script), deadline, true, lockInput)
 	cancel()
 	if err != nil {
 		return nil, fmt.Errorf("console: stdin write: %w", err)
@@ -567,7 +590,7 @@ func (s *Session) exec(ctx context.Context, cmd string, timeout time.Duration, e
 	begun, emitted := false, false
 	gapBeforeBegin := false
 	endPrefix := []byte("__PVM_E_" + token + "__:")
-	off := int64(startOff)
+	off := startOff
 	deadline = time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		// No fixed pre-sleep: waitTailSince blocks (bounded, ctx-aware)

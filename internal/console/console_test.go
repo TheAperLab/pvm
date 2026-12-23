@@ -96,34 +96,96 @@ func (w execTestStdin) Write(p []byte) (int, error) { return w(p) }
 func (w execTestStdin) Close() error                { return nil }
 
 func TestExecArgsPreservesOutputAndArguments(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	sess := newSession("argv", defaultRingSize)
-	sess.SetStdin(execTestStdin(func(script []byte) (int, error) {
-		_, _ = sess.Write(script) // The console echoes the command before executing it.
-		output, err := exec.CommandContext(ctx, "/bin/sh", "-c", string(script)).CombinedOutput()
-		if err != nil {
-			return 0, err
-		}
-		_, _ = sess.Write(output)
-		return len(script), nil
+	tests := []struct {
+		name     string
+		args     [][]byte
+		want     string
+		wantExit int
+		wantErr  string
+	}{
+		{
+			name: "mixed arguments and closed stdin",
+			args: [][]byte{
+				[]byte("/bin/sh"), []byte("-c"),
+				[]byte("read line && exit 99; printf '\\n'; printf '<%s>' \"$@\"; exit 23"),
+				[]byte("pvm-test"), []byte("literal ' $HOME * ;"), []byte(""), []byte("line\n"),
+				{0xff, '\r'},
+			},
+			want:     "\n<literal ' $HOME * ;><><line\n><\xff\r>",
+			wantExit: 23,
+		},
+		{
+			name: "literal arguments",
+			args: [][]byte{[]byte("printf"), []byte("%s"), []byte("two words")},
+			want: "two words",
+		},
+		{
+			name:    "line limit includes markers",
+			args:    [][]byte{[]byte("printf"), []byte("%s"), []byte(strings.Repeat("x", execArgsLineLimit-100))},
+			wantErr: "console line limit",
+		},
+		{
+			name:    "embedded NUL",
+			args:    [][]byte{[]byte("printf"), {'x', 0}},
+			wantErr: "NUL in program argument",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			sess := newSession("argv", defaultRingSize)
+			sess.SetStdin(execTestStdin(func(script []byte) (int, error) {
+				if tc.wantErr != "" {
+					t.Fatal("invalid command reached stdin")
+				}
+				_, _ = sess.Write(script) // The console echoes the command before executing it.
+				output, err := exec.CommandContext(ctx, "/bin/sh", "-c", string(script)).CombinedOutput()
+				if err != nil {
+					return 0, err
+				}
+				_, _ = sess.Write(output)
+				return len(script), nil
+			}))
+			var output strings.Builder
+			result, err := sess.ExecArgs(ctx, tc.args, time.Second, func(p []byte) error {
+				_, err := output.Write(p)
+				return err
+			})
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("exec error = %v, want %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if output.String() != tc.want || result.ExitCode != tc.wantExit {
+				t.Fatalf("output = %q, exit = %d, want %q and exit %d", output.String(), result.ExitCode, tc.want, tc.wantExit)
+			}
+		})
+	}
+}
+
+func TestExecArgsChecksAdmissionWithBothConsoleSlots(t *testing.T) {
+	sess := newSession("guarded", defaultRingSize)
+	sess.SetStdin(execTestStdin(func([]byte) (int, error) {
+		t.Fatal("rejected command reached stdin")
+		return 0, nil
 	}))
-	args := [][]byte{
-		[]byte("/bin/sh"), []byte("-c"),
-		[]byte("read line && exit 99; printf '\\n<%s>' \"$@\"; exit 23"),
-		[]byte("pvm-test"), []byte("literal ' $HOME * ;"), []byte(""), []byte("line\n"),
-		{0xff, '\r'},
-	}
-	var output strings.Builder
-	result, err := sess.ExecArgs(ctx, args, time.Second, func(p []byte) error {
-		_, err := output.Write(p)
-		return err
+	paused := errors.New("paused before submission")
+	_, err := sess.ExecArgsWithInputLock(context.Background(), [][]byte{[]byte("true")}, time.Second, nil, func() (func(), error) {
+		if len(sess.execSem) != 1 || len(sess.stdinSem) != 1 {
+			t.Fatal("admission must run after both console slots are acquired")
+		}
+		return nil, paused
 	})
-	if err != nil {
-		t.Fatal(err)
+	if !errors.Is(err, paused) {
+		t.Fatalf("exec error = %v, want %v", err, paused)
 	}
-	if want := "\n<literal ' $HOME * ;><><line\n><\xff\r>"; output.String() != want || result.ExitCode != 23 {
-		t.Fatalf("output = %q, exit = %d, want %q and exit 23", output.String(), result.ExitCode, want)
+	if len(sess.execSem) != 0 || len(sess.stdinSem) != 0 {
+		t.Fatal("rejected request retained a console slot")
 	}
 }
 
