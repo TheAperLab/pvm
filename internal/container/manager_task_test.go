@@ -61,6 +61,12 @@ func TestStartTaskUsesAndCompactsAuthorizedRestoredOverlay(t *testing.T) {
 	if err := mgr.StartTask(ctx, id, &different); !errors.Is(err, snapshot.ErrSpecMismatch) || launcher.kernel != "" {
 		t.Fatalf("launch with changed base reached %q, error %v", launcher.kernel, err)
 	}
+	launcher.postStart.observe = func() {
+		current, err := state.LoadState(id)
+		if err != nil || current.Status != state.StatusRunning || !current.ReuseOverlay {
+			t.Fatalf("during post_start the restored runtime was not published with its handoff: %+v, %v", current, err)
+		}
+	}
 	launcher.postStart.fail = true
 	if err := mgr.StartTask(ctx, id, s); err == nil || !strings.Contains(err.Error(), "post_start hook failed") {
 		t.Fatalf("launch with failing post-start hook returned %v", err)
@@ -127,8 +133,9 @@ func (t *trackingLauncher) Start(ctx context.Context, kernel string, args []stri
 func (t *trackingLauncher) Wait(*uml.Process) error { return nil }
 
 type postStartConsole struct {
-	out  io.Writer
-	fail bool
+	out     io.Writer
+	fail    bool
+	observe func()
 }
 
 func (c *postStartConsole) Write(p []byte) (int, error) {
@@ -140,8 +147,13 @@ func (c *postStartConsole) Write(p []byte) (int, error) {
 		return 0, io.ErrUnexpectedEOF
 	}
 	status := "0"
-	if c.fail && lines[2] == "true" {
-		status = "1"
+	if lines[2] == "true" {
+		if c.observe != nil {
+			c.observe()
+		}
+		if c.fail {
+			status = "1"
+		}
 	}
 	marker := func(line string) string { return strings.Trim(strings.TrimPrefix(line, "echo "), `"`) }
 	output := marker(lines[1]) + "\n" + strings.Replace(marker(lines[3]), "$?", status, 1) + "\n"

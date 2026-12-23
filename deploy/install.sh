@@ -365,7 +365,7 @@ publish_release() {
 }
 
 restore_release() {
-  local backup=$1 unit pid entry state_root state_file failed=0 release_consistent=1
+  local backup=$1 unit pid entry state_root state_file freeze_intent failed=0 release_consistent=1
   local -a stopped=() state_roots=("$STATE_ROOT")
   local -A restarted=()
   # A running compatible server owns any in-flight restore. Close the
@@ -396,6 +396,12 @@ restore_release() {
   fi
   if (( failed == 0 )); then
     for state_root in "${state_roots[@]}"; do
+      for freeze_intent in "$state_root"/*/.snapshot-freeze.json; do
+        [[ -e "$freeze_intent" || -L "$freeze_intent" ]] || continue
+        err "cannot roll back while a snapshot freeze needs recovery: $freeze_intent"
+        failed=1
+        break 2
+      done
       for state_file in "$state_root"/*/state.json; do
         [[ -f "$state_file" ]] || continue
         if ! check_rollback_state "$state_file"; then

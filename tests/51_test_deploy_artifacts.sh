@@ -225,6 +225,13 @@ EOF
         LC_ALL=C grep -aqx new-agentpvm "$PREFIX/agentpvm"
     done
     printf '{"status":"running","metadata":{"status":"resuming","overlay_restore":{},"reuse_overlay":true}}\n' > "$state_file"
+    freeze_intent="${state_file%/*}/.snapshot-freeze.json"
+    printf '{"pid":123,"pid_start":"42","boot_id":"test-boot"}\n' > "$freeze_intent"
+    if bash deploy/install.sh --rollback "${backups[0]}"; then
+        fail "rollback replaced the current release while a snapshot freeze needed recovery"
+    fi
+    LC_ALL=C grep -aqx new-agentpvm "$PREFIX/agentpvm"
+    rm -f "$freeze_intent"
     : > "$PVM_TEST_RESTART_LOG"
     touch "$PVM_TEST_PUBLISH_FAILURE"
     result=0

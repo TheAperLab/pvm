@@ -183,14 +183,6 @@ func sweepDeadlines(autoMgr *lifecycle.Manager) {
 			freezers.queue(i, st.ID, func() { reconcileClusterFreeze(autoMgr, st.ID) })
 			continue
 		}
-		if snapshot.RawFreezePending(st.ID) {
-			freezers.queue(i, st.ID, func() {
-				if err := snapshot.ReconcileRawFreeze(st.ID); err != nil && !errors.Is(err, unix.EWOULDBLOCK) {
-					log.Printf("watchdog: recover snapshot freezer for %s: %v", st.ID, err)
-				}
-			})
-			continue
-		}
 		if st.Status == state.StatusResuming {
 			queueMaintenance(st.ID, func() { _ = autoMgr.ReconcileResume(st.ID) })
 			continue
@@ -203,26 +195,28 @@ func sweepDeadlines(autoMgr *lifecycle.Manager) {
 		switch st.Status {
 		case state.StatusRunning, state.StatusSuspended, state.StatusReady, state.StatusPending, state.StatusProvisioning:
 		default:
+			queueFreezeRecovery(&freezers, i, st)
 			continue
 		}
-		if !st.Deadline.IsZero() && now.After(st.Deadline) {
+		if sandboxDeadlineExpired(st, now) {
 			if st.E2BAutoPause {
 				if st.Status == state.StatusRunning && state.PIDIdentityOK(st) {
 					freezers.queue(i, st.ID, func() {
 						applySandboxDeadline(autoMgr, st.ID, now, true, false)
 					})
+				} else {
+					queueFreezeRecovery(&freezers, i, st)
 				}
 			} else {
 				queueDeadlineWork(st.ID, func(hook bool) { applySandboxDeadline(autoMgr, st.ID, now, false, hook) })
 			}
 			continue
 		}
-		if s != nil && st.Status == state.StatusRunning {
-			if ttl, err := time.ParseDuration(s.Lifecycle.TTL); err == nil && ttl > 0 && !st.StartedAt.IsZero() && now.Sub(st.StartedAt) > ttl {
-				queueDeadlineWork(st.ID, func(hook bool) { applyTaskTTL(st.ID, now, hook) })
-				continue
-			}
+		if s != nil && taskTTLExpired(st, s.Lifecycle.TTL, now) {
+			queueDeadlineWork(st.ID, func(hook bool) { applyTaskTTL(st.ID, now, hook) })
+			continue
 		}
+		queueFreezeRecovery(&freezers, i, st)
 		if s != nil && s.Lifecycle.ReclaimMemoryMB > 0 {
 			queueMaintenance(st.ID, func() {
 				tryIdleReclaim(st.ID, now, s.Lifecycle.ReclaimMemoryMB, s.Lifecycle.ReclaimAfter)
@@ -230,6 +224,60 @@ func sweepDeadlines(autoMgr *lifecycle.Manager) {
 		}
 	}
 	freezerCursor.Store(uint64(freezers.next))
+}
+
+func queueFreezeRecovery(sweep *freezerSweep, index int, st *state.ContainerState) {
+	incidentPending, err := state.IncidentFreezePending(st)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("watchdog: inspect incident freezer for %s: %v", st.ID, err)
+	}
+	if incidentPending || snapshot.RawFreezePending(st.ID) {
+		sweep.queue(index, st.ID, func() {
+			if err := reconcileTaskFreezes(st.ID); err != nil && !errors.Is(err, unix.EWOULDBLOCK) {
+				log.Printf("watchdog: reconcile task freezer for %s: %v", st.ID, err)
+			}
+		})
+	}
+}
+
+func reconcileTaskFreezes(id string) error {
+	unlock, err := state.LockLifecycle(id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	st, err := state.LoadState(id)
+	if err != nil {
+		return err
+	}
+	// Expiry is independently scheduled by the sweep. Never thaw an
+	// expired runtime just because recovery had been queued first.
+	if st.Status == state.StatusRunning && state.PIDIdentityOK(st) {
+		now := time.Now()
+		s := loadTaskSpec(id)
+		if sandboxDeadlineExpired(st, now) || (s != nil && taskTTLExpired(st, s.Lifecycle.TTL, now)) {
+			return nil
+		}
+	}
+	if err := finishIncidentFreeze(id); err != nil {
+		return err
+	}
+	// A successful incident freeze may have changed the persisted status.
+	st, err = state.LoadState(id)
+	if err != nil {
+		return err
+	}
+	return snapshot.ReconcileRawFreezeLocked(st)
+}
+
+func sandboxDeadlineExpired(st *state.ContainerState, now time.Time) bool {
+	return !st.Deadline.IsZero() && !now.Before(st.Deadline)
+}
+
+func taskTTLExpired(st *state.ContainerState, value string, now time.Time) bool {
+	ttl, err := time.ParseDuration(value)
+	return st.Status == state.StatusRunning && err == nil && ttl > 0 &&
+		!st.StartedAt.IsZero() && !now.Before(st.StartedAt.Add(ttl))
 }
 
 // freezerSweep reserves the first task refused for capacity as the next
@@ -389,6 +437,14 @@ func queueTaskWork(slots chan struct{}, id string, work func()) bool {
 }
 
 func applyTaskTTL(id string, now time.Time, runHook bool) {
+	rawPending := snapshot.RawFreezePending(id)
+	if rawPending {
+		unlock, err := state.LockLifecycle(id)
+		if err != nil {
+			return
+		}
+		defer unlock()
+	}
 	st, err := state.LoadState(id)
 	if err != nil || st.Status != state.StatusRunning {
 		return
@@ -397,8 +453,8 @@ func applyTaskTTL(id string, now time.Time, runHook bool) {
 	if s == nil {
 		return
 	}
-	if ttl, err := time.ParseDuration(s.Lifecycle.TTL); err == nil && ttl > 0 && now.Sub(st.StartedAt) > ttl {
-		killTask(st, "ttl-expired", runHook)
+	if taskTTLExpired(st, s.Lifecycle.TTL, now) {
+		killTask(st, "ttl-expired", runHook && !rawPending)
 	}
 }
 
@@ -525,7 +581,8 @@ func runPreStop(ctx context.Context, st *state.ContainerState) {
 }
 
 func applySandboxDeadline(autoMgr *lifecycle.Manager, id string, now time.Time, autoPause, runHook bool) {
-	if autoPause {
+	rawPending := snapshot.RawFreezePending(id)
+	if autoPause || rawPending {
 		unlock, err := state.LockLifecycle(id)
 		if err != nil {
 			return
@@ -533,13 +590,13 @@ func applySandboxDeadline(autoMgr *lifecycle.Manager, id string, now time.Time, 
 		defer unlock()
 	}
 	st, err := state.LoadState(id)
-	if err != nil || st.Status.Terminal() || st.Deadline.IsZero() || !now.After(st.Deadline) {
+	if err != nil || st.Status.Terminal() || !sandboxDeadlineExpired(st, now) {
 		return
 	}
 	if st.Status == state.StatusResuming || st.E2BAutoPause != autoPause {
 		return
 	}
-	if err := expireSandbox(autoMgr, st, runHook, false); err != nil {
+	if err := expireSandbox(autoMgr, st, runHook && !rawPending, rawPending); err != nil {
 		log.Printf("watchdog: expire sandbox %s: %v", id, err)
 	}
 }

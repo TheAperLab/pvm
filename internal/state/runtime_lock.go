@@ -33,6 +33,32 @@ func LockLifecycle(id string) (func(), error) {
 	return tryFileLock(filepath.Join(dir, ".resume.lock"))
 }
 
+// IncidentFreezePath names a retry request for one recorded runtime. Old
+// requests cannot be consumed by, or overwrite a request for, a new launch.
+func IncidentFreezePath(st *ContainerState) (string, error) {
+	dir, err := ContainerDir(st.ID)
+	if err != nil {
+		return "", err
+	}
+	start, boot := st.Metadata[MetaPIDStart], st.Metadata[MetaPIDBoot]
+	if st.PID <= 0 || start == "" || boot == "" {
+		return "", nil
+	}
+	return filepath.Join(dir, fmt.Sprintf(".incident-freeze-%d-%x-%x.json", st.PID, start, boot)), nil
+}
+
+func IncidentFreezePending(st *ContainerState) (bool, error) {
+	path, err := IncidentFreezePath(st)
+	if err != nil || path == "" {
+		return false, err
+	}
+	_, err = os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // WaitLifecycle waits for another lifecycle operation without changing the
 // fail-fast behavior of LockLifecycle.
 func WaitLifecycle(ctx context.Context, id string) (func(), error) {

@@ -13,8 +13,56 @@ import (
 	"testing"
 	"time"
 
+	"uml-container/internal/cow"
 	"uml-container/internal/state"
 )
+
+type spaceLimitedDisk struct {
+	cow.WritableBackend
+	scratch *os.File
+}
+
+func (d *spaceLimitedDisk) WriteAt(p []byte, off int64) (int, error) {
+	if _, err := d.scratch.Stat(); err == nil {
+		n, err := d.WritableBackend.WriteAt(p[:1], off)
+		if err != nil {
+			return n, err
+		}
+		return n, syscall.ENOSPC
+	}
+	return d.WritableBackend.WriteAt(p, off)
+}
+
+func TestGuestWriteReclaimsSnapshotSpaceBeforeRetry(t *testing.T) {
+	dir := t.TempDir()
+	img := filepath.Join(dir, "base.img")
+	if err := os.WriteFile(img, make([]byte, 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := cow.OpenWritable(img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	scratch, err := os.CreateTemp(dir, "snapshot-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scratch.Close()
+	view := &diskView{f: scratch, saved: make(map[int64]struct{})}
+	b := &snapshotBackend{WritableBackend: &spaceLimitedDisk{WritableBackend: raw, scratch: scratch}, view: view}
+	payload := []byte("guest write survives")
+	if n, err := b.WriteAt(payload, 0); err != nil || n != len(payload) {
+		t.Fatalf("guest write after scratch contention: %d, %v", n, err)
+	}
+	got := make([]byte, len(payload))
+	if _, err := b.ReadAt(got, 0); err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("retry wrote %q: %v", got, err)
+	}
+	if !errors.Is(view.err, syscall.ENOSPC) {
+		t.Fatalf("snapshot did not abort on space contention: %v", view.err)
+	}
+}
 
 func TestDiskSnapshotRetainsUnsentBlocksAfterGateRelease(t *testing.T) {
 	useTempState(t)

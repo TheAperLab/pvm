@@ -57,18 +57,33 @@ func (b *snapshotBackend) WriteAt(p []byte, off int64) (int, error) {
 			}
 			block := view.buf[:min(int64(snapshotChunk), b.Size()-start)]
 			if err := readSnapshotBlock(b.WritableBackend, block, start); err != nil {
-				view.err = err
+				view.abort(err)
 				break
 			}
 			if _, err := view.f.WriteAt(block, start); err != nil {
-				view.err = err
+				view.abort(err)
 				break
 			}
 			view.saved[start] = struct{}{}
 		}
 	}
-	// A failed capture must never fail an otherwise valid guest write.
-	return b.WritableBackend.WriteAt(p, off)
+	n, err := b.WritableBackend.WriteAt(p, off)
+	if view := b.view; view != nil && view.err == nil && n < len(p) &&
+		(errors.Is(err, unix.ENOSPC) || errors.Is(err, unix.EDQUOT)) {
+		// The snapshot's unlinked scratch file may be competing with the
+		// guest for blocks. Free it before retrying the unwritten range.
+		view.abort(err)
+		retry, err := b.WritableBackend.WriteAt(p[n:], off+int64(n))
+		return n + retry, err
+	}
+	return n, err
+}
+
+// abort releases temporary disk space while the backend mutex is held.
+func (v *diskView) abort(err error) {
+	v.err = err
+	_ = v.f.Close()
+	v.saved = nil
 }
 
 func (b *snapshotBackend) readView(view *diskView, block []byte) error {

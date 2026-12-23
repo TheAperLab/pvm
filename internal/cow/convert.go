@@ -16,6 +16,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
+	"golang.org/x/sys/unix"
 )
 
 // convertSrcOpenedHook, when non-nil, runs synchronously inside
@@ -176,6 +178,85 @@ func ConvertStreamToQcow2(ctx context.Context, src io.Reader, size int64, mode o
 		return fmt.Errorf("cow: create dest dir: %w", err)
 	}
 	return writeQcow2(ctx, src, size, mode, absDst, ConvertDefaultOpt)
+}
+
+type capturedTop struct {
+	*io.SectionReader
+	io.Closer
+}
+
+// CaptureDiskTop opens the read-only backing chain and clones the writable
+// top layer. The caller excludes writers until the view is returned.
+func CaptureDiskTop(ctx context.Context, path, scratchDir string) (io.ReadCloser, int64, error) {
+	img, err := openGuestImage(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	var top **os.File
+	switch image := img.(type) {
+	case *qcow2Image:
+		top = &image.f
+	case *rawImage:
+		top = &image.f
+	}
+	if top == nil || img.Size() == 0 {
+		_ = img.Close()
+		return nil, 0, fmt.Errorf("cow: unsupported or empty disk view: %s", path)
+	}
+	clone, err := cloneDiskFile(ctx, *top, filepath.Dir(path), scratchDir)
+	if err != nil {
+		_ = img.Close()
+		return nil, 0, err
+	}
+	// Keep the backing descriptors open across rename/unlink of their paths.
+	_ = (*top).Close()
+	*top = clone
+	size := int64(img.Size())
+	return &capturedTop{SectionReader: io.NewSectionReader(img, 0, size), Closer: img}, size, nil
+}
+
+func cloneDiskFile(ctx context.Context, src *os.File, dir, scratchDir string) (_ *os.File, retErr error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	info, err := src.Stat()
+	if err != nil {
+		return nil, err
+	}
+	dst, err := os.CreateTemp(dir, ".snapshot-top-*")
+	if err != nil && dir != scratchDir {
+		dst, err = os.CreateTemp(scratchDir, ".snapshot-top-*")
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if retErr != nil {
+			_ = dst.Close()
+		}
+	}()
+	if err := os.Remove(dst.Name()); err != nil {
+		return nil, err
+	}
+	if err := unix.IoctlFileClone(int(dst.Fd()), int(src.Fd())); err != nil {
+		// Copy only the on-disk top layer. Check the capture deadline
+		// between reads on hosts that don't offer file reflinks.
+		in := io.NewSectionReader(src, 0, info.Size())
+		for remaining := info.Size(); remaining > 0; {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			n, err := io.CopyN(dst, in, min(remaining, 1<<20))
+			if err != nil {
+				return nil, err
+			}
+			remaining -= n
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return dst, nil
 }
 
 func writeQcow2(ctx context.Context, src io.Reader, size int64, srcMode os.FileMode, absDst string, opt OverlayOpt) error {

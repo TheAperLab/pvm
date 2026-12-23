@@ -1,10 +1,32 @@
 package snapshot
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"uml-container/internal/state"
 )
+
+func TestMemoryDumpUsesOwnedFreezer(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "criu")
+	argsFile := filepath.Join(dir, "args")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$PVM_TEST_CRIU_ARGS\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PVM_CRIU_BIN", bin)
+	t.Setenv("PVM_TEST_CRIU_ARGS", argsFile)
+	freezer := filepath.Join(dir, "cgroup")
+	if err := runMemoryDump(42, filepath.Join(dir, "images"), "", true, false, false, freezer); err != nil {
+		t.Fatal(err)
+	}
+	args, err := os.ReadFile(argsFile)
+	if err != nil || !strings.Contains(string(args), "--freeze-cgroup\n"+freezer+"\n") {
+		t.Fatalf("CRIU did not receive the snapshot's freezer: %s, %v", args, err)
+	}
+}
 
 // The suite never requires a real CRIU: absent binaries must degrade
 // explicitly, and the memory_state marker must land in the snapshot

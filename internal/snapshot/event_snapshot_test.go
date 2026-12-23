@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -53,9 +52,8 @@ func TestLiveVhostSnapshotLeavesGuestFreezerUntouched(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	_, err = CreateEventSnapshotWithOptions(taskID, "old-backend", "", nil, SnapshotOptions{FilesystemOnly: true})
-	if !errors.Is(err, ErrSnapshotInUse) || !strings.Contains(err.Error(), "snapshot stream protocol") {
-		t.Fatalf("gate-only backend returned %v, want an actionable protocol error", err)
+	if _, err := CreateEventSnapshotWithOptions(taskID, "old-backend", "", nil, SnapshotOptions{FilesystemOnly: true}); err != nil {
+		t.Fatalf("gate-only backend capture failed: %v", err)
 	}
 	st.VhostSnapshotProtocol = vhost.DiskSnapshotProtocol
 	if err := state.SaveState(taskID, st); err != nil {

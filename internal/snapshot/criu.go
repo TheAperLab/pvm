@@ -82,16 +82,16 @@ func DumpMemory(pid int, dir string, leaveRunning bool) error {
 // DumpMemoryExt is DumpMemory with an optional incremental parent image
 // set (see DumpMemoryArgs).
 func DumpMemoryExt(pid int, dir, prevImagesDir string, leaveRunning bool) error {
-	return runMemoryDump(pid, dir, prevImagesDir, leaveRunning, prevImagesDir != "", false)
+	return runMemoryDump(pid, dir, prevImagesDir, leaveRunning, prevImagesDir != "", false, "")
 }
 
 // DumpMemoryStopped writes a complete checkpoint and leaves its process tree
 // stopped so the controller can publish pause state before terminating it.
 func DumpMemoryStopped(pid int, dir string) error {
-	return runMemoryDump(pid, dir, "", false, false, true)
+	return runMemoryDump(pid, dir, "", false, false, true, "")
 }
 
-func runMemoryDump(pid int, dir, prevImagesDir string, leaveRunning, trackMemory, leaveStopped bool) error {
+func runMemoryDump(pid int, dir, prevImagesDir string, leaveRunning, trackMemory, leaveStopped bool, freezerDir string) error {
 	bin := CRIUBin()
 	if bin == "" {
 		return ErrCRIUUnavailable
@@ -105,6 +105,9 @@ func runMemoryDump(pid int, dir, prevImagesDir string, leaveRunning, trackMemory
 	}
 	if leaveStopped {
 		args = append(args, "--leave-stopped", "--manage-cgroups")
+	}
+	if freezerDir != "" {
+		args = append(args, "--freeze-cgroup", freezerDir)
 	}
 	cmd := exec.Command(bin, args...)
 	out, err := cmd.CombinedOutput()

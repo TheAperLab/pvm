@@ -30,6 +30,7 @@ import (
 	"uml-container/internal/artifact"
 	"uml-container/internal/cgroup"
 	"uml-container/internal/console"
+	"uml-container/internal/fsjson"
 	"uml-container/internal/incident"
 	"uml-container/internal/metrics"
 	"uml-container/internal/network/egress"
@@ -118,37 +119,7 @@ func currentIncident() *incident.Controller {
 		FreezeRuntime: func(taskID string) error {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			unlock, err := state.WaitLifecycle(ctx, taskID)
-			if errors.Is(err, os.ErrNotExist) {
-				return nil // no local runtime
-			}
-			if err != nil {
-				return fmt.Errorf("incident: lock task freezer: %w", err)
-			}
-			defer unlock()
-			m := cgroup.NewManager()
-			if err := m.Freeze(taskID); err != nil {
-				// A missing cgroup (CI hosts without the pvm tree, or an
-				// already-exited task) is not a containment failure — the
-				// runtime is as frozen as it can ever be.
-				if os.IsNotExist(err) {
-					return nil
-				}
-				return err
-			}
-			adoptErr := snapshot.AdoptRawFreezeLocked(taskID)
-			// Reflect the freeze in lifecycle state where the FSM allows.
-			st, err := state.LoadState(taskID)
-			if errors.Is(err, os.ErrNotExist) {
-				return adoptErr
-			}
-			if err != nil || st.Status != state.StatusRunning {
-				return errors.Join(adoptErr, err)
-			}
-			if err := st.Transition(state.StatusSuspended, state.ActorController, "incident: freeze"); err != nil {
-				return errors.Join(adoptErr, err)
-			}
-			return errors.Join(adoptErr, state.SaveState(taskID, st))
+			return requestIncidentFreeze(ctx, taskID)
 		},
 		Terminate: func(taskID string) error {
 			st, err := state.LoadState(taskID)
@@ -191,6 +162,104 @@ func currentIncident() *incident.Controller {
 	})
 	globalIncidentRoot = state.Root()
 	return globalIncident
+}
+
+func requestIncidentFreeze(ctx context.Context, id string) error {
+	st, err := state.LoadState(id)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || st.PID <= 0 || st.Status.Terminal() {
+		return err
+	}
+	path, err := state.IncidentFreezePath(st)
+	if err != nil {
+		return err
+	}
+	if path == "" {
+		return errors.New("incident: cannot queue freeze without a stamped runtime")
+	}
+	// Commit the request before waiting. A canceled request or stopped
+	// controller leaves it for the watchdog to finish on this runtime.
+	if err := fsjson.Write(path, struct{}{}); err != nil {
+		return fmt.Errorf("incident: persist freezer request: %w", err)
+	}
+	unlock, err := state.WaitLifecycle(ctx, id)
+	if err != nil {
+		return fmt.Errorf("incident: freeze queued pending lifecycle lock: %w", err)
+	}
+	defer unlock()
+	return finishIncidentFreeze(id)
+}
+
+// finishIncidentFreeze runs under the task's lifecycle lock.
+func finishIncidentFreeze(id string) error {
+	st, err := state.LoadState(id)
+	if err != nil {
+		return err
+	}
+	pending, err := state.IncidentFreezePending(st)
+	if err != nil || !pending {
+		return err
+	}
+	path, err := state.IncidentFreezePath(st)
+	if err != nil {
+		return err
+	}
+	done := func() error {
+		if err := os.Remove(path); !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	if st.Status.Terminal() {
+		return done()
+	}
+	boot := state.BootID()
+	if boot == "" {
+		return errors.New("incident: cannot verify freezer request boot ID")
+	}
+	if boot != st.Metadata[state.MetaPIDBoot] {
+		return done()
+	}
+	start, err := state.ProcStartTime(st.PID)
+	if errors.Is(err, os.ErrNotExist) || (err == nil && start != st.Metadata[state.MetaPIDStart]) {
+		return done()
+	}
+	if err != nil {
+		return err
+	}
+	if st.Status != state.StatusRunning && st.Status != state.StatusReady && st.Status != state.StatusSuspended {
+		return fmt.Errorf("incident: freezer request pending while task is %s", st.Status)
+	}
+	cg := cgroup.NewManager()
+	if err := cg.VerifyV2(id); err != nil {
+		return err
+	}
+	member, err := cg.ContainsPID(id, st.PID)
+	if err != nil {
+		return err
+	}
+	if !member {
+		return errors.New("incident: original runtime is outside the task freezer")
+	}
+	wait, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := cg.FreezeAndWait(wait, id); err != nil {
+		return err
+	}
+	if st.Status != state.StatusSuspended {
+		if err := st.Transition(state.StatusSuspended, state.ActorController, "incident: freeze"); err != nil {
+			return err
+		}
+		if err := state.SaveState(id, st); err != nil {
+			return err
+		}
+	}
+	if err := snapshot.AdoptRawFreezeLocked(id); err != nil {
+		return err
+	}
+	return done()
 }
 
 // killProcessTree sends SIGKILL to the pid (best effort; UML is a single

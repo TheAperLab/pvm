@@ -321,6 +321,61 @@ func TestFreezerSweepReservesFirstTaskBlockedByCapacity(t *testing.T) {
 	}
 }
 
+func TestIncidentFreezeRequestSurvivesLockTimeout(t *testing.T) {
+	old := state.Root()
+	state.SetRoot(t.TempDir())
+	t.Cleanup(func() { state.SetRoot(old) })
+	st := &state.ContainerState{ID: "incident-busy", Status: state.StatusRunning}
+	state.StampPID(st, os.Getpid())
+	if err := state.SaveState(st.ID, st); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := state.LockLifecycle(st.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if err := requestIncidentFreeze(ctx, st.ID); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("contended incident freeze returned %v", err)
+	}
+	if pending, err := state.IncidentFreezePending(st); err != nil || !pending {
+		t.Fatalf("timed-out freeze did not leave a retry request: %v", err)
+	}
+	// A replacement runtime does not inherit the pending containment action.
+	st.PID++
+	if pending, err := state.IncidentFreezePending(st); err != nil || pending {
+		t.Fatalf("replacement runtime inherited incident freeze: %v", err)
+	}
+}
+
+func TestExpiredSandboxIsEnforcedDespiteUnrecoverableSnapshotIntent(t *testing.T) {
+	old := state.Root()
+	state.SetRoot(t.TempDir())
+	t.Cleanup(func() { state.SetRoot(old) })
+	st := &state.ContainerState{ID: "deadline-with-freeze", Status: state.StatusRunning, Deadline: time.Now().Add(-time.Minute)}
+	if err := state.SaveState(st.ID, st); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := state.ContainerDir(st.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".snapshot-freeze.json"), []byte("invalid JSON"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sweepDeadlines(lifecycle.New(nil))
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if current, err := state.LoadState(st.ID); err == nil && current.Status == state.StatusDestroy {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("unrecoverable snapshot intent blocked the expired task")
+}
+
 func TestReconcileOnlineCheckpointFreeze(t *testing.T) {
 	for _, tt := range []struct {
 		name       string

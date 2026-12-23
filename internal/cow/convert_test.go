@@ -11,6 +11,46 @@ import (
 	"testing"
 )
 
+func TestCaptureDiskTopPinsOverlayAndBacking(t *testing.T) {
+	dir := t.TempDir()
+	base, overlay := filepath.Join(dir, "base.img"), filepath.Join(dir, "live.qcow2")
+	original := bytes.Repeat([]byte{0x11}, 8192)
+	if err := os.WriteFile(base, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := CreateOverlay(ctx, base, overlay); err != nil {
+		t.Fatal(err)
+	}
+	live, err := OpenWritable(overlay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+	if _, err := live.WriteAt([]byte("before"), 0); err != nil {
+		t.Fatal(err)
+	}
+	copy(original, "before")
+	view, size, err := CaptureDiskTop(ctx, overlay, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close()
+	if _, err := live.WriteAt([]byte("after!"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(base); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(base, make([]byte, len(original)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(view)
+	if err != nil || size != int64(len(original)) || !bytes.Equal(got, original) {
+		t.Fatalf("stable view changed after rewriting the overlay and replacing the base: size %d, read %d, error %v", size, len(got), err)
+	}
+}
+
 // Round-trip the guest view through raw -> qcow2 -> raw and assert the bytes
 // match at every step. Exercises both ConvertToQcow2 and ConvertToRaw, and
 // proves ConvertToQcow2 preserves content (including zero regions, which must

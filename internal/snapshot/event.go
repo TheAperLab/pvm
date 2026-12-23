@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -304,7 +305,11 @@ func CreateEventSnapshotContext(ctx context.Context, taskID, eventID, auditHash 
 	if err != nil {
 		return nil, fmt.Errorf("%w: lock task lifecycle: %w", ErrSnapshotInUse, err)
 	}
-	defer unlockLifecycle()
+	defer func() {
+		if unlockLifecycle != nil {
+			unlockLifecycle()
+		}
+	}()
 
 	st, err := state.LoadState(taskID)
 	if authErr := checkTaskTenant(st, opts.Tenant); authErr != nil {
@@ -380,7 +385,7 @@ func CreateEventSnapshotContext(ctx context.Context, taskID, eventID, auditHash 
 	}
 	var releaseIO func()
 	if vhostLive {
-		if st.VhostSnapshotProtocol != vhost.DiskSnapshotProtocol {
+		if st.VhostSnapshotProtocol != 0 && st.VhostSnapshotProtocol != vhost.DiskSnapshotProtocol {
 			return nil, fmt.Errorf("%w: live vhost backend does not support this snapshot stream protocol; restart the task or capture it offline", ErrSnapshotInUse)
 		}
 		if !st.VhostDiskGate || st.Metadata[state.MetaPIDStart] == "" ||
@@ -479,10 +484,21 @@ func CreateEventSnapshotContext(ctx context.Context, taskID, eventID, auditHash 
 		if _, statErr := os.Stat(headPath); !errors.Is(statErr, os.ErrNotExist) {
 			err = fsjson.Write(headPath, memoryHead{})
 		}
+		freezerDir := ""
+		if rawFreezer != nil && err == nil {
+			if thawRaw == nil {
+				err = errors.New("snapshot: raw guest has an independent freezer request")
+			} else {
+				// CRIU seizes the frozen tree and restores its original
+				// freezer state before detaching. Never let CRIU manage
+				// a freeze owned by another lifecycle operation.
+				freezerDir = filepath.Join(rawFreezer.CgroupRoot, taskID)
+			}
+		}
 		if err == nil {
 			// Let CRIU enforce its task collection timeout and clean up its
 			// tracees before releasing the vhost disk gate.
-			err = runMemoryDump(st.PID, MemoryImagesDir(targetDir), prevRel, true, trackMemory, false)
+			err = runMemoryDump(st.PID, MemoryImagesDir(targetDir), prevRel, true, trackMemory, false, freezerDir)
 		}
 		if err == nil {
 			if prevRel != "" {
@@ -511,13 +527,25 @@ func CreateEventSnapshotContext(ctx context.Context, taskID, eventID, auditHash 
 	overlayDst := ""
 	if vhostLive {
 		overlayDst = filepath.Join(targetDir, "overlay.qcow2")
-		view, size, err := vhost.OpenDiskSnapshot(ctx, taskID)
-		captureErr := err
+		var view io.ReadCloser
+		var size int64
+		var captureErr error
+		if st.VhostSnapshotProtocol == 0 {
+			// Gate-only backends have no stream socket. Capture their writable
+			// top layer, then flatten it with the already-open backing chain.
+			wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+			view, size, captureErr = cow.CaptureDiskTop(wait, overlaySrc, targetDir)
+			cancel()
+		} else {
+			view, size, captureErr = vhost.OpenDiskSnapshot(ctx, taskID)
+		}
 		if captureErr == nil && !state.PIDIdentityOK(st) {
 			captureErr = errors.New("task exited before vhost disk capture")
 		}
 		releaseIO()
 		releaseIO = nil
+		unlockLifecycle()
+		unlockLifecycle = nil
 		if view != nil {
 			defer view.Close()
 		}

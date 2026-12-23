@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"uml-container/internal/cgroup"
 	"uml-container/internal/fsjson"
@@ -85,6 +86,13 @@ func ReconcileRawFreezeLocked(st *state.ContainerState) error {
 				return err // retry if procfs is temporarily unreadable
 			}
 			if err == nil && start == intent.PIDStart {
+				pending, err := state.IncidentFreezePending(st)
+				if err != nil {
+					return err
+				}
+				if pending || (!st.Deadline.IsZero() && !time.Now().Before(st.Deadline)) {
+					return nil // the pending incident or expiry owns the next freezer action
+				}
 				if err := thawOwnedRawFreeze(cgroup.NewManager(), st); err != nil {
 					return err
 				}

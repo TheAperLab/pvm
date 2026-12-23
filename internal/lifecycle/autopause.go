@@ -127,13 +127,24 @@ func (m *Manager) Resume(taskID string) error {
 	if err != nil {
 		return err
 	}
+	if pending, err := state.IncidentFreezePending(st); err != nil {
+		return err
+	} else if pending {
+		return fmt.Errorf("lifecycle: incident freeze for %s is pending", taskID)
+	}
 	// Idempotent success when the task is ALREADY Running (CubeSandbox
 	// cfb7f501): the caller's target state is reached, which is different
 	// from a task that genuinely cannot be resumed. The signal is only
 	// issued from the freshly loaded state — every other non-Suspended
 	// status remains an invalid transition.
 	if st.Status == state.StatusRunning {
-		return snapshot.ReconcileRawFreezeLocked(st)
+		if err := snapshot.ReconcileRawFreezeLocked(st); err != nil {
+			return err
+		}
+		if snapshot.RawFreezePending(st.ID) {
+			return fmt.Errorf("lifecycle: snapshot freeze recovery for %s is pending", taskID)
+		}
+		return nil
 	}
 	if st.Status == state.StatusResuming && st.Metadata["pause_mode"] != "deep" {
 		if err := m.reconcileShallowResume(st); err != nil {

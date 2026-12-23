@@ -1938,9 +1938,9 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 		_ = st.Transition(state.StatusFailed, state.ActorController, err.Error())
 		return errors.Join(err, state.SaveState(taskID, st))
 	}
-	if !reuseOverlay {
-		_ = st.Transition(state.StatusRunning, state.ActorController, "agent loop started")
-	}
+	// Make the guest visible to lifecycle and incident handling before it
+	// can execute. A restored disk stays reserved until startup succeeds.
+	_ = st.Transition(state.StatusRunning, state.ActorController, "agent loop started")
 	if err := state.SaveState(taskID, st); err != nil {
 		return failStartup(fmt.Errorf("container: persist launched task state: %w", err))
 	}
@@ -1959,17 +1959,11 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 		return failStartup(fmt.Errorf("post_start hook failed: %w", err))
 	}
 	if reuseOverlay {
-		// Publish Running together with consumption of the handoff. A failed
-		// startup or state write leaves the restored disk available for retry.
-		restore := st.OverlayRestore
-		st.ReuseOverlay = false
-		st.OverlayRestore = nil
-		_ = st.Transition(state.StatusRunning, state.ActorController, "agent loop started")
-		if err := state.SaveState(taskID, st); err != nil {
-			st.ReuseOverlay = true
-			st.OverlayRestore = restore
-			return failStartup(fmt.Errorf("container: persist running state: %w", err))
+		current, err := consumeRestoredOverlay(ctx, st)
+		if err != nil {
+			return failStartup(fmt.Errorf("container: consume restored overlay: %w", err))
 		}
+		st = current
 	}
 
 	if m.OnProvisioned != nil {
@@ -2066,6 +2060,32 @@ func (m *Manager) StartTask(ctx context.Context, taskID string, s *spec.TaskSpec
 		}
 	}
 	return waitErr
+}
+
+func consumeRestoredOverlay(ctx context.Context, launched *state.ContainerState) (*state.ContainerState, error) {
+	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	unlock, err := state.WaitLifecycle(wait, launched.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	st, err := state.LoadState(launched.ID)
+	if err != nil {
+		return nil, err
+	}
+	if st.PID != launched.PID || st.Metadata[state.MetaPIDStart] != launched.Metadata[state.MetaPIDStart] ||
+		(st.Status != state.StatusRunning && st.Status != state.StatusSuspended) {
+		return nil, errors.New("launched runtime changed before startup completed")
+	}
+	// Re-read under the lifecycle lock so an incident pause remains
+	// published when the startup hook and the incident finish together.
+	st.ReuseOverlay = false
+	st.OverlayRestore = nil
+	if err := state.SaveState(st.ID, st); err != nil {
+		return nil, err
+	}
+	return st, nil
 }
 
 // watchDeadline fires the incident hook when a task exceeds its wall budget.
